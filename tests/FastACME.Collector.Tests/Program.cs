@@ -1,0 +1,231 @@
+using System.Buffers.Text;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using FastACME.Collector;
+
+var data = Directory.CreateTempSubdirectory("FastACME-Collector-tests-");
+try
+{
+    var clock = new TestClock();
+    var store = new CollectorStore(data.FullName, clock);
+    var port = store.Initialize(0);
+    Check(port > 0 && store.Settings().Port == port, "random port persisted");
+    Reject(() => store.Initialize(1234), "reinitialization");
+    Reject(() => Options.Parse(["serve", "--web-listen", "10.0.0.1"]), "remote by default");
+    Reject(() => Options.Parse(["serve", "--web-listen", "::", "--remote-dashboard"]), "wildcard dashboard");
+    Reject(() => Options.Parse(["api"]), "missing readers");
+    var api = Options.Parse(["api", "--readers", data.FullName]);
+    Check(api.Port == 49743 && IPAddress.IsLoopback(api.Listen), "API defaults");
+    var first = store.IssueKey().Split('.');
+    var second = store.IssueKey().Split('.');
+    var id = first[2];
+    using var ecdh = ECDiffieHellman.Create();
+    ecdh.ImportPkcs8PrivateKey(store.Settings().ServerPkcs8, out _);
+    Check(first[0] == "fac1" && first[1] == Base64Url.EncodeToString(ecdh.ExportSubjectPublicKeyInfo()) &&
+        first[1] == second[1] && first[2] != second[2], "pairing identity");
+    var key = store.GetKey(id)!;
+    Check(key.SequenceEqual(SHA256.HashData(Base64Url.DecodeFromChars(first[3]))), "derived key");
+    CryptographicOperations.ZeroMemory(key);
+    Check(!store.GetKey(id)!.SequenceEqual(key) && store.GetKey("nonexistent") is null, "key access");
+    Check(!Directory.GetFiles(Path.Combine(data.FullName, "state"), "*.json")
+        .Any(path => File.ReadAllText(path).Contains(first[3])), "raw token absent");
+
+    using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var now = clock.GetUtcNow();
+    var example = new CertificateRow("example.org", now.AddDays(9), "RSA 2048", "dns-01");
+    var report = new Report(id, now, Nonce(), "2.5.0", [example]);
+    var body = Encode(report);
+    foreach (char suffix in Enumerable.Range(0, 128).Select(i => (char)i))
+    {
+        var value = new string('A', 21) + suffix;
+        bool canonical = "AQgw".Contains(suffix);
+        Check((Protocol.Decode(value, 16) != null) == canonical, "canonical ID trailing bits");
+        Check((Protocol.Parse(id, Encode(report with { Nonce = value })) != null) == canonical,
+            "canonical nonce trailing bits");
+        if (!canonical) Reject(() => Options.Parse(["revoke", value]), "malformed id");
+    }
+    var signature = signer.SignData(body, HashAlgorithmName.SHA256);
+    Check(!store.Accept(id, signer.ExportSubjectPublicKeyInfo(), signature, [.. body, (byte)' ']), "body altered");
+    Check(!Submit(store, signer, second[2], report), "signed id mismatch");
+    Check(!Submit(store, signer, id, report with { ReportedAt = now.AddMinutes(6) }), "future timestamp");
+    Check(!Submit(store, signer, id, report with { ReportedAt = now.AddMinutes(-6) }), "old timestamp");
+    Check(!Submit(store, signer, id, report with { Certificates = [null!] }), "null row");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { Website = new string('a', 254) }] }), "website limit");
+    Check(!Submit(store, signer, id, report with { Certificates = Enumerable.Repeat(example, 4097).ToArray() }), "row limit");
+    Check(!Submit(store, signer, id, report with { Nonce = null! }), "null nonce");
+    Check(!Submit(store, signer, id, report with { ClientId = null! }), "null id");
+    Check(!Submit(store, signer, id, report with { FastAcmeVersion = null! }), "null version");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { Website = null! }] }), "null website");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { CertificateType = null! }] }), "null certificate type");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { ChallengeType = null! }] }), "null challenge type");
+    Check(!Submit(store, signer, id, report with { Certificates = null! }), "null certificates");
+    Check(Protocol.Parse(id, Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(body).Replace("+00:00", "Z"))) != null, "UTC Z");
+    Check(Protocol.Parse(id, Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(body).Replace("+00:00", ""))) == null, "zone required");
+    Check(Protocol.Parse(id, Encoding.UTF8.GetBytes("{\"nonce\":\"dup\"," + Encoding.UTF8.GetString(body)[1..])) == null, "duplicate key");
+    Check(Submit(store, signer, id, report), "first signed report");
+    Check(store.Rows().Single().LastUpdated == now, "receipt time");
+    var reopened = new CollectorStore(data.FullName, clock);
+    Check(!Submit(reopened, signer, id, report), "replay across restart");
+    Check(!Submit(reopened, signer, id, report with { ReportedAt = now.AddSeconds(1) }), "reused nonce");
+    Check(!Submit(reopened, signer, id, report with { ReportedAt = now.AddSeconds(-1), Nonce = Nonce() }), "rollback");
+    var fresh = report with { ReportedAt = now.AddSeconds(1), Nonce = Nonce() };
+    Check(!Submit(reopened, other, id, fresh), "client key replacement");
+    Check(Submit(reopened, signer, id, fresh), "setup retry by same signer");
+    Check(Submit(store, other, second[2], report with { ClientId = second[2] }), "second client");
+    Check(store.Rows().Count == 2, "independent snapshots");
+    Check(Submit(store, signer, id, fresh with { ReportedAt = now.AddSeconds(2), Nonce = Nonce(), Certificates = [] })
+        && store.Rows().Count == 1, "full replacement with empty report");
+    var pending = store.IssueKey().Split('.')[2];
+    clock.UtcNow = now.AddMinutes(16);
+    Check(store.GetKey(pending) == null && store.GetKey(id) != null, "only pending keys expire");
+    Check(!Submit(store, signer, pending, report with { ClientId = pending, ReportedAt = clock.UtcNow }), "expired provisioning");
+    reopened.Revoke(second[2]);
+    Check(!Submit(store, other, second[2], fresh with { ClientId = second[2], ReportedAt = clock.UtcNow })
+        && store.Rows().Count == 0, "revocation overrides cached access");
+    var corrupted = store.IssueKey().Split('.')[2];
+    string name = "client-" + Convert.ToHexString(Base64Url.DecodeFromChars(corrupted)) + ".json";
+    File.WriteAllText(Path.Combine(data.FullName, "state", name), "{");
+    var recovered = new CollectorStore(data.FullName, clock);
+    Check(recovered.GetKey(corrupted) == null && recovered.GetKey(id) != null &&
+        recovered.Status().Contains("invalid client state"), "corrupt client isolated");
+
+    var html = Dashboard.Render([new DashboardRow("<site>", now, now.AddMinutes(-125),
+        "<key>", "<challenge>", "<version>")], now);
+    foreach (var field in new[] { "site", "key", "challenge", "version" })
+        Check(html.Contains($"&lt;{field}&gt;") && !html.Contains($"<{field}>"), "dashboard escaped " + field);
+    Check(html.Contains("2h 5m ago") && html.Contains("Expired"), "dashboard expiry and age");
+    var cutoff = new DateTimeOffset(2028, 1, 31, 10, 0, 0, TimeSpan.Zero);
+    DashboardRow Site(string host, DateTimeOffset expiry) =>
+        new(host, expiry, cutoff, "RSA 2048", "dns-01", "2.5.0");
+    var february = cutoff.AddMonths(1);
+    var ordered = Dashboard.Render([
+        Site("later.example", february.AddTicks(1)),
+        Site("leap.example", february),
+        Site("now.example", cutoff)
+    ], cutoff);
+    var rowOne = ordered.IndexOf("<bdi>now.example</bdi>", StringComparison.Ordinal);
+    var rowTwo = ordered.IndexOf("<bdi>leap.example</bdi>", StringComparison.Ordinal);
+    var rowThree = ordered.IndexOf("<bdi>later.example</bdi>", StringComparison.Ordinal);
+    Check(rowOne >= 0 && rowOne < rowTwo && rowTwo < rowThree, "earliest expiry first");
+    Check(ordered[rowOne..rowTwo].Contains("class=\"expiry expired\"") &&
+          ordered[rowTwo..rowThree].Contains("class=\"expiry soon\"") &&
+          ordered[rowThree..].Contains("class=\"expiry valid\""), "inclusive calendar month in leap year");
+    await CheckDashboard(store, data.FullName, remote: false);
+    await CheckDashboard(store, data.FullName, remote: true);
+    await ApiTests.Run(store, data);
+    await UdpTests.Run(data.CreateSubdirectory("udp").FullName);
+    await CheckProcesses(data.CreateSubdirectory("processes").FullName);
+    Console.WriteLine("Collector storage, report validation and HTTPS dashboard tests passed.");
+}
+finally
+{
+    data.Delete(recursive: true);
+}
+
+static async Task CheckProcesses(string directory)
+{
+    async Task<string> Execute(params string[] args)
+    {
+        var info = new ProcessStartInfo("dotnet")
+        {
+            CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        info.ArgumentList.Add(typeof(CollectorStore).Assembly.Location);
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        info.ArgumentList.Add("--data");
+        info.ArgumentList.Add(directory);
+        using var process = Process.Start(info)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Check(process.ExitCode == 0, "child CLI " + args[0]);
+        return (await output).Trim();
+    }
+
+    await Execute("init", "--port", "54321");
+    var store = new CollectorStore(directory);
+    Check(store.Settings().Port == 54321, "configured port");
+    using var certificate = store.LoadCertificate();
+    Check((await Execute("server-cert")).ReplaceLineEndings() == certificate.ExportCertificatePem().ReplaceLineEndings(),
+        "public PEM export");
+    var issued = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Execute("key")));
+    var ids = issued.Select(key => key.Split('.')[2]).ToArray();
+    Check(ids.Distinct().Count() == 4 && ids.All(id => store.GetKey(id) != null), "concurrent enrollment");
+    var now = DateTimeOffset.UtcNow;
+    var report = new Report(ids[0], now, Nonce(), "2.5.0", []);
+    bool[] racing = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => Task.Run(() =>
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        return Submit(new CollectorStore(directory), key, ids[0], report with { Nonce = Nonce() });
+    })));
+    Check(racing.Count(value => value) == 1, "atomic first key binding");
+    await Task.WhenAll(ids.Select(id => Execute("revoke", id)));
+    Check(ids.All(id => new CollectorStore(directory).GetKey(id) == null), "simultaneous revocation");
+    Console.WriteLine("Cross-process issuance, binding and revocation tests passed.");
+}
+
+static string Nonce() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(16));
+static byte[] Encode(Report report) => JsonSerializer.SerializeToUtf8Bytes(report, JsonSerializerOptions.Web);
+static bool Submit(CollectorStore store, ECDsa key, string id, Report report)
+{
+    byte[] body = Encode(report);
+    return store.Accept(id, key.ExportSubjectPublicKeyInfo(), key.SignData(body, HashAlgorithmName.SHA256), body);
+}
+
+static async Task CheckDashboard(CollectorStore store, string directory, bool remote)
+{
+    string password = store.RotatePassword();
+    using var cert = store.LoadCertificate();
+    var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, remote);
+    await using var app = CollectorServer.Create(options, store, cert);
+    await app.StartAsync();
+    using var client = new HttpClient(new HttpClientHandler
+    {
+        UseProxy = false,
+        ServerCertificateCustomValidationCallback = (_, server, _, _) => cert.Equals(server)
+    }) { BaseAddress = new Uri(app.Urls.Single()) };
+    Check((await client.PostAsync("/v1/report", null)).StatusCode == HttpStatusCode.NotFound, "dashboard does not take reports");
+    if (remote)
+    {
+        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.Unauthorized, "authentication required on loopback");
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+            Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
+    }
+    else
+    {
+        client.DefaultRequestHeaders.Host = "example.org";
+        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.NotFound, "foreign Host");
+        client.DefaultRequestHeaders.Host = null;
+    }
+    using var response = await client.GetAsync("/");
+    Check(response.IsSuccessStatusCode && response.Headers.CacheControl?.NoStore == true, "dashboard and no-store");
+    if (remote)
+    {
+        store.RotatePassword();
+        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.Unauthorized, "immediate password rotation");
+    }
+    await app.StopAsync();
+}
+
+static void Check(bool passed, string name)
+{
+    if (!passed) throw new Exception($"Check failed: {name}");
+}
+
+static void Reject(Action operation, string name)
+{
+    try { operation(); }
+    catch (CollectorException) { return; }
+    throw new Exception($"Expected rejection: {name}");
+}
+
+internal sealed class TestClock : TimeProvider
+{
+    public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
+    public override DateTimeOffset GetUtcNow() => UtcNow;
+}
