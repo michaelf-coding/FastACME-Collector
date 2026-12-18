@@ -42,19 +42,24 @@ internal sealed class StateFiles(string data)
             throw new CollectorException("State directory must not be a symbolic link or junction.");
         if (OperatingSystem.IsWindows())
         {
-            var current = CurrentUser();
             var acl = directory.GetAccessControl();
-            var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
             if (!acl.AreAccessRulesProtected)
                 throw new CollectorException("State directory permissions must be private.");
-            foreach (var rule in rules)
-                if (rule.AccessControlType == AccessControlType.Allow && !rule.IdentityReference.Equals(current))
-                    throw new CollectorException("State directory must be private to the account that ran init.");
+            if (AllowsOtherAccounts(acl))
+                throw new CollectorException("State directory must be private to the account that ran init.");
         }
         else if ((File.GetUnixFileMode(folder) & ~PrivateDirectory) != 0)
         {
             throw new CollectorException("State directory must have mode 0700.");
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool AllowsOtherAccounts(FileSystemSecurity acl)
+    {
+        var current = CurrentUser();
+        var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
+        return rules.Any(rule => rule.AccessControlType == AccessControlType.Allow && !rule.IdentityReference.Equals(current));
     }
 
     [SupportedOSPlatform("windows")]
@@ -77,6 +82,24 @@ internal sealed class StateFiles(string data)
         return (file.LastWriteTimeUtc, file.Exists ? file.Length : -1);
     }
     public void Delete(string name) => File.Delete(Path.Combine(folder, name));
+
+    // Move a private staged file into place in one operation under the state lock.
+    public void Replace(string staged, string active)
+    {
+        string path = Path.Combine(folder, staged);
+        if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) || (OperatingSystem.IsWindows()
+                ? AllowsOtherAccounts(new FileInfo(path).GetAccessControl())
+                : (File.GetUnixFileMode(path) & ~PrivateFile) != 0))
+            throw new CollectorException("The staged identity must be a private file in the state directory.");
+        try
+        {
+            File.Move(path, Path.Combine(folder, active), overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new CollectorException("Could not activate the staged identity. Check file permissions and locks.");
+        }
+    }
 
     public FileStream Lock()
     {

@@ -1,5 +1,16 @@
 # Deploy FastACME Collector
 
+## Verify a release
+
+Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/michaelf-coding/FastACME-Collector/releases). Use GitHub CLI to verify the provenance of the checksum file before comparing your archive to it.
+
+```sh
+gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+Check that the verified source tag matches the release and that the requested archive reports `OK`. On Windows use `Get-FileHash -Algorithm SHA256 .\FastACME-Collector.v1.1.1.win-x64.zip` and compare the full digest against the verified manifest. Stop if either check fails. Extract into a new directory and keep state outside it.
+
 Use a dedicated, unprivileged account. Install the binaries in an administrator-controlled directory and keep writable state elsewhere. If building locally, publish for the target machine. Replace `linux-x64` with `win-x64` for 64-bit Windows.
 
 ```sh
@@ -52,6 +63,8 @@ Anyone with loopback access can view the default dashboard. A local reverse prox
 For direct access over a VPN, also set `--web-listen` to the private interface IP. A non-loopback address requires password mode. Wildcard web binds are rejected. `--web-port` changes the TCP port. The initial certificate covers `localhost`, `127.0.0.1` and `::1`. Add other names with `renew-cert --name`, or install a certificate from a certificate authority. Both are described in [TLS certificate](certificates.md#self-signed-certificate).
 
 ## State and recovery
+
+Before upgrading from 1.0, stop both processes and save a complete backup of the 1.0 state. Collector 1.1 reads the earlier format and writes additional fields. A 1.0 reader can reject the new records even on reporting-only installations. To roll back, restore the matching pre-upgrade state and binary together. Changes since the backup require reconciliation before the service is reopened.
 
 Without `--data`, state lives under `FastACME-Collector/state` in the account's local application data directory. With `--data PATH`, it lives under `PATH/state`. Keep it on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Files include the reporting private key, TLS identity, derived client secrets, signing public keys, replay state and latest snapshots. With [host management](management.md) they also include the passphrase-encrypted management key and the signed command queues.
 

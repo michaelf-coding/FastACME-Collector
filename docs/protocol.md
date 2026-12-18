@@ -79,7 +79,7 @@ signature = ECDSA over the body bytes
   "clientId": "lI_mA_YdwDa1xZbcCf484w",
   "reportedAt": "2027-01-15T12:00:00+00:00",
   "nonce": "lI_mA_YdwDa1xZbcCf484w",
-  "fastAcmeVersion": "2.5.0",
+  "fastAcmeVersion": "2.6.1",
   "certificates": [
     { "website": "example.org", "expiresAt": "2027-03-16T12:00:00+00:00",
       "certificateType": "ECDSA P-256", "challengeType": "http-01" }
@@ -217,7 +217,7 @@ A host checks each command in this order and stops at the first failure:
 
 A command that fails rule 1, 2 or 3 is discarded without a result and without a change to `lastSequence`. A command that fails rule 4 or 5 sets `lastSequence` and produces a `rejected` result with reason `expired` or `capability`. A command that passes sets `lastSequence` before the action starts, so it runs at most once, and then produces `applied` or `failed`.
 
-The host enforces its own limits regardless of the commands it receives. It allows one forced renewal per certificate per 24 hours, and it never runs a command and a scheduled renewal on the same renewal together.
+The host enforces its own limits regardless of the commands it receives. It allows one forced renewal per renewal ID per 24 hours, and it never runs a command and a scheduled renewal on the same renewal together.
 
 ### Delivery
 

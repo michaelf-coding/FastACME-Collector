@@ -16,6 +16,7 @@ if (args is ["--vectors"])
 var data = Directory.CreateTempSubdirectory("FastACME-Collector-tests-");
 try
 {
+    CheckUpgrade(data.CreateSubdirectory("upgrade").FullName);
     var clock = new TestClock();
     var store = new CollectorStore(data.FullName, clock);
     var port = store.Initialize(0);
@@ -132,6 +133,55 @@ try
 finally
 {
     data.Delete(recursive: true);
+}
+
+static void CheckUpgrade(string directory)
+{
+    var clock = new TestClock();
+    var received = clock.UtcNow.AddMinutes(-1);
+    var files = new StateFiles(directory);
+    files.Create();
+    using var server = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+    using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    byte[] serverKey = server.ExportPkcs8PrivateKey();
+    byte[] secret = RandomNumberGenerator.GetBytes(32);
+    byte[] client = RandomNumberGenerator.GetBytes(16);
+    string id = Base64Url.EncodeToString(client);
+    string nonce = Nonce();
+
+    // Freeze the Collector 1.0 JSON layout independently of the current client and certificate records.
+    files.Write("identity.json", JsonSerializer.SerializeToUtf8Bytes(new { Port = 51877, ServerPkcs8 = serverKey }));
+    var rows = new[]
+    {
+        new { Website = "one.example", ExpiresAt = received.AddDays(10), CertificateType = "RSA 2048", ChallengeType = "dns-01" },
+        new { Website = "two.example", ExpiresAt = received.AddDays(20), CertificateType = "ECDSA P-256", ChallengeType = "http-01" }
+    };
+    files.Write($"client-{Convert.ToHexString(client)}.json", JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        Id = id,
+        Access = new { Secret = secret, PendingUntil = (DateTimeOffset?)null },
+        PublicKey = signer.ExportSubjectPublicKeyInfo(),
+        Snapshot = new
+        {
+            ClientId = id, ReportedAt = received.AddSeconds(-5), Nonce = nonce,
+            FastAcmeVersion = "2.6.0", Certificates = rows
+        },
+        ReceivedAt = received,
+        Nonces = new[] { nonce }
+    }));
+
+    var store = new CollectorStore(directory, clock);
+    var settings = store.Settings();
+    Check(settings.Port == 51877 && settings.ServerPkcs8.SequenceEqual(serverKey) &&
+        store.GetKey(id)!.SequenceEqual(secret), "Collector 1.0 reporting identity and pairing");
+    var expected = rows.Select(r => new DashboardRow(r.Website, r.ExpiresAt, received, r.CertificateType, r.ChallengeType, "2.6.0"));
+    Check(store.Rows().SequenceEqual(expected), "Collector 1.0 rows and original receipt time");
+    var next = new Report(id, clock.UtcNow, nonce, "2.6.0", rows.Select(r =>
+        new CertificateRow(r.Website, r.ExpiresAt, r.CertificateType, r.ChallengeType)).ToArray());
+    Check(!Submit(store, signer, id, next), "Collector 1.0 nonce history");
+    Check(Submit(store, signer, id, next with { Nonce = Nonce() }) &&
+        new CollectorStore(directory, clock).Rows().SequenceEqual(expected.Select(r => r with { LastUpdated = clock.UtcNow })),
+        "Collector 1.0 pairing accepts the next report and survives reopening");
 }
 
 static async Task CheckProcesses(string directory)
