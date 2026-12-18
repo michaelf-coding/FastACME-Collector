@@ -1,0 +1,517 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+
+namespace FastACME.Collector;
+
+// Dashboard auth mode and the TLS identity shared by the dashboard and the read API.
+internal sealed partial class CollectorStore
+{
+    private sealed record Preferences(string DashboardAuth);
+
+    public const int DefaultDays = 730;
+    public const int MaxDays = 825; // Apple platforms reject server certificates valid for longer.
+    private const string PreferencesFile = "settings.json";
+    private const string NextCertificateFile = "dashboard-next.pfx";
+    private const string PendingKeyFile = "dashboard-pending.key";
+    private const string ServerAuthentication = "1.3.6.1.5.5.7.3.1";
+    private static readonly string[] Sha2Signatures =
+    [
+        "1.2.840.113549.1.1.10", "1.2.840.113549.1.1.11", "1.2.840.113549.1.1.12", "1.2.840.113549.1.1.13",
+        "1.2.840.10045.4.3.2", "1.2.840.10045.4.3.3", "1.2.840.10045.4.3.4"
+    ];
+    private long nextModeRefresh;
+    private bool passwordMode = true;
+
+    // "local" serves loopback clients without a password. "password" requires it on every request.
+    public string DashboardAuth()
+    {
+        try
+        {
+            if (!files.Exists(PreferencesFile))
+                return "local";
+            var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile),
+                JsonSerializerOptions.Strict);
+            return preferences?.DashboardAuth == "local" ? "local" : "password";
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return "password"; // Fail closed when the stored mode cannot be read.
+        }
+    }
+
+    // Re-read at most once per second so a mode change reaches a running server.
+    public bool PasswordMode
+    {
+        get
+        {
+            lock (cacheLock)
+            {
+                if (Stopwatch.GetTimestamp() >= nextModeRefresh)
+                {
+                    nextModeRefresh = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+                    passwordMode = DashboardAuth() == "password";
+                }
+                return passwordMode;
+            }
+        }
+    }
+
+    public void SetDashboardAuth(string mode)
+    {
+        ReadIdentity();
+        using var guard = files.Lock();
+        if (mode == "password" && !HasPassword)
+            throw new CollectorException("Run dashboard-key before selecting password mode.");
+        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(new Preferences(mode)));
+        lock (cacheLock) nextModeRefresh = 0;
+    }
+
+    // Modification time and size of the active identity file. A change triggers a reload.
+    public (DateTime Modified, long Length) CertificateStamp() => files.Stamp(CertificateFile);
+
+    // Leaf certificate with its private key first, then the intermediates sent to clients.
+    public X509Certificate2Collection LoadIdentity() => LoadIdentity(files.Read(CertificateFile));
+
+    private X509Certificate2Collection LoadIdentity(byte[] pfx)
+    {
+        files.Check();
+        var loaded = X509CertificateLoader.LoadPkcs12Collection(pfx, null,
+            OperatingSystem.IsWindows() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet);
+        var ordered = new X509Certificate2Collection();
+        foreach (var certificate in loaded.Where(c => c.HasPrivateKey).Take(1)) ordered.Add(certificate);
+        if (ordered.Count != 1)
+            throw new CryptographicException("The TLS identity has no private key.");
+        foreach (var certificate in loaded)
+            if (!ReferenceEquals(certificate, ordered[0])) ordered.Add(certificate);
+        return ordered;
+    }
+
+    // Public certificates of the active identity, or of the staged one.
+    public string CertificateChainPem(bool staged = false)
+    {
+        if (staged && !files.Exists(NextCertificateFile))
+            throw new CollectorException("No staged certificate. Use --stage first.");
+        var identity = LoadIdentity(files.Read(staged ? NextCertificateFile : CertificateFile));
+        try
+        {
+            return string.Join(Environment.NewLine, identity.Select(c => c.ExportCertificatePem()));
+        }
+        finally
+        {
+            foreach (var certificate in identity) certificate.Dispose();
+        }
+    }
+
+    // Fingerprint, expiry and names of the active certificate, and of a staged one if present.
+    public string CertificateStatus()
+    {
+        var text = new StringBuilder();
+        Append(text, "Dashboard certificate", files.Read(CertificateFile));
+        if (files.Exists(NextCertificateFile))
+            Append(text, "Staged certificate", files.Read(NextCertificateFile));
+        if (files.Exists(PendingKeyFile))
+            text.AppendLine("A signing request is pending. Install its certificate with import-cert --cert FILE.");
+        return text.ToString();
+    }
+
+    private void Append(StringBuilder text, string label, byte[] pfx)
+    {
+        var identity = LoadIdentity(pfx);
+        try
+        {
+            var leaf = identity[0];
+            int days = (int)Math.Floor((leaf.NotAfter.ToUniversalTime() - time.GetUtcNow().UtcDateTime).TotalDays);
+            text.AppendLine($"{label} SHA256: {leaf.GetCertHashString(HashAlgorithmName.SHA256)}")
+                .AppendLine($"{label} expires: {leaf.NotAfter.ToUniversalTime():yyyy-MM-dd} " +
+                    (days < 0 ? "(expired)" : $"({days} days)"))
+                .AppendLine($"{label} names: {string.Join(", ", Names(leaf))}")
+                .AppendLine($"{label} issuer: " +
+                    (leaf.SubjectName.RawData.AsSpan().SequenceEqual(leaf.IssuerName.RawData) ? "self-signed" : leaf.Issuer));
+        }
+        finally
+        {
+            foreach (var certificate in identity) certificate.Dispose();
+        }
+    }
+
+    private static List<string> Names(X509Certificate2 certificate)
+    {
+        var names = new List<string>();
+        foreach (var extension in certificate.Extensions.OfType<X509SubjectAlternativeNameExtension>())
+        {
+            names.AddRange(extension.EnumerateDnsNames());
+            names.AddRange(extension.EnumerateIPAddresses().Select(address => address.ToString()));
+        }
+        return names;
+    }
+
+    // Replaces the TLS identity with a new self-signed certificate. Reporter pairings are unaffected.
+    // Without names, the extra names of the current certificate are kept.
+    public string RenewCertificate(int days, string[]? names, bool stage)
+    {
+        ReadIdentity();
+        using var guard = files.Lock();
+        if (names == null)
+        {
+            using var current = LoadCertificate();
+            names = Names(current).ToArray();
+        }
+        files.Write(stage ? NextCertificateFile : CertificateFile, SelfSigned(time.GetUtcNow(), days, names));
+        if (!stage) files.Delete(NextCertificateFile);
+        return CertificateStatus();
+    }
+
+    public string ActivateCertificate()
+    {
+        ReadIdentity();
+        using var guard = files.Lock();
+        if (!files.Exists(NextCertificateFile))
+            throw new CollectorException("No staged certificate. Use --stage first.");
+        files.Write(CertificateFile, files.Read(NextCertificateFile));
+        files.Delete(NextCertificateFile);
+        return CertificateStatus();
+    }
+
+    private static byte[] SelfSigned(DateTimeOffset now, int days, string[] names)
+    {
+        if (days is < 1 or > MaxDays)
+            throw new CollectorException($"Certificate validity must be between 1 and {MaxDays} days.");
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection
+        {
+            new(ServerAuthentication)
+        }, false));
+        request.CertificateExtensions.Add(AlternativeNames(["localhost", "127.0.0.1", "::1", .. names]).Build());
+        using var certificate = request.CreateSelfSigned(now.AddDays(-1), now.AddDays(days - 1));
+        return certificate.Export(X509ContentType.Pfx);
+    }
+
+    private static SubjectAlternativeNameBuilder AlternativeNames(IEnumerable<string> names)
+    {
+        var builder = new SubjectAlternativeNameBuilder();
+        var distinct = names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (distinct.Length > 35)
+            throw new CollectorException("Provide at most 32 names.");
+        foreach (string name in distinct)
+        {
+            if (IPAddress.TryParse(name, out var address))
+                builder.AddIpAddress(address);
+            else if (name.Length <= 253 && Uri.CheckHostName(name) == UriHostNameType.Dns)
+                builder.AddDnsName(name);
+            else
+                throw new CollectorException($"Invalid certificate name: {name}");
+        }
+        return builder;
+    }
+
+    // Creates a key that stays in the state directory and returns a signing request for it.
+    public string CreateSigningRequest(string[] names)
+    {
+        ReadIdentity();
+        if (names.Length == 0)
+            throw new CollectorException("Provide at least one --name.");
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest($"CN={names[0]}", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(AlternativeNames(names).Build());
+        string pem = request.CreateSigningRequestPem();
+        using var guard = files.Lock();
+        files.Write(PendingKeyFile, Encoding.ASCII.GetBytes(key.ExportPkcs8PrivateKeyPem()));
+        return pem;
+    }
+
+    // Validates a certificate chain and private key, then makes them the TLS identity.
+    // keyPem null selects the key created by CreateSigningRequest.
+    public string ImportCertificate(string? chainPem, string? keyPem, byte[]? pfx, Func<string>? passphrase, bool stage)
+    {
+        ReadIdentity();
+        using var guard = files.Lock();
+        var now = time.GetUtcNow();
+        bool pending = pfx == null && keyPem == null;
+        if (pending && !files.Exists(PendingKeyFile))
+            throw new CollectorException("Provide --key or --pfx, or create a signing request with new-csr first.");
+
+        var candidate = new X509Certificate2Collection();
+        try
+        {
+            try
+            {
+                if (pfx != null)
+                {
+                    var loaded = LoadPkcs12(pfx, passphrase);
+                    candidate.AddRange(loaded);
+                    var leaf = loaded.FirstOrDefault(c => c.HasPrivateKey) ??
+                        throw new CollectorException("The PFX file has no private key.");
+                    candidate.Remove(leaf);
+                    candidate.Insert(0, leaf);
+                    Sort(candidate, now);
+                }
+                else
+                {
+                    var chain = new X509Certificate2Collection();
+                    chain.ImportFromPem(chainPem);
+                    candidate.AddRange(chain);
+                    if (chain.Count == 0)
+                        throw new CollectorException("The certificate file holds no PEM certificate.");
+                    string key = keyPem ?? Encoding.ASCII.GetString(files.Read(PendingKeyFile));
+                    var leaf = WithPrivateKey(chain[0], key, passphrase);
+                    candidate[0].Dispose();
+                    candidate[0] = leaf;
+                }
+            }
+            catch (Exception e) when (e is CryptographicException or ArgumentException)
+            {
+                throw new CollectorException("The certificate or private key could not be read, or they do not match.");
+            }
+
+            string? warning = Validate(candidate, now);
+            byte[] identity = candidate.Export(X509ContentType.Pfx)!;
+            Handshake(identity);
+            files.Write(stage ? NextCertificateFile : CertificateFile, identity);
+            if (!stage) files.Delete(NextCertificateFile);
+            if (pending) files.Delete(PendingKeyFile);
+            return CertificateStatus() + (warning == null ? "" : warning + Environment.NewLine);
+        }
+        finally
+        {
+            foreach (var certificate in candidate) certificate.Dispose();
+        }
+    }
+
+    private static X509Certificate2Collection LoadPkcs12(byte[] pfx, Func<string>? passphrase)
+    {
+        var flags = X509KeyStorageFlags.Exportable |
+            (OperatingSystem.IsWindows() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet);
+        try
+        {
+            return X509CertificateLoader.LoadPkcs12Collection(pfx, null, flags);
+        }
+        catch (CryptographicException) when (passphrase != null)
+        {
+            return X509CertificateLoader.LoadPkcs12Collection(pfx, passphrase(), flags);
+        }
+    }
+
+    private static X509Certificate2 WithPrivateKey(X509Certificate2 leaf, string pem, Func<string>? passphrase)
+    {
+        bool encrypted = pem.Contains("ENCRYPTED", StringComparison.Ordinal);
+        if (encrypted && passphrase == null)
+            throw new CollectorException("The private key is encrypted and no passphrase was provided.");
+        using var ecdsaPublic = leaf.GetECDsaPublicKey();
+        if (ecdsaPublic != null)
+        {
+            using var key = ECDsa.Create();
+            if (encrypted) key.ImportFromEncryptedPem(pem, passphrase!()); else key.ImportFromPem(pem);
+            return leaf.CopyWithPrivateKey(key);
+        }
+        using var rsa = RSA.Create();
+        if (encrypted) rsa.ImportFromEncryptedPem(pem, passphrase!()); else rsa.ImportFromPem(pem);
+        return leaf.CopyWithPrivateKey(rsa);
+    }
+
+    // Returns a warning for the operator, or null. Throws when a check fails.
+    private static string? Validate(X509Certificate2Collection candidate, DateTimeOffset now)
+    {
+        if (candidate.Count > 8)
+            throw new CollectorException("Provide the leaf certificate and at most 7 intermediates.");
+        var leaf = candidate[0];
+        if (!leaf.HasPrivateKey)
+            throw new CollectorException("The leaf certificate has no matching private key.");
+        using (var ecdsa = leaf.GetECDsaPublicKey())
+        using (var rsa = leaf.GetRSAPublicKey())
+        {
+            string? curve = ecdsa?.ExportParameters(false).Curve.Oid.Value;
+            bool accepted = rsa is { KeySize: >= 2048 } || (ecdsa != null &&
+                (curve == ECCurve.NamedCurves.nistP256.Oid.Value || curve == ECCurve.NamedCurves.nistP384.Oid.Value));
+            if (!accepted)
+                throw new CollectorException("Use an ECDSA P-256 or P-384 key, or an RSA key of at least 2048 bits.");
+        }
+        if (candidate.Any(c => !Sha2Signatures.Contains(c.SignatureAlgorithm.Value)))
+            throw new CollectorException("Every certificate must be signed with SHA-256, SHA-384 or SHA-512.");
+        if (now < leaf.NotBefore.ToUniversalTime() || now >= leaf.NotAfter.ToUniversalTime())
+            throw new CollectorException("The leaf certificate is not valid at the current time.");
+        if (leaf.Extensions.OfType<X509BasicConstraintsExtension>().Any(b => b.CertificateAuthority))
+            throw new CollectorException("The leaf certificate is a CA certificate.");
+        var usages = leaf.Extensions.OfType<X509EnhancedKeyUsageExtension>().ToArray();
+        if (usages.Length > 0 && !usages.Any(u => u.EnhancedKeyUsages.Cast<Oid>().Any(o => o.Value == ServerAuthentication)))
+            throw new CollectorException("The leaf certificate does not allow server authentication.");
+        var names = Names(leaf);
+        if (names.Count == 0)
+            throw new CollectorException("The leaf certificate has no subject alternative name.");
+
+        // Each provided certificate must be the verified issuer of the one before it.
+        using var chain = Chain(candidate, now);
+        const X509ChainStatusFlags tolerated = X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain;
+        if (chain.ChainElements.Count < candidate.Count ||
+            candidate.Where((c, i) => !chain.ChainElements[i].Certificate.RawData.AsSpan().SequenceEqual(c.RawData)).Any() ||
+            chain.ChainElements.Take(candidate.Count).Any(e => e.ChainElementStatus.Any(s => (s.Status & ~tolerated) != 0)))
+            throw new CollectorException(
+                "The chain is not valid. Provide the leaf first, then each issuing certificate in order, all currently valid.");
+
+        var warnings = new List<string>();
+        if (leaf.NotAfter.ToUniversalTime() < now.UtcDateTime.AddDays(30))
+            warnings.Add("Warning: the certificate expires within 30 days.");
+        if (!names.Contains("localhost", StringComparer.OrdinalIgnoreCase))
+            warnings.Add("Warning: the certificate does not cover localhost. Loopback access will show a name mismatch.");
+        return warnings.Count == 0 ? null : string.Join(Environment.NewLine, warnings);
+    }
+
+    // Builds the path from the leaf using only the provided certificates and local stores.
+    private static X509Chain Chain(X509Certificate2Collection candidate, DateTimeOffset now)
+    {
+        var chain = new X509Chain();
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.DisableCertificateDownloads = true;
+        chain.ChainPolicy.VerificationTime = now.UtcDateTime;
+        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+        chain.ChainPolicy.ExtraStore.AddRange(candidate);
+        chain.Build(candidate[0]);
+        return chain;
+    }
+
+    // PKCS#12 files define no order, so issuers are sorted from the leaf upward.
+    // Certificates outside the path stay at the end and fail validation.
+    private static void Sort(X509Certificate2Collection candidate, DateTimeOffset now)
+    {
+        using var chain = Chain(candidate, now);
+        int next = 1;
+        foreach (var element in chain.ChainElements.Skip(1))
+        {
+            var match = candidate.Skip(next)
+                .FirstOrDefault(c => c.RawData.AsSpan().SequenceEqual(element.Certificate.RawData));
+            if (match == null)
+                break;
+            candidate.Remove(match);
+            candidate.Insert(next++, match);
+        }
+    }
+
+    // Completes a TLS handshake on loopback with the identity exactly as a server would load it.
+    private void Handshake(byte[] pfx)
+    {
+        var identity = LoadIdentity(pfx);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        try
+        {
+            listener.Start();
+            byte[] expected = identity[0].RawData;
+            var intermediates = new X509Certificate2Collection();
+            intermediates.AddRange(identity.Skip(1).ToArray());
+            var context = SslStreamCertificateContext.Create(identity[0], intermediates, offline: true);
+            var serving = Task.Run(async () =>
+            {
+                using var socket = await listener.AcceptTcpClientAsync();
+                await using var stream = new SslStream(socket.GetStream());
+                await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificateContext = context,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                });
+            });
+            using var client = new TcpClient { ReceiveTimeout = 10_000, SendTimeout = 10_000 };
+            client.Connect((IPEndPoint)listener.LocalEndpoint);
+            using var secure = new SslStream(client.GetStream(), false,
+                (_, certificate, _, _) => certificate != null && certificate.GetRawCertData().AsSpan().SequenceEqual(expected));
+            secure.AuthenticateAsClient(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+            });
+            if (!serving.Wait(TimeSpan.FromSeconds(10)))
+                throw new AuthenticationException();
+        }
+        catch (Exception e) when (e is AuthenticationException or IOException or SocketException or
+            CryptographicException or AggregateException)
+        {
+            throw new CollectorException("A TLS handshake with this certificate and key failed. Nothing was changed.");
+        }
+        finally
+        {
+            listener.Stop();
+            foreach (var certificate in identity) certificate.Dispose();
+        }
+    }
+}
+
+// Serves the current TLS identity to both listeners and reloads it when the file changes.
+internal sealed class CertificateSource : IDisposable
+{
+    private readonly CollectorStore store;
+    private readonly Action<string>? log;
+    private readonly object gate = new();
+    private X509Certificate2Collection identity;
+    private SslStreamCertificateContext context;
+    private (DateTime Modified, long Length) stamp;
+    private (DateTime Modified, long Length)? failed;
+    private long nextCheck;
+
+    public CertificateSource(CollectorStore store, Action<string>? log = null)
+    {
+        this.store = store;
+        this.log = log;
+        stamp = store.CertificateStamp();
+        identity = store.LoadIdentity();
+        context = Context(identity);
+    }
+
+    public X509Certificate2 Leaf
+    {
+        get { lock (gate) return identity[0]; }
+    }
+
+    // Called for every new connection. The file is checked at most once per second.
+    public SslStreamCertificateContext Current()
+    {
+        lock (gate)
+        {
+            if (Stopwatch.GetTimestamp() < nextCheck)
+                return context;
+            nextCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            var current = store.CertificateStamp();
+            if (current == stamp || current == failed)
+                return context;
+            try
+            {
+                var loaded = store.LoadIdentity();
+                var replaced = identity;
+                (identity, context, stamp, failed) = (loaded, Context(loaded), current, null);
+                log?.Invoke($"TLS certificate reloaded. SHA256 {loaded[0].GetCertHashString(HashAlgorithmName.SHA256)}.");
+                // Handshakes in progress may still use the previous certificate.
+                _ = Task.Delay(TimeSpan.FromMinutes(1)).ContinueWith(_ =>
+                {
+                    foreach (var certificate in replaced) certificate.Dispose();
+                }, TaskScheduler.Default);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or
+                CollectorException)
+            {
+                // A file that failed to load is not read again until it changes.
+                failed = current;
+                log?.Invoke($"TLS certificate reload failed ({e.GetType().Name}). The previous certificate stays active.");
+            }
+            return context;
+        }
+    }
+
+    private static SslStreamCertificateContext Context(X509Certificate2Collection identity)
+    {
+        var intermediates = new X509Certificate2Collection();
+        intermediates.AddRange(identity.Skip(1).ToArray());
+        return SslStreamCertificateContext.Create(identity[0], intermediates, offline: true);
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+            foreach (var certificate in identity) certificate.Dispose();
+    }
+}

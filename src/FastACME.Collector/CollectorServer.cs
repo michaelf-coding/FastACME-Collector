@@ -1,6 +1,8 @@
 using System.Net;
+using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 
 namespace FastACME.Collector;
 
@@ -25,14 +27,20 @@ internal static class CollectorServer
         return builder;
     }
 
-    public static WebApplication Create(Options options, CollectorStore store, X509Certificate2 certificate)
+    // With a certificate source, a renewed or imported certificate is served without restart.
+    public static WebApplication Create(Options options, CollectorStore store, X509Certificate2 certificate,
+        CertificateSource? source = null)
     {
         var builder = Builder();
+        var fixedContext = source == null ? SslStreamCertificateContext.Create(certificate, null, offline: true) : null;
         builder.WebHost.ConfigureKestrel(server => server.Listen(options.WebListen, options.WebPort,
-            endpoint => endpoint.UseHttps(tls =>
+            endpoint => endpoint.UseHttps(new TlsHandshakeCallbackOptions
             {
-                tls.ServerCertificate = certificate;
-                tls.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
+                {
+                    ServerCertificateContext = source?.Current() ?? fixedContext,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                })
             })));
 
         var app = builder.Build();
@@ -47,22 +55,38 @@ internal static class CollectorServer
             response.Headers["Referrer-Policy"] = "no-referrer";
             response.Headers.ContentSecurityPolicy =
                 "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
-            if (!HttpMethods.IsGet(request.Method) || request.Path != "/" ||
-                (!options.RemoteDashboard && !IsLocal(context)))
+            // The launch flag forces password mode. Otherwise the stored mode applies.
+            bool password = options.RemoteDashboard || store.PasswordMode;
+            if (!HttpMethods.IsGet(request.Method) || request.Path != "/" || (!password && !IsLocal(context)))
             {
                 response.StatusCode = StatusCodes.Status404NotFound;
                 return;
             }
-            if (options.RemoteDashboard && !store.Authenticate(request.Headers.Authorization.ToString()))
+            if (password && !store.Authenticate(request.Headers.Authorization.ToString()))
             {
                 response.Headers.WWWAuthenticate = "Basic realm=\"FastACME Collector\"";
                 response.StatusCode = StatusCodes.Status401Unauthorized;
                 return;
             }
             response.ContentType = "text/html; charset=utf-8";
-            await response.WriteAsync(Dashboard.Render(store.Rows()), context.RequestAborted);
+            var expires = (source?.Leaf ?? certificate).NotAfter.ToUniversalTime();
+            string? notice = expires < DateTime.UtcNow.AddDays(30)
+                ? $"The collector's TLS certificate expires on {expires:MMM d, yyyy}. Renew it with renew-cert or import-cert."
+                : null;
+            await response.WriteAsync(Dashboard.Render(store.Rows(), DateTimeOffset.UtcNow, notice), context.RequestAborted);
         });
         return app;
+    }
+
+    // A listener that remote clients can reach must require the dashboard password.
+    public static void CheckListener(Options options, CollectorStore store)
+    {
+        bool password = options.RemoteDashboard || store.DashboardAuth() == "password";
+        if (password && !store.HasPassword)
+            throw new CollectorException("Run dashboard-key before requiring a dashboard password.");
+        if (!password && !IPAddress.IsLoopback(options.WebListen))
+            throw new CollectorException(
+                "Non-loopback --web-listen requires password mode. Run dashboard-auth password or add --remote-dashboard.");
     }
 
     private static bool IsLocal(HttpContext context)

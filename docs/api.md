@@ -46,6 +46,8 @@ openssl x509 -in server.crt -noout -fingerprint -sha256
 
 On Windows, use `& $collector server-cert --data $data | Set-Content -Encoding ascii server.crt` with the [PowerShell variables](deployment.md#windows).
 
+The API loads a renewed or imported certificate within one second. Readers that trust the exported file need the new file before the change. Use a [staged replacement](certificates.md#staged-replacement) to distribute it first. With a certificate from a certificate authority, readers trust the authority's root instead, and the URL must use a name the certificate covers.
+
 Use curl with PEM support to retrieve all rows or every exact, case-insensitive match for one website.
 
 ```sh

@@ -9,8 +9,10 @@ namespace FastACME.Collector;
 
 internal static class ReportListener
 {
+    // acceptManaged handles version 2 requests. Without it, version 2 frames are dropped.
     public static async Task RunAsync(IPEndPoint endpoint, byte[] serverPkcs8, Func<string, byte[]?> getKey,
-        Func<string, byte[], byte[], byte[], bool> accept, CancellationToken cancellationToken)
+        Func<string, byte[], byte[], byte[], bool> accept, CancellationToken cancellationToken,
+        Func<string, byte[], byte[], byte[], Reply?>? acceptManaged = null, Action<string>? log = null)
     {
         using var server = ECDiffieHellman.Create();
         server.ImportPkcs8PrivateKey(serverPkcs8, out int consumed);
@@ -24,15 +26,17 @@ internal static class ReportListener
             ? IPAddress.Any : IPAddress.IPv6Any, 0);
         // One additional byte lets platforms truncating UDP reject oversized frames too.
         byte[] bytes = new byte[ReportFrame.Prefix + ReportFrame.Chunk + ReportFrame.Mac + 1];
-        var receiver = new Receiver(server, getKey, accept);
+        var receiver = new Receiver(server, getKey, accept, acceptManaged);
+        int failures = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
                 var read = await socket.ReceiveFromAsync(bytes, SocketFlags.None, source, cancellationToken);
-                byte[]? response = receiver.Process(bytes.AsSpan(0, read.ReceivedBytes), read.RemoteEndPoint);
-                if (response != null)
-                    await socket.SendToAsync(response, SocketFlags.None, read.RemoteEndPoint, cancellationToken);
+                byte[][]? response = receiver.Process(bytes.AsSpan(0, read.ReceivedBytes), read.RemoteEndPoint);
+                foreach (var datagram in response ?? [])
+                    await socket.SendToAsync(datagram, SocketFlags.None, read.RemoteEndPoint, cancellationToken);
+                failures = 0;
             }
             catch (SocketException e) when (e.SocketErrorCode is SocketError.MessageSize or
                 SocketError.ConnectionReset or SocketError.ConnectionRefused or SocketError.HostUnreachable or
@@ -43,6 +47,12 @@ internal static class ReportListener
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or CollectorException)
             {
                 receiver.Warn();
+            }
+            catch (Exception e) when (e is not OperationCanceledException && ++failures < 100)
+            {
+                // One request must not stop the listener. A persistent fault still ends it.
+                log?.Invoke($"Unexpected {e.GetType().Name} while handling a datagram.");
+                await Task.Delay(50, cancellationToken);
             }
         }
     }
@@ -58,7 +68,8 @@ internal static class ReportListener
     }
 
     internal sealed class Receiver(ECDiffieHellman server, Func<string, byte[]?> getKey,
-        Func<string, byte[], byte[], byte[], bool> accept)
+        Func<string, byte[], byte[], byte[], bool> accept,
+        Func<string, byte[], byte[], byte[], Reply?>? acceptManaged = null)
     {
         // Entries are allocated only after the full frame MAC passes. One transfer per
         // enrolled identity, with an additional global cap on in-flight memory.
@@ -73,7 +84,7 @@ internal static class ReportListener
             Console.Error.WriteLine("Unable to read or persist report state. Check storage permissions and free space.");
         }
 
-        internal byte[]? Process(ReadOnlySpan<byte> bytes, EndPoint peer)
+        internal byte[][]? Process(ReadOnlySpan<byte> bytes, EndPoint peer)
         {
             const int prefix = ReportFrame.Prefix;
             const int mac = ReportFrame.Mac;
@@ -85,8 +96,9 @@ internal static class ReportListener
                 foreach (var pair in pending)
                     if (pair.Value.Deadline <= now) pending.Remove(pair.Key);
             }
+            int version = ReportFrame.Version(bytes);
             if (bytes.Length <= prefix + mac || bytes.Length > prefix + chunk + mac ||
-                !bytes[..4].SequenceEqual("FAC1"u8)) return null;
+                version == 0 || (version == 2 && acceptManaged == null)) return null;
             int length = BinaryPrimitives.ReadInt32BigEndian(bytes[36..]);
             if (length <= ReportFrame.Overhead || length > ReportFrame.MaxBody + ReportFrame.Overhead)
                 return null;
@@ -100,7 +112,7 @@ internal static class ReportListener
             if (secret is not { Length: 32 }) return null;
             try
             {
-                var admission = ReportFrame.AdmissionKey(secret);
+                var admission = ReportFrame.AdmissionKey(secret, version);
                 Span<byte> digest = stackalloc byte[mac];
                 HMACSHA256.HashData(admission, bytes[..^mac], digest);
                 CryptographicOperations.ZeroMemory(admission);
@@ -118,16 +130,16 @@ internal static class ReportListener
                 if (++transfer.Count < transfer.Received.Length) return null;
                 pending.Remove(id);
                 var envelope = transfer.Body;
-                if (envelope[0] != 4) return null;
-                using var ephemeral = ECDiffieHellman.Create(new ECParameters
-                {
-                    Curve = ECCurve.NamedCurves.nistP256,
-                    Q = new ECPoint { X = envelope[1..33], Y = envelope[33..65] }
-                });
+                if (!P256.OnCurve(envelope.AsSpan(0, 65))) return null;
+                using var ephemeral = P256.Import(envelope.AsSpan(0, 65));
                 using var cipher = ReportCipher.Create(server, ephemeral, false, secret, rawId.ToArray(), transfer.Header);
                 byte[] clear = cipher.Open(envelope.AsSpan(65), transfer.Header);
-                if (!accept(id, clear[..91], clear[91..155], clear[155..])) return null;
-                return cipher.Acknowledge(transfer.Header);
+                if (version == 1)
+                    return accept(id, clear[..91], clear[91..155], clear[155..])
+                        ? [cipher.Acknowledge(transfer.Header)] : null;
+                // The reply is sent only after the request passed every acceptance check.
+                return acceptManaged!(id, clear[..91], clear[91..155], clear[155..]) is { } reply
+                    ? ReportReply.Seal(cipher, transfer.Header, reply.ReplyKey, secret, reply.Body) : null;
             }
             catch (Exception e) when (e is CryptographicException or ArgumentException or NotSupportedException)
             {

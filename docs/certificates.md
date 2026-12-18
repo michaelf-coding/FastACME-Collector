@@ -1,0 +1,109 @@
+# Dashboard access mode and TLS certificate
+
+The dashboard and the [read API](api.md) share one TLS identity in the state directory. The commands on this page change the dashboard access mode and replace that identity. Run them under the collector account with the same `--data` directory as `serve`. A running `serve` or `api` process applies every change within one second. No restart is needed.
+
+These commands do not affect reporters. The reporting key and all pairings stay as they are.
+
+## Dashboard access mode
+
+| Mode | Behavior |
+| --- | --- |
+| `local` | Default. Loopback requests need no password. Requests from other addresses receive `404`. |
+| `password` | Every request needs HTTP Basic authentication, including loopback requests. The username is `collector`. |
+
+```sh
+./FastACME.Collector dashboard-key
+./FastACME.Collector dashboard-auth password
+./FastACME.Collector dashboard-auth local
+```
+
+`dashboard-key` prints a new password once and invalidates the previous one. `dashboard-auth password` is refused until a password exists. `status` shows the stored mode.
+
+`serve --remote-dashboard` still forces password mode for that process, whatever the stored mode is. A non-loopback `--web-listen` address requires password mode, stored or forced, and `serve` refuses to start otherwise. If the mode changes to `local` while `serve` listens on a non-loopback address, remote requests receive `404` until the mode changes back.
+
+A local reverse proxy makes remote users appear local. Use password mode behind a proxy and on shared hosts. If the stored mode cannot be read, the dashboard requires the password.
+
+## Self-signed certificate
+
+`init` creates a self-signed ECDSA P-256 certificate for `localhost`, `127.0.0.1` and `::1`. It is valid for 730 days by default. `--days N` sets another validity of at most 825 days, the longest that Apple platforms accept for a TLS server certificate. `--name HOST` adds a DNS name or IP address and can be repeated.
+
+```sh
+./FastACME.Collector init --name collector.example --name 10.8.0.5
+./FastACME.Collector renew-cert
+./FastACME.Collector renew-cert --days 365 --name collector.example
+```
+
+`renew-cert` creates a new key and certificate. Without `--name` it keeps the names of the current certificate. With `--name` the given names replace the previous additional names. The three loopback names are always included.
+
+After a renewal the fingerprint changes. Confirm the new SHA-256 fingerprint from `status` in each browser, and give API readers the new output of `server-cert`.
+
+`status` shows the fingerprint, expiry date, names and issuer. During the last 30 days of validity the dashboard shows a notice, and `serve` and `api` write a daily warning to standard error.
+
+## Staged replacement
+
+API readers that trust the exact server certificate fail from the moment it changes. To avoid a gap, stage the replacement, distribute it, then activate it.
+
+```sh
+./FastACME.Collector renew-cert --stage
+./FastACME.Collector server-cert --staged > server-next.crt
+./FastACME.Collector renew-cert --activate
+```
+
+A staged certificate is stored next to the active one and is not served. Readers can trust both files during the transition. `import-cert --stage` works the same way. A later `renew-cert` or `import-cert` without `--stage` discards a staged certificate.
+
+## Certificate from a certificate authority
+
+The collector validates a certificate before it replaces the active one. On any failure the active certificate stays in place.
+
+### Key created by the collector
+
+```sh
+./FastACME.Collector new-csr --name collector.example --name localhost > collector.csr
+./FastACME.Collector import-cert --cert chain.pem
+```
+
+`new-csr` creates a P-256 key in the state directory and prints a signing request. The key never leaves the state directory. Have a certificate authority sign the request, then pass the result to `import-cert`. The file holds the leaf certificate first, followed by each intermediate in order. Running `new-csr` again replaces the pending key, and certificates for the earlier request can no longer be imported.
+
+### Existing key
+
+```sh
+./FastACME.Collector import-cert --cert fullchain.pem --key privkey.pem
+./FastACME.Collector import-cert --cert fullchain.pem --key - < privkey.pem
+./FastACME.Collector import-cert --pfx identity.pfx
+```
+
+`--key -` reads an unencrypted PEM key from standard input, which keeps the key file unreadable for the collector account. For an encrypted PEM key or a password-protected PKCS#12 file, the command prompts for the passphrase. With redirected input it reads the passphrase from the first line. Input files are limited to 64 KiB.
+
+### Checks
+
+`import-cert` requires all of the following.
+
+- The private key matches the leaf certificate.
+- The key is ECDSA P-256 or P-384, or RSA with at least 2,048 bits.
+- Every certificate is signed with SHA-256, SHA-384 or SHA-512.
+- The leaf is valid at the current time and is not a CA certificate.
+- If the leaf restricts extended key usage, it allows server authentication.
+- The leaf has at least one subject alternative name.
+- The file holds at most seven intermediates. Each certificate is the verified issuer of the one before it, and all are currently valid. A PKCS#12 file may hold them in any order.
+- A TLS handshake on a loopback socket succeeds with the new identity.
+
+The command warns if the certificate expires within 30 days or does not cover `localhost`. Without `localhost`, loopback access reports a name mismatch.
+
+The collector does not check whether clients trust the issuer. Browsers and API readers must trust the root of the installed chain. `server-cert` prints the leaf and the intermediates.
+
+### Renewal
+
+Publicly trusted certificates are short-lived, so automate their replacement. Run `import-cert` from the deploy hook of the ACME client that obtains the certificate. This example for Certbot runs as root, copies the public chain to a location the collector account can read, and passes the private key on standard input.
+
+```sh
+install -m 0644 "$RENEWED_LINEAGE/fullchain.pem" /run/fastacme-collector-chain.pem
+sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector import-cert \
+  --data /var/lib/fastacme-collector --cert /run/fastacme-collector-chain.pem \
+  --key - < "$RENEWED_LINEAGE/privkey.pem"
+```
+
+## Recovery
+
+`renew-cert` replaces any installed certificate with a new self-signed one, including an expired or misconfigured certificate from a certificate authority. If the identity file is damaged while a process is running, that process keeps the previous certificate and logs the failure.
+
+The TLS identity is stored without a password in the state directory and relies on that directory's permissions. Include it in the encrypted backup described in [state and recovery](deployment.md#state-and-recovery).

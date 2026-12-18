@@ -13,12 +13,46 @@ internal sealed record Report(string ClientId, DateTimeOffset ReportedAt, string
     string FastAcmeVersion, CertificateRow[] Certificates);
 
 internal sealed record CertificateRow(string Website, DateTimeOffset ExpiresAt,
-    string CertificateType, string ChallengeType);
+    string CertificateType, string ChallengeType, string? RenewalId = null, string? ChallengeProfile = null);
+
+// Version 2 request body. A poll carries no certificates and leaves the stored snapshot unchanged.
+internal sealed record ManagedReport(int Protocol, string Kind, string ClientId, DateTimeOffset ReportedAt,
+    string Nonce, string FastAcmeVersion, string ReplyKey, ulong LastSequence = 0, string[]? Capabilities = null,
+    CommandResult[]? CommandResults = null, string[]? ChallengeProfiles = null,
+    PendingRequest[]? PendingRequests = null, CertificateRow[]? Certificates = null);
+
+internal sealed record CommandResult(ulong Sequence, string Status, string? Reason = null, string? Message = null);
+
+internal sealed record PendingRequest(string RenewalId, string Csr);
+
+// Signed management command. Null members are omitted from the payload.
+internal sealed record Command(int V, string ClientId, ulong Sequence, DateTimeOffset IssuedAt,
+    DateTimeOffset ExpiresAt, string Action, string RenewalId, bool? Force = null, string? Profile = null,
+    string? CertificateChain = null);
+
+internal sealed record SignedCommand(string Payload, string Signature);
+
+internal sealed record ReplyBody(string Status, SignedCommand[] Commands);
+
+// Accepted version 2 request: the reporter's reply key and the cleartext reply body.
+internal sealed record Reply(byte[] ReplyKey, byte[] Body);
 
 internal static class Protocol
 {
     public const int MaxBodyBytes = 1_048_576;
+    public const ulong MaxSequence = 9_007_199_254_740_991; // Exact in every JSON implementation.
+    public const int MaxChainChars = 16_384;
     public static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(5);
+    public static readonly string[] Actions = ["renew", "setChallengeProfile", "requestCsr", "installCertificate"];
+    public static readonly string[] Outcomes = ["applied", "failed", "rejected"];
+
+    // The capability a host must enable locally before it accepts an action.
+    public static string Capability(string action) => action switch
+    {
+        "renew" => "renew",
+        "setChallengeProfile" => "challenge-profile",
+        _ => "certificate"
+    };
 
     private static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Strict)
     {
@@ -26,6 +60,20 @@ internal static class Protocol
         MaxDepth = 5,
         Converters = { new TimestampConverter() }
     };
+
+    // Version 2 extension rule: properties unknown to this collector are ignored.
+    private static readonly JsonSerializerOptions ManagedWire = new(Wire)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip
+    };
+
+    private static readonly JsonSerializerOptions Outbound = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public static byte[] Encode<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Outbound);
 
     public static byte[]? Decode(string? input, int size)
     {
@@ -60,7 +108,22 @@ internal static class Protocol
         try
         {
             var report = JsonSerializer.Deserialize<Report>(body, Wire);
-            return report != null && ValidReport(id, report) ? report : null;
+            // Version 1 rows never carry management fields.
+            return report != null && ValidReport(id, report) &&
+                report.Certificates.All(c => c.RenewalId == null && c.ChallengeProfile == null) ? report : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static ManagedReport? ParseManaged(string id, ReadOnlySpan<byte> body)
+    {
+        try
+        {
+            var report = JsonSerializer.Deserialize<ManagedReport>(body, ManagedWire);
+            return report != null && ValidManaged(id, report) ? report : null;
         }
         catch (JsonException)
         {
@@ -72,10 +135,32 @@ internal static class Protocol
         report.ClientId == id && report.ReportedAt.Offset == TimeSpan.Zero &&
         Decode(report.Nonce, 16) != null && IsValid(report.FastAcmeVersion, 48) &&
         report.Certificates is { Length: <= 4096 } && report.Certificates.All(c => c != null &&
-            IsValid(c.Website, 253) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40));
+            IsValid(c.Website, 253) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40) &&
+            (c.RenewalId == null || IsValid(c.RenewalId, 128)) &&
+            (c.ChallengeProfile == null || IsValid(c.ChallengeProfile, 64)));
 
-    private static bool IsValid(string text, int limit) =>
+    private static bool ValidManaged(string id, ManagedReport report) =>
+        report.Protocol == 2 && report.Kind is ("report" or "poll") &&
+        (report.Kind == "report") == (report.Certificates != null) &&
+        ValidReport(id, new(report.ClientId, report.ReportedAt, report.Nonce, report.FastAcmeVersion,
+            report.Certificates ?? [])) &&
+        Decode(report.ReplyKey, 65) is { } replyKey && FastACME.Reporting.P256.OnCurve(replyKey) &&
+        report.LastSequence <= MaxSequence &&
+        (report.Capabilities ?? []) is { Length: <= 16 } capabilities && capabilities.All(c => IsValid(c, 40)) &&
+        (report.ChallengeProfiles ?? []) is { Length: <= 64 } profiles && profiles.All(p => IsValid(p, 64)) &&
+        (report.PendingRequests ?? []) is { Length: <= 16 } requests && requests.All(r => r != null &&
+            IsValid(r.RenewalId, 128) && ValidPem(r.Csr, 8192)) &&
+        (report.CommandResults ?? []) is { Length: <= 64 } results && results.All(r => r != null &&
+            r.Sequence is > 0 and <= MaxSequence && Outcomes.Contains(r.Status) &&
+            (r.Reason == null || IsValid(r.Reason, 40)) && (r.Message == null || IsValid(r.Message, 200)));
+
+    internal static bool IsValid(string text, int limit) =>
         !string.IsNullOrWhiteSpace(text) && text.Length <= limit && !text.Any(char.IsControl);
+
+    // PEM text: printable ASCII and line breaks only.
+    internal static bool ValidPem(string text, int limit) =>
+        !string.IsNullOrWhiteSpace(text) && text.Length <= limit &&
+        text.All(c => c is >= ' ' and <= '~' or '\n' or '\r');
 
     // An absent zone would silently use the collector's local time zone.
     private sealed class TimestampConverter : JsonConverter<DateTimeOffset>

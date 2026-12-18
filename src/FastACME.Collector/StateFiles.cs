@@ -70,6 +70,12 @@ internal sealed class StateFiles(string data)
             .Where(name => name.Length == 44 && name.AsSpan(7, 32).IndexOfAnyExcept("0123456789ABCDEF") < 0);
 
     public bool Exists(string name) => File.Exists(Path.Combine(folder, name));
+
+    public (DateTime Modified, long Length) Stamp(string name)
+    {
+        var file = new FileInfo(Path.Combine(folder, name));
+        return (file.LastWriteTimeUtc, file.Exists ? file.Length : -1);
+    }
     public void Delete(string name) => File.Delete(Path.Combine(folder, name));
 
     public FileStream Lock()

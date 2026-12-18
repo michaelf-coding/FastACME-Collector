@@ -13,16 +13,17 @@ namespace FastACME.Collector;
 internal static class ReadApi
 {
     public static async Task RunAsync(IPEndPoint endpoint, X509Certificate2 serverCertificate,
-        string readersDirectory, Func<IReadOnlyList<DashboardRow>> getRows, CancellationToken cancellationToken)
+        string readersDirectory, Func<IReadOnlyList<DashboardRow>> getRows, CancellationToken cancellationToken,
+        CertificateSource? source = null)
     {
-        await using var app = Create(endpoint, serverCertificate, readersDirectory, getRows);
+        await using var app = Create(endpoint, serverCertificate, readersDirectory, getRows, source);
         await app.StartAsync(cancellationToken);
         Console.WriteLine($"Read API at https://{endpoint}/api/v1/certificates");
         await app.WaitForShutdownAsync(cancellationToken);
     }
 
     internal static WebApplication Create(IPEndPoint endpoint, X509Certificate2 serverCertificate,
-        string readersDirectory, Func<IReadOnlyList<DashboardRow>> getRows)
+        string readersDirectory, Func<IReadOnlyList<DashboardRow>> getRows, CertificateSource? source = null)
     {
         if (!PrivateAddress(endpoint.Address))
             throw new CollectorException("API requires an explicit loopback, private or tunnel address.");
@@ -41,7 +42,7 @@ internal static class ReadApi
             {
                 OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
                 {
-                    ServerCertificateContext = serverContext,
+                    ServerCertificateContext = source?.Current() ?? serverContext,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     AllowRenegotiation = false,
                     AllowTlsResume = false,
