@@ -56,13 +56,15 @@ public static class Dashboard
         header,main{width:min(94%,1320px);margin:auto}h1{display:flex;gap:12px;align-items:center;font-size:23px;letter-spacing:-.8px;color:var(--ink);margin:34px 0 24px;font-weight:750}
         h1 span{color:var(--accent);font-weight:500;letter-spacing:-.6px}h1 svg{width:38px;height:42px}
         main{background:var(--sheet);border:1px solid var(--line);border-radius:13px;box-shadow:0 3px 7px #15355406,0 12px 36px #15355405;margin-bottom:30px;overflow:hidden}
-        table{border-collapse:collapse;width:100%;text-align:left;table-layout:fixed}
-        th,td{padding:16px clamp(9px,1.45vw,22px);overflow-wrap:anywhere;vertical-align:middle}
+        table{--pad:clamp(6px,3vw - 23px,16px);border-collapse:collapse;width:100%;text-align:left;table-layout:fixed}
+        th,td{padding:16px var(--pad);overflow-wrap:anywhere;vertical-align:middle}
         thead th{color:var(--muted);font-size:12px;line-height:1.4;font-weight:650;background:var(--head);padding-top:15px;padding-bottom:15px}
-        thead th:nth-child(1){width:22%}thead th:nth-child(2){width:18%}thead th:nth-child(3){width:13%}
+        thead th:first-child{width:20%}thead th:nth-child(2){width:calc(141px + 2 * var(--pad))}
+        thead th:nth-child(3){width:11%}thead th:last-child{width:calc(184px + 2 * var(--pad))}
+        @media(max-width:1100px){thead th:nth-child(3){width:10%}thead th:nth-child(6){width:8.5%}}
         tbody tr{border-top:1px solid var(--line)}tbody tr:hover{background:var(--hover)}
-        tbody th{font-weight:600;color:var(--ink);padding-left:calc(25px + clamp(9px,1.45vw,22px));position:relative}
-        .site{color:var(--icon);position:absolute;top:calc(50% - 8px);left:clamp(9px,1.45vw,22px)}
+        tbody th{font-weight:600;color:var(--ink);padding-left:calc(25px + var(--pad));position:relative}
+        .site{color:var(--icon);position:absolute;top:calc(50% - 8px);left:var(--pad)}
         svg{width:16px;height:16px;flex:none}code{background:var(--code);font-size:12.5px;line-height:1.8;padding:4px 7px;border-radius:5px}
         .expiry{display:inline-flex;gap:9px;align-items:center;font-size:13px;font-weight:650;padding:6px 12px;border-radius:8px;min-width:141px}
         small{display:block;font-size:11.5px;font-weight:500}.valid{color:var(--good);background:var(--goodbg)}.soon{color:var(--soon);background:var(--soonbg)}.expired{color:var(--red);background:var(--redbg)}
@@ -78,8 +80,9 @@ public static class Dashboard
         tbody th{grid-column:1/-1;border-bottom:1px solid var(--line);padding:14px 16px 14px 42px;background:var(--head);border-radius:12px 12px 0 0}
         .site{left:16px}td{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 14px;min-width:0}
         td:before{content:attr(data-label);font-size:12px;color:var(--muted);font-weight:600}
-        td:nth-child(2){grid-column:1/-1;flex-direction:row;align-items:center;justify-content:space-between;padding-top:14px}
-        td:nth-child(n+5){padding-bottom:16px}.empty td{grid-column:1/-1}.empty td:before{content:none}td>*{max-width:100%}
+        td:nth-child(2),td:nth-child(7){grid-column:1/-1;flex-direction:row;align-items:center;justify-content:space-between}
+        td:nth-child(2){padding-top:14px}td:nth-child(7){padding-bottom:14px}
+        .empty td{grid-column:1/-1}.empty td:before{content:none}td>*{max-width:100%}
         }@media(max-width:325px){td:nth-child(2){flex-direction:column;align-items:start}}
         </style></head><body>
         <svg style="display:none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
