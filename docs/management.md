@@ -41,6 +41,8 @@ On the managed host, follow the FastACME reporter guide to enable management. En
 
 ## Queue commands
 
+Review outstanding requests before enabling management again. The collector learns about changed capabilities when it receives a new request. Unexpired commands may still be delivered on the next managed poll. Cancel any unwanted requests before re-enabling the host. A consumed sequence includes rejected commands as well as completed actions.
+
 Each signing command prompts for the management passphrase. With redirected input it reads the passphrase as one line from standard input.
 
 ```sh
