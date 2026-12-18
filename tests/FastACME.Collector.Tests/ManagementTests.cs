@@ -25,7 +25,6 @@ internal static class ManagementTests
         Offline(Path.Combine(data, "offline"));
         await Udp(Path.Combine(data, "udp"));
         await Cli(Path.Combine(data, "cli"));
-        Console.WriteLine("Management key, command queue, version 2 reply and known-answer tests passed.");
     }
 
     private static void Points()
@@ -430,8 +429,8 @@ internal static class ManagementTests
         using var signing = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var hostKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var cancel = new CancellationTokenSource();
-        var listener = ReportListener.RunAsync(endpoint, store.Settings().ServerPkcs8, store.GetKey, store.Accept,
-            cancel.Token, store.AcceptManaged, limits: ListenerTests.Relaxed);
+        using var probe = new SilenceProbe(store.IssueKey().Split('.'));
+        var listener = ReportListener.RunAsync(endpoint, store, cancel.Token, limits: ListenerTests.Relaxed);
         try
         {
             if (listener.IsCompleted) await listener;
@@ -449,9 +448,23 @@ internal static class ManagementTests
             var report = exchange.Pack(Request(exchange.ReplyKey, "report"));
             var empty = await exchange.Send(client, report);
             Check(empty is { Status: "ok", Commands.Length: 0 } && store.Rows().Count == 1, "version 2 report over UDP");
-            await Silent(client, report, "captured version 2 request");
-            await Silent(client, exchange.Pack(Request(exchange.ReplyKey), alterPayload: true), "modified version 2 request");
-            await Silent(client, exchange.Pack(Request(exchange.ReplyKey), version: 1), "version 2 body in a version 1 frame");
+            await probe.Silent(client, report, "captured version 2 request");
+            await probe.Silent(client, exchange.Pack(Request(exchange.ReplyKey), alterPayload: true), "modified version 2 request");
+            var mixed = exchange.Pack(Request(exchange.ReplyKey), version: 1);
+            foreach (var part in mixed) await client.SendAsync(part);
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            {
+                var status = ReportStatus.Open(exchange.Cipher!, mixed[0][..40], (await client.ReceiveAsync(timeout.Token)).Buffer);
+                Check(JsonSerializer.Deserialize<StatusBody>(status, JsonSerializerOptions.Web) is
+                    { Status: "rejected", Reason: Protocol.Invalid }, "version 2 body in a version 1 frame refused");
+            }
+
+            // A refused version 2 request receives a reply with the reason and no commands.
+            using (var stale = new Exchange(pairing, signing))
+            {
+                var refused = await stale.Send(client, stale.Pack(Request(stale.ReplyKey) with { ReportedAt = now }));
+                Check(refused is { Status: "rejected", Reason: Protocol.Stale, Commands.Length: 0 }, "version 2 refusal reply");
+            }
 
             var renew = store.QueueCommand(id, "renew", "renewal-a", Passphrase);
             string chain = Issue(csr, now, days: 90, out string leaf);
@@ -467,7 +480,7 @@ internal static class ManagementTests
                 Decode(Base64Url.DecodeFromChars(reply.Commands[1].Payload)).Sequence == install.Sequence,
                 "reply command order");
             // A reply fragment uses its own fragment key and is never accepted as a request.
-            await Silent(client, second.LastReply, "reflected reply fragments");
+            await probe.Silent(client, second.LastReply, "reflected reply fragments");
             using (var wrong = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256))
                 Reject<CryptographicException>(() => ReportReply.Open(second.Cipher!, wrong, second.ReplyHeader!,
                     second.ReplyEnvelope!), "reply opened with another key");
@@ -489,24 +502,6 @@ internal static class ManagementTests
             cancel.Cancel();
             try { await listener; }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
-        }
-
-        // Without a version 2 handler the listener stays silent for version 2 frames.
-        using var legacyCancel = new CancellationTokenSource();
-        var legacy = ReportListener.RunAsync(endpoint, store.Settings().ServerPkcs8, store.GetKey, store.Accept,
-            legacyCancel.Token, limits: ListenerTests.Relaxed);
-        try
-        {
-            if (legacy.IsCompleted) await legacy;
-            using var exchange = new Exchange(pairing, signing);
-            await Silent(client, exchange.Pack(new(2, "poll", id, DateTimeOffset.UtcNow.AddSeconds(30), Nonce(),
-                "2.6.0", Point(exchange.ReplyKey))), "version 2 without a handler");
-        }
-        finally
-        {
-            legacyCancel.Cancel();
-            try { await legacy; }
-            catch (OperationCanceledException) when (legacyCancel.IsCancellationRequested) { }
         }
     }
 
@@ -638,6 +633,10 @@ internal static class ManagementTests
                 Check(receiver.Acknowledge(header).AsSpan().SequenceEqual(Hex("v1Acknowledgement")) &&
                     sender.Acknowledge(header).AsSpan().SequenceEqual(Hex("v1Acknowledgement")) &&
                     Protocol.Parse(Base64Url.EncodeToString(id), body) != null, "version 1 acknowledgement vector");
+                byte[] statusBody = Encoding.UTF8.GetBytes(v["v1StatusBody"].GetString()!);
+                Check(ReportStatus.Seal(receiver, header, statusBody).AsSpan().SequenceEqual(Hex("v1StatusDatagram")) &&
+                    ReportStatus.Open(sender, header, Hex("v1StatusDatagram")).AsSpan().SequenceEqual(statusBody),
+                    "version 1 status datagram vector");
                 continue;
             }
 
@@ -662,6 +661,8 @@ internal static class ManagementTests
                 "command signature vector");
         }
     }
+
+    private const string StatusVectorBody = "{\"status\":\"rejected\",\"reason\":\"stale\"}";
 
     // Prints a new vector file. Run with the argument --vectors.
     internal static void WriteVectors()
@@ -714,6 +715,9 @@ internal static class ManagementTests
             if (version == 1)
             {
                 v["v1Acknowledgement"] = Convert.ToHexString(sender.Acknowledge(header));
+                v["v1StatusBody"] = StatusVectorBody;
+                v["v1StatusDatagram"] = Convert.ToHexString(
+                    ReportStatus.Seal(sender, header, Encoding.UTF8.GetBytes(StatusVectorBody)));
                 continue;
             }
             var reply = ReportReply.Seal(sender, header, ReportCipher.Point(replyKey), secret, replyBody, collectorEphemeral);
@@ -805,20 +809,6 @@ internal static class ManagementTests
         }
     }
 
-    private static async Task Silent(UdpClient client, byte[][] fragments, string name)
-    {
-        foreach (var part in fragments) await client.SendAsync(part);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
-        try
-        {
-            await client.ReceiveAsync(timeout.Token);
-            throw new Exception($"Unexpected UDP response for {name}.");
-        }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-        {
-        }
-    }
-
     // Leaf for the public key of a signing request, followed by its intermediates and the root.
     // Intermediates use RSA keys, which makes the chain larger.
     private static string Issue(string csr, DateTimeOffset notBefore, int days, out string leaf,
@@ -895,15 +885,8 @@ internal static class ManagementTests
     private static Command Decode(byte[] payload) =>
         JsonSerializer.Deserialize<Command>(payload, JsonSerializerOptions.Web)!;
 
-    private static void Check(bool passed, string name)
-    {
-        if (!passed) throw new Exception($"Management check failed: {name}");
-    }
+    private static void Check(bool passed, string name) => Test.Check(passed, name);
 
-    private static void Reject<T>(Action operation, string name) where T : Exception
-    {
-        try { operation(); }
-        catch (T) { return; }
-        throw new Exception($"Expected rejection: {name}");
-    }
+    private static void Reject<T>(Action operation, string name) where T : Exception =>
+        Test.Reject<T>(operation, name);
 }

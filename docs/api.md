@@ -67,7 +67,7 @@ curl --noproxy localhost --connect-to localhost:49743:10.8.0.5:49743 \
   https://localhost:49743/api/v1/certificates
 ```
 
-A successful GET returns a JSON array. `lastUpdated` is the collector's receipt time. `clientId` identifies the reporting host, as shown by `status`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
+A successful GET returns a JSON array, sorted by website, then client ID and expiry, so repeated queries return rows in the same order. Times are in UTC. `lastUpdated` is the collector's receipt time. `clientId` identifies the reporting host, as shown by `status`, and `clientLabel` is the host label set with `key --label` or `label`, or `null`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
 
 ```json
 [
@@ -78,7 +78,8 @@ A successful GET returns a JSON array. `lastUpdated` is the collector's receipt 
     "certificateType": "RSA 2048",
     "challengeType": "dns-01",
     "fastAcmeVersion": "2.6.1",
-    "clientId": "Wq0r7v6P2m1QbJcV8hK3Ug"
+    "clientId": "Wq0r7v6P2m1QbJcV8hK3Ug",
+    "clientLabel": "Web server"
   }
 ]
 ```

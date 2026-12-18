@@ -23,7 +23,40 @@ internal static class TlsTests
         await Renewal(Path.Combine(directory, "renewal"));
         await Import(Path.Combine(directory, "import"));
         await Cli(Path.Combine(directory, "cli"));
-        Console.WriteLine("Dashboard auth mode, TLS renewal, import and reload tests passed.");
+        WindowsKeyFiles(Path.Combine(directory, "keys"));
+    }
+
+    // On Windows, each certificate uses one named key that survives the process and is removed a
+    // day after the certificate is replaced.
+    private static void WindowsKeyFiles(string directory)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var clock = new TestClock();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0);
+        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Microsoft", "Crypto", "Keys");
+        int Count() => Directory.Exists(folder) ? Directory.GetFiles(folder).Length : 0;
+        var first = store.LoadCertificate();
+        string name = WindowsKeys.Name(first);
+        using (var key = first.GetECDsaPrivateKey())
+            Check(key is ECDsaCng { Key: { IsEphemeral: false } cng } && cng.KeyName == name, "named persisted key");
+        int before = Count();
+        // Certificates that are never disposed stand for processes that were stopped.
+        var held = Enumerable.Range(0, 3).Select(_ => store.LoadCertificate()).ToList();
+        Check(Count() == before, "loading again creates no key file");
+        foreach (var certificate in held) certificate.Dispose();
+        first.Dispose();
+        Check(CngKey.Exists(name), "key kept after the certificate is disposed");
+        store.RenewCertificate(30, null, stage: false);
+        using (var renewed = store.LoadCertificate())
+            Check(CngKey.Exists(name) && CngKey.Exists(WindowsKeys.Name(renewed)), "replaced key kept for a day");
+        clock.UtcNow = clock.UtcNow.AddDays(2);
+        store.RenewCertificate(30, null, stage: false);
+        Check(!CngKey.Exists(name), "replaced key removed after a day");
+        using (var current = store.LoadCertificate())
+            Check(CngKey.Exists(WindowsKeys.Name(current)), "active key kept");
     }
 
     private static void Arguments(string directory)
@@ -573,15 +606,7 @@ internal static class TlsTests
         return [.. extension.EnumerateDnsNames(), .. extension.EnumerateIPAddresses().Select(address => address.ToString())];
     }
 
-    private static void Check(bool passed, string name)
-    {
-        if (!passed) throw new Exception($"TLS check failed: {name}");
-    }
+    private static void Check(bool passed, string name) => Test.Check(passed, name);
 
-    private static void Reject(Action operation, string name)
-    {
-        try { operation(); }
-        catch (CollectorException) { return; }
-        throw new Exception($"Expected rejection: {name}");
-    }
+    private static void Reject(Action operation, string name) => Test.Reject(operation, name);
 }

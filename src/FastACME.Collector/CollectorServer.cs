@@ -121,7 +121,8 @@ internal static class CollectorServer
             string? notice = expires < DateTime.UtcNow.AddDays(30)
                 ? $"The collector's TLS certificate expires on {expires:MMM d, yyyy}. Renew it with renew-cert or import-cert."
                 : null;
-            await response.WriteAsync(Dashboard.Render(store.Rows(), DateTimeOffset.UtcNow, notice), context.RequestAborted);
+            await response.WriteAsync(Dashboard.Render(store.Rows(), DateTimeOffset.UtcNow, notice, options.StaleHours),
+                context.RequestAborted);
         });
         return app;
     }

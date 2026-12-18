@@ -4,15 +4,26 @@ using System.Text.Encodings.Web;
 
 namespace FastACME.Collector;
 
-public static class Dashboard
+internal static class Dashboard
 {
+    // Hosts report daily. A row older than two reports is marked stale.
+    public const int DefaultStaleHours = 48;
+
     public static string Render(IReadOnlyList<DashboardRow> rows) => Render(rows, DateTimeOffset.UtcNow);
 
-    internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice = null)
+    internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice = null,
+        int staleHours = DefaultStaleHours)
     {
-        var html = new StringBuilder(notice == null ? Template
-            : Template.Replace("<main>", $"<p class=notice role=status>{E(notice)}</p><main>"));
         now = now.ToUniversalTime();
+        var staleAfter = TimeSpan.FromHours(staleHours);
+        int quiet = rows.Where(r => now - r.LastUpdated > staleAfter).Select(r => r.ClientId).Distinct().Count();
+        var notices = new List<string>();
+        if (notice != null) notices.Add(notice);
+        if (quiet > 0)
+            notices.Add($"{quiet} {(quiet == 1 ? "host has" : "hosts have")} not reported for more than " +
+                $"{Duration(staleAfter)}. Their rows may be out of date.");
+        var html = new StringBuilder(notices.Count == 0 ? Template : Template.Replace("<main>",
+            string.Concat(notices.Select(n => $"<p class=notice role=status>{E(n)}</p>")) + "<main>"));
         foreach (var row in rows.OrderBy(r => r.ExpiresAt).ThenBy(r => r.Website, StringComparer.OrdinalIgnoreCase))
         {
             var expiry = row.ExpiresAt.ToUniversalTime();
@@ -20,7 +31,7 @@ public static class Dashboard
                 expiry <= now.AddMonths(1) ? ("soon", "Expires within one month", "clock") :
                 ("valid", "Valid", "check");
             var age = now - row.LastUpdated;
-            int minutes = (int)Math.Clamp(Math.Floor(age.TotalMinutes), 0, int.MaxValue);
+            bool stale = age > staleAfter;
             html.Append("<tr><th scope=row><svg class=site aria-hidden=true><use href=#globe /></svg><bdi>")
                 .Append(E(row.Website)).Append("</bdi></th>");
             html.Append("<td data-label=\"SSL cert expiry\"><span class=\"expiry ").Append(tone)
@@ -30,18 +41,38 @@ public static class Dashboard
                 .Append(expiry.ToString("MMM d, yyyy", CultureInfo.InvariantCulture))
                 .Append("<small>").Append(expiry.ToString("HH:mm 'UTC'", CultureInfo.InvariantCulture))
                 .Append("</small></time></span></td>");
-            html.Append("<td data-label=\"Last updated\"><time datetime=\"").Append(Iso(row.LastUpdated))
-                .Append("\" title=\"").Append(Iso(row.LastUpdated)).Append("\">")
-                .Append(minutes / 60).Append("h ").Append(minutes % 60).Append("m ago</time></td>");
+            html.Append("<td data-label=\"Last updated\">");
+            if (stale)
+                html.Append("<span class=\"age stale\" title=\"Not updated for more than ").Append(Duration(staleAfter))
+                    .Append("\"><svg aria-hidden=true><use href=#alert /></svg><span class=sr>Stale, </span>");
+            html.Append("<time datetime=\"").Append(Iso(row.LastUpdated))
+                .Append("\" title=\"").Append(Iso(row.LastUpdated)).Append("\">").Append(Age(age)).Append("</time>");
+            html.Append(stale ? "</span></td>" : "</td>");
             html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
                 .Append("<td data-label=\"Challenge type\"><code>").Append(E(row.ChallengeType)).Append("</code></td>")
                 .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td>")
-                .Append("<td data-label=\"Client\"><code>").Append(E(row.ClientId)).Append("</code></td></tr>");
+                .Append("<td data-label=\"Client\">");
+            if (row.ClientLabel != null)
+                html.Append("<bdi class=label>").Append(E(row.ClientLabel)).Append("</bdi>");
+            html.Append("<code>").Append(E(row.ClientId)).Append("</code></td></tr>");
         }
         if (rows.Count == 0)
             html.Append("<tr class=empty><td colspan=7>No certificates reported yet.</td></tr>");
         return html.Append("</tbody></table></main></body></html>").ToString();
     }
+
+    // Minutes below one hour, hours and minutes below two days, then days and hours.
+    internal static string Age(TimeSpan age)
+    {
+        long minutes = (long)Math.Clamp(Math.Floor(age.TotalMinutes), 0, int.MaxValue);
+        return minutes < 60 ? $"{minutes}m ago"
+            : minutes < 48 * 60 ? $"{minutes / 60}h {minutes % 60}m ago"
+            : $"{minutes / (24 * 60)}d {minutes / 60 % 24}h ago";
+    }
+
+    private static string Duration(TimeSpan span) =>
+        span.TotalHours % 24 == 0 && span.TotalHours >= 48 ? $"{span.TotalHours / 24:0} days"
+            : span.TotalHours == 1 ? "1 hour" : $"{span.TotalHours:0} hours";
 
     private static string E(string value) => HtmlEncoder.Default.Encode(value);
     private static string Iso(DateTimeOffset t) => t.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
@@ -68,6 +99,8 @@ public static class Dashboard
         svg{width:16px;height:16px;flex:none}code{background:var(--code);font-size:12.5px;line-height:1.8;padding:4px 7px;border-radius:5px}
         .expiry{display:inline-flex;gap:9px;align-items:center;font-size:13px;font-weight:650;padding:6px 12px;border-radius:8px;min-width:141px}
         small{display:block;font-size:11.5px;font-weight:500}.valid{color:var(--good);background:var(--goodbg)}.soon{color:var(--soon);background:var(--soonbg)}.expired{color:var(--red);background:var(--redbg)}
+        .age{display:inline-flex;gap:7px;align-items:center;font-weight:650;padding:4px 9px;border-radius:7px}.stale{color:var(--soon);background:var(--soonbg)}
+        .label{display:block;font-weight:600;color:var(--ink);margin-bottom:4px}
         .notice{width:min(94%,1320px);margin:0 auto 18px;padding:12px 16px;border-radius:10px;font-weight:600;color:var(--soon);background:var(--soonbg)}
         .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
         .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -89,6 +122,7 @@ public static class Dashboard
           <symbol id="check" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m6.5 10 2.5 2.5 4.6-5"/></g></symbol>
           <symbol id="clock" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="M10 5v5l3 1.7"/></g></symbol>
           <symbol id="cross" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m7 7 6 6m0-6-6 6"/></g></symbol>
+          <symbol id="alert" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 18 17H2Z"/><path d="M10 8v4m0 2.6v.1"/></g></symbol>
           <symbol id="globe" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="10" cy="10" r="8.2"/><ellipse cx="10" cy="10" rx="3.8" ry="8.2"/><path d="M2 10h16"/></g></symbol>
         </svg>
         <header><h1><svg aria-hidden="true" viewBox="0 0 40 44">

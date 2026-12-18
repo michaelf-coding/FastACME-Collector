@@ -1,6 +1,8 @@
 [Unit]
 Description=FastACME reporting collector and local dashboard
-After=network.target
+# Waits for configured addresses. A tunnel interface needs a drop-in. See docs/deployment.md.
+Wants=network-online.target
+After=network-online.target
 ConditionPathExists=/var/lib/fastacme-collector/state/identity.json
 
 [Service]
@@ -10,9 +12,6 @@ Group=fastacme-collector
 UMask=0077
 StateDirectory=fastacme-collector
 StateDirectoryMode=0700
-RuntimeDirectory=fastacme-collector
-RuntimeDirectoryMode=0700
-Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/run/fastacme-collector
 WorkingDirectory=/var/lib/fastacme-collector
 ExecStart=/opt/fastacme-collector/FastACME.Collector serve --data /var/lib/fastacme-collector --web-listen 127.0.0.1 --web-port 9443
 # Only the command line uses the management key. The folder is hidden when it exists at start.

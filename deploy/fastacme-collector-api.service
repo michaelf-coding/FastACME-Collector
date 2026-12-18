@@ -1,6 +1,8 @@
 [Unit]
 Description=FastACME read-only certificate API
-After=network.target
+# Waits for configured addresses. A tunnel interface needs a drop-in. See docs/deployment.md.
+Wants=network-online.target
+After=network-online.target
 ConditionPathExists=/var/lib/fastacme-collector/state/dashboard.pfx
 ConditionPathIsDirectory=/etc/fastacme-collector/readers
 
@@ -9,9 +11,6 @@ Type=exec
 User=fastacme-collector
 Group=fastacme-collector
 UMask=0077
-RuntimeDirectory=fastacme-collector-api
-RuntimeDirectoryMode=0700
-Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/run/fastacme-collector-api
 WorkingDirectory=/var/lib/fastacme-collector
 ExecStart=/opt/fastacme-collector/FastACME.Collector api --data /var/lib/fastacme-collector --readers /etc/fastacme-collector/readers --listen 127.0.0.1 --port 49743
 ReadOnlyPaths=/var/lib/fastacme-collector /etc/fastacme-collector/readers

@@ -57,6 +57,8 @@ Use [FastACME 2.6 or later](https://github.com/michaelf-coding/FastACME/releases
 
 The [FastACME reporter guide](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md) covers an isolated first test, service requirements and report contents. To remove a client, its snapshot and its command queue, run `./FastACME.Collector revoke CLIENT_ID`.
 
+To name a host on the dashboard, create its key with `key --label "Web server"` or run `label CLIENT_ID "Web server"` later. `label CLIENT_ID --clear` removes the name.
+
 ## Upgrade an existing collector
 
 Collector 1.2.0 moves data out of the single `state` folder used by earlier releases. Follow the [migration guide](docs/deployment.md#upgrade-to-the-separated-folder-layout) before running the new binary. **Even `status` moves files on the first run.**
@@ -71,9 +73,9 @@ Keep [folder ownership and permissions](docs/deployment.md#state-and-recovery) i
 
 Rows appear in expiry order. Red marks expired certificates, amber marks certificates expiring within a month and green marks the rest. The page refreshes every 60 seconds and switches to cards on narrow screens.
 
-**Client** identifies the host by its paired ID, so you can distinguish hosts reporting the same website. The API returns this value as `clientId`.
+**Client** identifies the host by its paired ID and optional label, so you can distinguish hosts reporting the same website. The API returns these values as `clientId` and `clientLabel`.
 
-**Last updated** measures the time since the host's latest accepted report. An offline host leaves its previous snapshot visible. Check the live service separately to confirm which certificate it serves.
+**Last updated** measures the time since the host's latest accepted report, in minutes, hours, or days and hours. Hosts report daily. A row older than 48 hours is marked amber and a notice above the table counts the hosts that have gone quiet. Change the threshold with `serve --stale-after HOURS`. An offline host leaves its previous snapshot visible. Check the live service separately to confirm which certificate it serves.
 
 Each new report replaces that host's entire snapshot, so an empty report clears its rows. A snapshot can contain up to 4,096 rows and 1 MiB of JSON. If any field fails the [text and website checks](docs/protocol.md#text-fields), Collector rejects the whole report.
 
@@ -141,7 +143,7 @@ The dashboard and optional read API share one TLS identity. You can [renew, stag
 
 The first accepted report binds the client ID to the host's signing key. Protect the single-use pairing key and keep it out of shell arguments and logs. Whoever uses it first can claim the client ID. An authorized reporter can misstate its own inventory.
 
-Collector checks signatures, timestamps and nonces before saving a snapshot and replying. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
+Collector checks signatures, timestamps and nonces before saving a snapshot and replying. A refused report from a paired host receives an encrypted reason code, and the collector logs the reason. A reporter that stamps its transfer IDs with the send time is protected against later replay of recorded datagrams. The reporting key can be [rotated](docs/deployment.md#rotate-the-reporting-key) without pairing hosts again. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
 
 The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
 
@@ -154,7 +156,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | Document | Contents |
 | --- | --- |
 | [Release notes](docs/release-notes/1.2.0.md) | Changes in Collector 1.2.0 and upgrade instructions |
-| [Deployment](docs/deployment.md) | Windows and Linux installation, folder migration, backups and recovery |
+| [Deployment](docs/deployment.md) | Windows and Linux installation, large reports, logs, folder migration, key rotation, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |
 | [Read-only API](docs/api.md) | Reader certificates and queries |
@@ -169,7 +171,7 @@ dotnet build src/FastACME.Collector -c Release
 dotnet run --project tests/FastACME.Collector.Tests -c Release
 ```
 
-The tests use temporary state, generated keys and loopback sockets. To publish a self-contained build, see [deployment](docs/deployment.md).
+The tests use temporary state, generated keys and loopback sockets. Each section reports its result and the run continues after a failed check. Add `-- --filter TEXT` to run the sections whose name contains `TEXT`, or `-- --fuzz N` to change the number of fuzzing iterations from 2,000. The [global.json](global.json) file selects a .NET 10 SDK. To publish a self-contained build, see [deployment](docs/deployment.md).
 
 The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the project version. The publishing job uses the `release` environment and waits for any required approvals.
 

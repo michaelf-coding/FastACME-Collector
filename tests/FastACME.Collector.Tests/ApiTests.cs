@@ -75,8 +75,8 @@ internal static class ApiTests
             using var result = JsonDocument.Parse(await all.Content.ReadAsByteArrayAsync());
             Check(result.RootElement.GetArrayLength() == 3, "all rows");
             Check(result.RootElement[0].EnumerateObject().Select(x => x.Name).SequenceEqual(
-                ["website", "expiresAt", "lastUpdated", "certificateType", "challengeType", "fastAcmeVersion", "clientId"]),
-                "seven fields");
+                ["website", "expiresAt", "lastUpdated", "certificateType", "challengeType", "fastAcmeVersion", "clientId",
+                    "clientLabel"]), "eight fields");
         }
 
         using var selected = JsonDocument.Parse(await valid.GetStringAsync("?website=EXample.org"));
@@ -99,7 +99,6 @@ internal static class ApiTests
         using var rotated = Client(url, server, unknown);
         Check((await rotated.GetAsync("")).IsSuccessStatusCode, "hot reload");
         await app.StopAsync();
-        Console.WriteLine("Read API mutual TLS, rotation, access and filtering tests passed.");
     }
 
     private static X509Certificate2 ReaderCertificate(bool expired = false, bool wrongUsage = false,
@@ -136,22 +135,14 @@ internal static class ApiTests
         try
         {
             using var response = await client.GetAsync("");
-            throw new Exception($"Expected no HTTP response for {name}. Received {response.StatusCode}.");
+            Check(false, $"{name}: expected no HTTP response, received {response.StatusCode}");
         }
         catch (HttpRequestException)
         {
         }
     }
 
-    private static void Check(bool passed, string name)
-    {
-        if (!passed) throw new Exception($"API check failed: {name}");
-    }
+    private static void Check(bool passed, string name) => Test.Check(passed, name);
 
-    private static void Reject(Action operation, string name)
-    {
-        try { operation(); }
-        catch (CollectorException) { return; }
-        throw new Exception($"Expected rejection: {name}");
-    }
+    private static void Reject(Action operation, string name) => Test.Reject(operation, name);
 }

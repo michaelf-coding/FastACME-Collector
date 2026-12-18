@@ -28,3 +28,23 @@ jobs:
           dotnet-version: 10.0.404
       - name: Build and run local integration tests
         run: dotnet run --project tests/FastACME.Collector.Tests -c Release
+
+  # ReportCipher.cs implements the shared protocol and is kept identical in the FastACME repository.
+  cipher-sync:
+    name: shared cipher matches FastACME
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: michaelf-coding/FastACME
+          ref: main
+          path: fastacme
+          persist-credentials: false
+          sparse-checkout: src/main.lib/Collector/ReportCipher.cs
+          sparse-checkout-cone-mode: false
+      - name: Compare ReportCipher.cs
+        run: diff -u fastacme/src/main.lib/Collector/ReportCipher.cs src/FastACME.Collector/ReportCipher.cs

@@ -23,8 +23,12 @@ internal static class Program
                                                    Without --key, the key from new-csr is used.
           dashboard-auth local|password [--data PATH]
                                                    Select the dashboard access mode
-          key [--data PATH]                        Print a single-use client key valid for 15 minutes
+          key [--label TEXT] [--data PATH]         Print a single-use client key valid for 15 minutes
+          label ID TEXT|--clear [--data PATH]      Set or clear the label shown with a client's rows
           revoke ID [--data PATH]                  Remove a client key and its snapshot
+          rotate-reporting-key [--data PATH]       Create a new reporting key and keep accepting the old one
+          rotate-reporting-key --retire [--force] [--data PATH]
+                                                   Stop accepting the previous reporting key
           dashboard-key [--data PATH]              Set or rotate the password for username collector
           manage-key [--data PATH]                 Create or show the key that signs host commands
           show ID [--data PATH]                    Show renewals, management state and commands of a client
@@ -44,7 +48,7 @@ internal static class Program
           import-signature --in FILE --signature FILE [--data PATH]
                                                    Queue an exported command with its signature
           serve [--data PATH] [--listen IP] [--port N]
-                [--web-listen IP] [--web-port N] [--remote-dashboard]
+                [--web-listen IP] [--web-port N] [--remote-dashboard] [--stale-after HOURS]
           api --readers PATH [--data PATH] [--listen IP] [--port N] (default 127.0.0.1:49743)
           --version
 
@@ -54,6 +58,8 @@ internal static class Program
         --remote-dashboard, requires the password from dashboard-key for
         every dashboard request, including local requests. Running
         processes load a renewed or imported certificate within a second.
+        The dashboard marks hosts that have not reported for 48 hours, or for
+        the number of hours set with --stale-after.
 
         A host accepts commands only after its administrator enables management
         with the key from manage-key. Showing the key and signing commands prompt
@@ -117,7 +123,17 @@ internal static class Program
                           "users appear local, so keep password mode behind a proxy.");
                     break;
                 case "key":
-                    Console.WriteLine(store.IssueKey());
+                    Console.WriteLine(store.IssueKey(options.Label));
+                    break;
+                case "label":
+                    store.SetLabel(options.Id!, options.Clear ? null : options.Arguments[0]);
+                    Console.WriteLine(options.Clear ? "Label cleared." : "Label set.");
+                    break;
+                case "rotate-reporting-key":
+                    Console.Write(options.Retire ? store.RetireReportingKey(options.Force) : store.RotateReportingKey());
+                    if (!options.Retire)
+                        Console.WriteLine("Both keys are accepted until rotate-reporting-key --retire. New pairing " +
+                            "keys use the new key. See docs/deployment.md for moving existing hosts.");
                     break;
                 case "dashboard-key":
                     Console.WriteLine(store.RotatePassword());
@@ -302,6 +318,7 @@ internal static class Program
     {
         var (port, pkcs8) = store.Settings();
         CollectorServer.CheckListener(options, store);
+        store.ReportingKeys();
         store.Upgrade(moveManagementKey: false);
         store.PublishAll();
         foreach (var warning in store.ExposureWarnings(api: false))
@@ -314,8 +331,7 @@ internal static class Program
         try
         {
             store.Log = EventLog.Write;
-            var listener = ReportListener.RunAsync(endpoint, pkcs8, store.GetKey, store.Accept,
-                app.Lifetime.ApplicationStopping, store.AcceptManaged, EventLog.Write);
+            var listener = ReportListener.RunAsync(endpoint, store, app.Lifetime.ApplicationStopping, EventLog.Write);
             if (!listener.IsCompleted)
             {
                 Console.WriteLine($"Reporting on UDP {endpoint}");
@@ -341,13 +357,14 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
     string[]? Values = null, bool Force = false, string? Certificate = null, int Hours = 48,
     int Days = CollectorStore.DefaultDays, string[]? Names = null, bool Stage = false, bool Activate = false,
     string? Key = null, string? Pfx = null, bool Staged = false, string? Export = null, string? Input = null,
-    string? Output = null, string? Signature = null)
+    string? Output = null, string? Signature = null, string? Label = null, bool Clear = false, bool Retire = false,
+    int StaleHours = Dashboard.DefaultStaleHours)
 {
     private static readonly string[] Commands =
     [
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
-        "sign-command", "import-signature"
+        "sign-command", "import-signature", "label", "rotate-reporting-key"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -363,9 +380,9 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
     public static Options Parse(string[] args)
     {
         string? command = null, data = null, readers = null, certificate = null, key = null, pfx = null;
-        string? export = null, input = null, output = null, signature = null;
+        string? export = null, input = null, output = null, signature = null, label = null;
         IPAddress listen = IPAddress.Any, webListen = IPAddress.Loopback;
-        int port = 0, webPort = 9443, hours = 48, days = CollectorStore.DefaultDays;
+        int port = 0, webPort = 9443, hours = 48, days = CollectorStore.DefaultDays, stale = Dashboard.DefaultStaleHours;
         var flags = new HashSet<string>();
         var values = new List<string>();
         var names = new List<string>();
@@ -375,7 +392,8 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
             // Client IDs and other positional values may begin with a hyphen.
             bool flag = arg is "--data" or "--readers" or "--listen" or "--port" or "--web-listen" or "--web-port"
                 or "--remote-dashboard" or "--force" or "--cert" or "--ttl" or "--days" or "--name" or "--stage"
-                or "--activate" or "--key" or "--pfx" or "--staged" or "--export" or "--in" or "--out" or "--signature";
+                or "--activate" or "--key" or "--pfx" or "--staged" or "--export" or "--in" or "--out" or "--signature"
+                or "--label" or "--clear" or "--retire" or "--stale-after";
             if (flag && !flags.Add(arg) && arg != "--name")
                 throw InvalidArguments();
             switch (arg)
@@ -417,6 +435,15 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
                         default: signature = file; break;
                     }
                     break;
+                case "--label" when ++i < args.Length:
+                    if (string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
+                        throw InvalidArguments();
+                    label = args[i];
+                    break;
+                case "--stale-after" when ++i < args.Length:
+                    if (!int.TryParse(args[i], out stale) || stale is < 1 or > 8760)
+                        throw InvalidArguments();
+                    break;
                 case "--name" when ++i < args.Length:
                     if (string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
                         throw InvalidArguments();
@@ -448,12 +475,12 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
                     if (!int.TryParse(args[i], out webPort) || webPort is < 1 or > 65535)
                         throw InvalidArguments();
                     break;
-                case "--remote-dashboard" or "--force" or "--stage" or "--activate" or "--staged":
+                case "--remote-dashboard" or "--force" or "--stage" or "--activate" or "--staged" or "--clear" or "--retire":
                     break;
                 case var _ when !flag && command is null && Commands.Contains(arg):
                     command = arg;
                     break;
-                case var _ when !flag && command is "revoke" or "show" or "csr" or "command" or "dashboard-auth":
+                case var _ when !flag && command is "revoke" or "show" or "csr" or "command" or "dashboard-auth" or "label":
                     values.Add(arg);
                     break;
                 default:
@@ -470,14 +497,15 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
             action = values[0];
             values.RemoveAt(0);
         }
-        if (command is "revoke" or "show" or "csr" || (action != null && action != "list"))
+        if (command is "revoke" or "show" or "csr" or "label" || (action != null && action != "list"))
         {
             if (values.Count == 0 || Protocol.Decode(values[0], 16) == null)
                 throw InvalidArguments();
             id = values[0];
             values.RemoveAt(0);
         }
-        int expected = command is "csr" or "dashboard-auth" ? 1 : action != null ? Actions[action] : 0;
+        int expected = command is "csr" or "dashboard-auth" ? 1 : command == "label" ? (flags.Contains("--clear") ? 0 : 1)
+            : action != null ? Actions[action] : 0;
         if (values.Count != expected || values.Any(value => !Protocol.IsValid(value, 128)) ||
             (command == "dashboard-auth" && values[0] is not ("local" or "password")) ||
             (action == "cancel" && (!ulong.TryParse(values[0], out ulong sequence) || sequence == 0)))
@@ -489,7 +517,11 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
             (command is not ("serve" or "api") && flags.Contains("--listen")) ||
             (command is not ("serve" or "api" or "init") && flags.Contains("--port")) ||
             (command != "init" && flags.Contains("--port") && port == 0) ||
-            (action != "renew" && flags.Contains("--force")) ||
+            (action != "renew" && command != "rotate-reporting-key" && flags.Contains("--force")) ||
+            (command == "rotate-reporting-key" && flags.Contains("--force") && !flags.Contains("--retire")) ||
+            (command != "rotate-reporting-key" && flags.Contains("--retire")) ||
+            (command != "key" && label != null) || (command != "label" && flags.Contains("--clear")) ||
+            (command != "serve" && flags.Contains("--stale-after")) ||
             ((action == "install-certificate") != (certificate != null) && command != "import-cert") ||
             (command == "import-cert" && (certificate != null) == (pfx != null)) ||
             (command != "import-cert" && pfx != null) || (key != null && pfx != null) ||
@@ -529,7 +561,8 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
         return new(command, LocalDirectory(data), id, listen, port, webListen, webPort,
             flags.Contains("--remote-dashboard"), readers, action, [.. values], flags.Contains("--force"),
             certificate, hours, days, names.Count == 0 ? null : [.. names], flags.Contains("--stage"),
-            flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature);
+            flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature,
+            label, flags.Contains("--clear"), flags.Contains("--retire"), stale);
     }
 
     private static string LocalDirectory(string input)

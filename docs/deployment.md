@@ -79,6 +79,8 @@ $data = 'C:\ProgramData\FastACME-Collector'
 
 For unattended startup, stop the foreground process and create a Windows Task Scheduler task that runs at startup under the same account, even when logged out. Select the executable above and set its arguments to `serve --data C:\ProgramData\FastACME-Collector`. Disable the task's time limit, allow restart on failure and prevent parallel instances. The collector is a console program. Use a service wrapper if your deployment requires a Windows service.
 
+Windows TLS requires the private key of the dashboard certificate in the account's key store. The collector stores it once per certificate, under the name `FastACME-Collector-` followed by the certificate's SHA-256 fingerprint, and reuses it after a restart or crash. When `renew-cert` or `import-cert` replaces a certificate, its key stays for at least a day so that running processes can switch, and a later certificate change deletes it. The entries are recreated from the data directory, so a backup of the data directory is sufficient.
+
 ## Debian and Ubuntu
 
 The Linux tarball contains `FastACME.Collector` and a `deploy/` directory with the [collector unit](../deploy/fastacme-collector.service) and the [optional API unit](../deploy/fastacme-collector-api.service). Run the commands from the directory **containing** the extracted `collector-1.2.0/` folder. For a fresh installation, create a dedicated account and install the collector first.
@@ -101,6 +103,33 @@ The supplied unit keeps the dashboard on loopback. Use an unprivileged UDP repor
 ```sh
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector
 ```
+
+### Large reports
+
+The listener requests a 4 MiB UDP receive buffer so that the fragments of a large report survive a short delay. Linux limits the buffer to `net.core.rmem_max`, which is 208 KiB on many systems, and the collector logs the limit at startup. Hosts with a few dozen certificates send one or two datagrams and are not affected. For hosts that report hundreds of certificates, install the supplied setting:
+
+```sh
+sudo install -m 0644 collector-1.2.0/deploy/90-fastacme-collector.conf /etc/sysctl.d/
+sudo sysctl --system
+```
+
+A report must arrive completely within 5 seconds. The reporter retries a lost report with a new transfer, but there is no retransmission of single fragments, so a lossy path still affects large reports more than small ones.
+
+### Listen on a VPN address
+
+The units start after `network-online.target`, which covers addresses configured by the system network service. A tunnel interface such as WireGuard can appear later. If `--listen` or `--web-listen` names a tunnel address, order the unit after the tunnel with a drop-in, for example with `sudo systemctl edit fastacme-collector.service`:
+
+```ini
+[Unit]
+Requires=wg-quick@wg0.service
+After=wg-quick@wg0.service
+```
+
+Use the same drop-in for the API unit when its `--listen` address is on the tunnel.
+
+### Logs
+
+`serve` writes one line per event to standard error, which systemd stores in the journal: accepted reports, refused requests with their reason, requests dropped because of a transfer time outside the window, command delivery and results, TLS certificate reloads and storage warnings. Each client is limited to 20 lines a minute and the process to 120. Read the log with `journalctl -u fastacme-collector.service`. A refused request from a paired host also receives the reason code, so a reporter that supports it shows the reason on the host. See [reason codes](protocol.md#reason-codes).
 
 If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.2.0/` directory.
 
@@ -185,9 +214,28 @@ Once the collector is running, restart the API with `sudo systemctl start fastac
 
 For [host management](management.md), `status` reports whether the key is local or signing takes place offline. Use `manage-key` and the passphrase to display the public key and fingerprint for local signing.
 
+## Rotate the reporting key
+
+Each pairing key contains the collector's reporting public key, and hosts keep it. To replace that key, for example on a schedule or when a backup of `state/identity.json` may have been exposed, start a rotation. Both keys are accepted until you retire the previous one.
+
+```sh
+./FastACME.Collector rotate-reporting-key
+./FastACME.Collector status
+```
+
+New pairing keys use the new key. A host whose reporter supports rotation receives the new key in the answer to its next report and switches to it. `status` marks every client that has not used the new key yet with `previous reporting key`. Pair those hosts again with a new `key` and `revoke` their old client IDs, or wait until their reporters have switched. Then retire the previous key:
+
+```sh
+./FastACME.Collector rotate-reporting-key --retire
+```
+
+`--retire` refuses while a client still depends on the previous key. Add `--force` to retire it anyway. Those clients can no longer report until they are paired again. A running `serve` process picks up both changes within a second.
+
+Rotation keeps each client's shared secret. If the whole data directory may have been exposed, revoke and pair every client again instead.
+
 ## State and recovery
 
-To roll back, stop both processes and restore the previous binaries, unit or task settings and matching pre-upgrade data together. Older releases expect a different folder layout. Collector 1.0 can also reject records written by 1.1, even on reporting-only installations. Reconcile any changes since the backup before reopening access.
+To roll back, stop both processes and restore the previous binaries, unit or task settings and matching pre-upgrade data together. Older releases expect a different folder layout. Collector 1.0 can also reject records written by 1.1, even on reporting-only installations. Client records written after 1.2.0 can hold a label, the reporting key a client uses and its transfer time requirement, which 1.2.0 rejects. Reconcile any changes since the backup before reopening access.
 
 Without `--data`, the data directory is `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management` and `rows` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux, and by the collector account, SYSTEM, Administrators or TrustedInstaller on Windows. The collector refuses to run with a folder that fails these checks and names the folder in the error.
 
