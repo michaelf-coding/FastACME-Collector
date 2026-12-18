@@ -161,6 +161,8 @@ Management commands are signed with a key that is stored encrypted and used only
 
 The optional read API runs separately and requires a trusted reader certificate. Neither HTTPS listener accepts reports. Reachable TCP ports can be detected even when TLS authentication fails.
 
+To report a vulnerability, follow the [security policy](SECURITY.md).
+
 ## Documentation
 
 | Document | Contents |
@@ -181,6 +183,8 @@ dotnet run --project tests/FastACME.Collector.Tests -c Release
 ```
 
 The tests use temporary state, generated keys and loopback sockets. To publish a self-contained build, see [deployment](docs/deployment.md).
+
+Releases are built by the [release workflow](.github/workflows/release.yml) from a `v<version>` tag that matches the project version. Publishing waits for approval in the `release` environment.
 
 ## License
 

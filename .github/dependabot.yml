@@ -1,0 +1,21 @@
+# https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      Actions:
+        patterns:
+          - "*"
+  - package-ecosystem: "nuget"
+    directories:
+      - "/src/FastACME.Collector"
+      - "/tests/FastACME.Collector.Tests"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
