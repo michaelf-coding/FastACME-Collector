@@ -52,13 +52,15 @@ internal static class WindowsKeys
 
     private static X509Certificate2 Bind(X509Certificate2 certificate, CngKey key)
     {
+        // CopyWithPrivateKey requires a certificate without a private key.
+        using var publicOnly = X509CertificateLoader.LoadCertificate(certificate.RawData);
         if (key.AlgorithmGroup == CngAlgorithmGroup.Rsa)
         {
             using var rsa = new RSACng(key);
-            return certificate.CopyWithPrivateKey(rsa);
+            return publicOnly.CopyWithPrivateKey(rsa);
         }
         using var ecdsa = new ECDsaCng(key);
-        return certificate.CopyWithPrivateKey(ecdsa);
+        return publicOnly.CopyWithPrivateKey(ecdsa);
     }
 
     private static CngKey Create(X509Certificate2 certificate, string name)
