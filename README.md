@@ -1,6 +1,6 @@
 # FastACME Collector
 
-**1.0.0 review build** · [Apache 2.0](LICENSE)
+**Version 1.1.0** · [Apache 2.0](LICENSE)
 
 FastACME Collector gathers certificate status from [FastACME](https://github.com/michaelf-coding/FastACME) hosts and shows every certificate in one dashboard. Each host runs a FastACME reporter that sends signed, encrypted snapshots over UDP. The collector never connects to managed hosts and never probes their websites.
 
