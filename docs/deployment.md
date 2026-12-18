@@ -2,14 +2,18 @@
 
 ## Verify a release
 
-Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/michaelf-coding/FastACME-Collector/releases). Use GitHub CLI to verify the provenance of the checksum file before comparing your archive to it.
+Download the archive for your platform and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/michaelf-coding/FastACME-Collector/releases). Run the following commands in a new directory containing just those two files. Use the tag you selected on the release page.
+
+**Collector 1.1.1** has a build provenance attestation for the checksum file. On Linux, verify that list and use it to check the archive.
 
 ```sh
-gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector
-sha256sum --check --ignore-missing SHA256SUMS.txt
+gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.1.1 &&
+  sha256sum --check --strict --ignore-missing SHA256SUMS.txt
 ```
 
-Check that the verified source tag matches the release and that the requested archive reports `OK`. On Windows use `Get-FileHash -Algorithm SHA256 .\FastACME-Collector.v1.1.1.win-x64.zip` and compare the full digest against the verified manifest. Stop if either check fails. Extract into a new directory and keep state outside it.
+Confirm the expected archive reports `OK`. On Windows, run the same `gh attestation verify` command for the checksum file, then use `Get-FileHash -Algorithm SHA256 .\FastACME-Collector.v1.1.1.win-x64.zip` in PowerShell. Compare the full digest with the line for that exact filename.
+
+**For releases with per-file attestations**, also run `gh attestation verify` on the archive itself. Use the same repository and source tag for both checks. Stop if any check fails. Extract into a new directory and keep state outside it.
 
 Use a dedicated, unprivileged account. Install the binaries in an administrator-controlled directory and keep writable state elsewhere. If building locally, publish for the target machine. Replace `linux-x64` with `win-x64` for 64-bit Windows.
 
@@ -18,6 +22,8 @@ dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained t
 ```
 
 ## Windows
+
+Use the collector account for both `serve` and the optional `api` process. The Linux unit files provide additional directory isolation that does not apply to Windows tasks.
 
 Install the complete output in `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the service account and administrators. Run these PowerShell commands as the account that will run the collector.
 
@@ -68,11 +74,20 @@ For direct access over a VPN, also set `--web-listen` to the private interface I
 
 From this version the collector keeps four private folders under the data directory. `state` holds the reporting identity, the TLS identity, settings and command queues. `clients` holds each client's derived secret, signing public key, replay state and latest snapshot. `management` holds the passphrase-encrypted management key. `rows` holds the certificate rows that the read API serves, without key material. The units give the `api` process no access to `clients` or `management` and the `serve` process no access to `management`.
 
-Stop both services and back up the data directory, then install the new binaries and unit files. Run one command-line command as the collector account to move existing files into the new folders, then start the services.
+On Windows, stop the collector and any API task. Back up the complete data directory, install the new binaries, and run the `status` command above as the collector account before restarting the tasks. Keep the backup with the old binaries for rollback.
+
+On Debian and Ubuntu, stop the installed services and back up the complete data directory before replacing any files. Skip the API commands if you do not use that service. Use the same data directory for every command.
 
 ```sh
-sudo systemctl stop fastacme-collector-api.service fastacme-collector.service
+sudo systemctl stop fastacme-collector-api.service  # only if the API is used
+sudo systemctl stop fastacme-collector.service
+```
+
+After verifying the backup, save any local unit changes before replacing the files. Reapply necessary settings as systemd drop-ins and check the [read API instructions](api.md) if you use a VPN listener. Install the binaries and unit files, then run `status` as the collector account to migrate the data before starting the services.
+
+```sh
 sudo cp -R out/. /opt/fastacme-collector/
+sudo chmod 0755 /opt/fastacme-collector/FastACME.Collector
 sudo install -m 0644 deploy/fastacme-collector.service /etc/systemd/system/
 sudo install -m 0644 deploy/fastacme-collector-api.service /etc/systemd/system/  # only if the API is used
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector

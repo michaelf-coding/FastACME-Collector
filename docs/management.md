@@ -52,7 +52,7 @@ Each signing command prompts for the management passphrase. With redirected inpu
 ./FastACME.Collector command cancel CLIENT_ID SEQUENCE
 ```
 
-- `renew` renews only when the certificate is due. `--force` renews now. Per renewal ID a host starts at most one renewal attempt every 10 minutes and at most 6 in 24 hours, of which at most one forced renewal. It rejects other commands with reason `rate-limited`.
+- `renew` renews only when the certificate is due. `--force` requests renewal now. The installed reporter enforces attempt limits per renewal ID. FastACME 2.6.0 limits forced renewal to one attempt per 24 hours. Reporters implementing the [additional limits](protocol.md) also allow at most one attempt every 10 minutes and six in 24 hours, including forced attempts. Check the command result for `rate-limited` before retrying.
 - For reporters advertising `challenge-profile`, use `command set-profile CLIENT_ID RENEWAL_ID PROFILE` to select a reported profile. Profiles and credentials stay on the host.
 - A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720. Hosts reject commands with a lifetime above 30 days.
 - The collector refuses a command for a capability, renewal or profile the host has not reported.

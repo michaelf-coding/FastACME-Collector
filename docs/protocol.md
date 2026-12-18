@@ -222,7 +222,9 @@ A host checks each command in this order and stops at the first failure:
 
 A command that fails rule 1, 2 or 3 is discarded without a result and without a change to `lastSequence`. A command that fails rule 4 or 5 sets `lastSequence` and produces a `rejected` result with reason `expired`. A command that fails rule 6 does the same with reason `capability`. A command that passes sets `lastSequence` before the action starts, so it runs at most once, and then produces `applied` or `failed`.
 
-The host enforces its own limits regardless of the commands it receives. Per renewal ID it starts at most one renewal attempt every 10 minutes and at most 6 in 24 hours, and at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host never runs a command and a scheduled renewal on the same renewal together.
+The host enforces its own limits regardless of the commands it receives. The updated policy allows at most one renewal attempt every 10 minutes and six in 24 hours per renewal ID, including at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host serializes scheduled and requested renewals.
+
+These limits depend on the installed reporter. FastACME 2.6.0 enforces the daily forced renewal limit only. Updating Collector alone does not change a host's policy.
 
 ### Delivery
 
