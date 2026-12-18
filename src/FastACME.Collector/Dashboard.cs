@@ -1,0 +1,99 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
+
+namespace FastACME.Collector;
+
+public static class Dashboard
+{
+    public static string Render(IReadOnlyList<DashboardRow> rows) => Render(rows, DateTimeOffset.UtcNow);
+
+    internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now)
+    {
+        var html = new StringBuilder(Template);
+        now = now.ToUniversalTime();
+        foreach (var row in rows.OrderBy(r => r.ExpiresAt).ThenBy(r => r.Website, StringComparer.OrdinalIgnoreCase))
+        {
+            var expiry = row.ExpiresAt.ToUniversalTime();
+            var (tone, label, symbol) = expiry <= now ? ("expired", "Expired", "cross") :
+                expiry <= now.AddMonths(1) ? ("soon", "Expires within one month", "clock") :
+                ("valid", "Valid", "check");
+            var age = now - row.LastUpdated;
+            int minutes = (int)Math.Clamp(Math.Floor(age.TotalMinutes), 0, int.MaxValue);
+            html.Append("<tr><th scope=row><svg class=site aria-hidden=true><use href=#globe /></svg><bdi>")
+                .Append(E(row.Website)).Append("</bdi></th>");
+            html.Append("<td data-label=\"SSL cert expiry\"><span class=\"expiry ").Append(tone)
+                .Append("\" title=\"").Append(label).Append("\"><svg aria-hidden=true><use href=#")
+                .Append(symbol).Append(" /></svg><span class=sr>").Append(label).Append(", </span>")
+                .Append("<time datetime=\"").Append(Iso(expiry)).Append("\">")
+                .Append(expiry.ToString("MMM d, yyyy", CultureInfo.InvariantCulture))
+                .Append("<small>").Append(expiry.ToString("HH:mm 'UTC'", CultureInfo.InvariantCulture))
+                .Append("</small></time></span></td>");
+            html.Append("<td data-label=\"Last updated\"><time datetime=\"").Append(Iso(row.LastUpdated))
+                .Append("\" title=\"").Append(Iso(row.LastUpdated)).Append("\">")
+                .Append(minutes / 60).Append("h ").Append(minutes % 60).Append("m ago</time></td>");
+            html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
+                .Append("<td data-label=\"Challenge type\"><code>").Append(E(row.ChallengeType)).Append("</code></td>")
+                .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td></tr>");
+        }
+        if (rows.Count == 0)
+            html.Append("<tr class=empty><td colspan=6>No certificates reported yet.</td></tr>");
+        return html.Append("</tbody></table></main></body></html>").ToString();
+    }
+
+    private static string E(string value) => HtmlEncoder.Default.Encode(value);
+    private static string Iso(DateTimeOffset t) => t.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
+
+    private const string Template = """
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>FastACME Collector</title><meta http-equiv="refresh" content="60">
+        <style>
+        *{box-sizing:border-box} :root{color-scheme:light dark;--back:#f3f6fa;--sheet:#fff;--ink:#11283e;--copy:#344c62;--muted:#50657a;--line:#dce5ed;--head:#f8fafd;--accent:#096c81;--icon:#738fa6;--code:#edf2f7;--hover:#fafcff;--good:#07644c;--goodbg:#e6f7f0;--soon:#805400;--soonbg:#fff2c8;--red:#a72438;--redbg:#ffe9ec}
+        body{margin:0;background:var(--back);color:var(--copy);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+        header,main{width:min(94%,1320px);margin:auto}h1{display:flex;gap:12px;align-items:center;font-size:23px;letter-spacing:-.8px;color:var(--ink);margin:34px 0 24px;font-weight:750}
+        h1 span{color:var(--accent);font-weight:500;letter-spacing:-.6px}h1 svg{width:38px;height:42px}
+        main{background:var(--sheet);border:1px solid var(--line);border-radius:13px;box-shadow:0 3px 7px #15355406,0 12px 36px #15355405;margin-bottom:30px;overflow:hidden}
+        table{border-collapse:collapse;width:100%;text-align:left;table-layout:fixed}
+        th,td{padding:16px clamp(9px,1.45vw,22px);overflow-wrap:anywhere;vertical-align:middle}
+        thead th{color:var(--muted);font-size:12px;line-height:1.4;font-weight:650;background:var(--head);padding-top:15px;padding-bottom:15px}
+        thead th:nth-child(1){width:25%}thead th:nth-child(2){width:19%}thead th:nth-child(3){width:15%}
+        tbody tr{border-top:1px solid var(--line)}tbody tr:hover{background:var(--hover)}
+        tbody th{font-weight:600;color:var(--ink);padding-left:calc(25px + clamp(9px,1.45vw,22px));position:relative}
+        .site{color:var(--icon);position:absolute;top:calc(50% - 8px);left:clamp(9px,1.45vw,22px)}
+        svg{width:16px;height:16px;flex:none}code{background:var(--code);font-size:12.5px;line-height:1.8;padding:4px 7px;border-radius:5px}
+        .expiry{display:inline-flex;gap:9px;align-items:center;font-size:13px;font-weight:650;padding:6px 12px;border-radius:8px;min-width:141px}
+        small{display:block;font-size:11.5px;font-weight:500}.valid{color:var(--good);background:var(--goodbg)}.soon{color:var(--soon);background:var(--soonbg)}.expired{color:var(--red);background:var(--redbg)}
+        .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
+        .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+        @media(prefers-color-scheme:dark){:root{--back:#0b141e;--sheet:#131f2c;--ink:#ecf3fa;--copy:#c7d7e6;--muted:#acc0d3;--line:#2a394b;--head:#192736;--accent:#70d9d5;--icon:#86a4bc;--code:#243648;--hover:#182b3a;--good:#79e7be;--goodbg:#113931;--soon:#ffdc73;--soonbg:#443518;--red:#ffa0ab;--redbg:#48232f}}
+        @media(max-width:960px){
+        h1{margin:20px 0;font-size:21px}h1 svg{width:34px;height:36px}
+        main{border:0;background:none;box-shadow:none;border-radius:0}
+        table,tbody{display:block}thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+        tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:1px solid var(--line);background:var(--sheet);border-radius:12px;margin-bottom:14px}
+        tbody th{grid-column:1/-1;border-bottom:1px solid var(--line);padding:14px 16px 14px 42px;background:var(--head);border-radius:12px 12px 0 0}
+        .site{left:16px}td{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 14px;min-width:0}
+        td:before{content:attr(data-label);font-size:12px;color:var(--muted);font-weight:600}
+        td:nth-child(2){grid-column:1/-1;flex-direction:row;align-items:center;justify-content:space-between;padding-top:14px}
+        td:nth-child(n+5){padding-bottom:16px}.empty td{grid-column:1/-1}.empty td:before{content:none}td>*{max-width:100%}
+        }@media(max-width:325px){td:nth-child(2){flex-direction:column;align-items:start}}
+        </style></head><body>
+        <svg style="display:none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <symbol id="check" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m6.5 10 2.5 2.5 4.6-5"/></g></symbol>
+          <symbol id="clock" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="M10 5v5l3 1.7"/></g></symbol>
+          <symbol id="cross" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m7 7 6 6m0-6-6 6"/></g></symbol>
+          <symbol id="globe" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="10" cy="10" r="8.2"/><ellipse cx="10" cy="10" rx="3.8" ry="8.2"/><path d="M2 10h16"/></g></symbol>
+        </svg>
+        <header><h1><svg aria-hidden="true" viewBox="0 0 40 44">
+          <path fill="#0c5277" d="m20 1 17 6v13q0 14-17 23Q3 34 3 20V7Z"/>
+          <path fill="#0a8c96" d="m20 1 17 6v13q0 14-17 23Z"/>
+          <path fill="#fff" d="M10 21h6l3 4 9-13h6L19 33Z"/>
+          <path fill="#72efdd" d="M0 14h18l-3 4H3Z"/>
+        </svg><strong>FastACME <span>Collector</span></strong></h1></header>
+        <main><table aria-label="Certificates"><thead><tr>
+        <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Last updated</th>
+        <th scope="col">Certificate type</th><th scope="col">Challenge type</th><th scope="col">FastACME version</th>
+        </tr></thead><tbody>
+        """;
+}

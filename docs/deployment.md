@@ -1,0 +1,58 @@
+# Deploy FastACME Collector
+
+Use a dedicated, unprivileged account. Install the binaries in an administrator-controlled directory and keep writable state elsewhere. If building locally, publish for the target machine. Replace `linux-x64` with `win-x64` for 64-bit Windows.
+
+```sh
+dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o out
+```
+
+## Windows
+
+Install the complete output in `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the service account and administrators. Run these PowerShell commands as the account that will run the collector.
+
+```powershell
+$collector = 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe'
+$data = 'C:\ProgramData\FastACME-Collector'
+& $collector init --data $data
+& $collector status --data $data
+& $collector serve --data $data
+```
+
+For unattended startup, stop the foreground process and create a Windows Task Scheduler task that runs at startup under the same account, even when logged out. Select the executable above and set its arguments to `serve --data C:\ProgramData\FastACME-Collector`. Disable the task's time limit, allow restart on failure and prevent parallel instances. The collector is a console program. Use a service wrapper if your deployment requires a Windows service.
+
+## Debian and Ubuntu
+
+The [collector unit](../deploy/fastacme-collector.service) runs under a static account and keeps the dashboard on loopback. For a fresh install, run these commands from the repository root after publishing to `out`.
+
+```sh
+sudo useradd --system --user-group --home-dir /var/lib/fastacme-collector --no-create-home --shell /usr/sbin/nologin fastacme-collector
+sudo install -d -m 0755 /opt/fastacme-collector
+sudo cp -R out/. /opt/fastacme-collector/
+sudo chmod 0755 /opt/fastacme-collector/FastACME.Collector
+sudo install -d -m 0700 -o fastacme-collector -g fastacme-collector /var/lib/fastacme-collector
+sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector init --data /var/lib/fastacme-collector
+sudo install -m 0644 deploy/fastacme-collector.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now fastacme-collector.service
+sudo systemctl status fastacme-collector.service
+```
+
+Use an unprivileged UDP port. The unit drops Linux capabilities. For administration, replace `status` below with `key` or `revoke CLIENT_ID` as needed.
+
+```sh
+sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector
+```
+
+## Dashboard access
+
+Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.
+
+Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and add `--remote-dashboard` to `serve`. That setting requires HTTP Basic authentication on every dashboard request, including loopback. The username is `collector`. The generated password is printed once. Rerunning `dashboard-key` rotates it immediately.
+
+For direct access over a VPN, also set `--web-listen` to the private interface IP. Wildcard web binds are rejected. `--web-port` changes the TCP port. The certificate covers `localhost`, `127.0.0.1` and `::1`. Use a tunnel that preserves the verified hostname or a trusted TLS proxy for other names.
+
+## State and recovery
+
+Without `--data`, state lives under `FastACME-Collector/state` in the account's local application data directory. With `--data PATH`, it lives under `PATH/state`. Keep it on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Files include the reporting private key, TLS identity, derived client secrets, signing public keys, replay state and latest snapshots.
+
+Stop both processes before making a consistent, encrypted backup. Restore the whole directory with the original account permissions. A restored backup can bring back revoked clients and older replay state. Review `status` and repeat any affected revocations before reopening access. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery.

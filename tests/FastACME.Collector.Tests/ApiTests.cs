@@ -1,0 +1,115 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using FastACME.Collector;
+
+internal static class ApiTests
+{
+    public static async Task Run(CollectorStore store, DirectoryInfo data)
+    {
+        foreach (string ip in new[] { "::", "0.0.0.0", "8.8.8.8", "100.128.0.1", "172.32.1.2", "::ffff:192.0.2.1", "2001:db8::1" })
+            Check(!ReadApi.PrivateAddress(IPAddress.Parse(ip)), "invalid address " + ip);
+        foreach (string ip in new[] { "127.0.0.1", "::1", "10.0.0.1", "172.31.1.2", "192.168.2.1", "fd01::1", "::ffff:100.64.0.1" })
+            Check(ReadApi.PrivateAddress(IPAddress.Parse(ip)), "private address " + ip);
+        var directory = data.CreateSubdirectory("readers").FullName;
+        using var server = store.LoadCertificate();
+        using var reader = ReaderCertificate();
+        using var unknown = ReaderCertificate();
+        using var expired = ReaderCertificate(expired: true);
+        using var wrongUsage = ReaderCertificate(wrongUsage: true);
+        using var ca = ReaderCertificate(isCa: true);
+        using var noSignature = ReaderCertificate(noSignature: true);
+        var trust = new ReaderTrust(directory);
+        foreach (var denied in new[] { expired, wrongUsage, ca, noSignature })
+        {
+            File.WriteAllText(Path.Combine(directory, "invalid.crt"), denied.ExportCertificatePem());
+            Check(!trust.Trusted(denied), "reader constraints");
+        }
+        var path = Path.Combine(directory, "reader.crt");
+        File.WriteAllText(path, reader.ExportCertificatePem());
+        Check(trust.Trusted(reader) && !trust.Trusted(unknown) && !trust.Trusted(null), "exact trust");
+
+        var now = DateTimeOffset.UtcNow;
+        var row = new DashboardRow("example.org", now.AddDays(31), now, "RSA 2048", "dns-01", "2.5.0");
+        DashboardRow[] rows = [row, row with { Website = "EXAMPLE.ORG" }, row with { Website = "other.org" }];
+        await using var app = ReadApi.Create(new IPEndPoint(IPAddress.Loopback, 0), server, directory, () => rows);
+        await app.StartAsync();
+        var url = new Uri(new Uri(app.Urls.Single()), "/api/v1/certificates");
+        using var valid = Client(url, server, reader);
+        using (var all = await valid.GetAsync(""))
+        {
+            Check(all.IsSuccessStatusCode && all.Headers.CacheControl?.NoStore == true, "trusted all");
+            using var result = JsonDocument.Parse(await all.Content.ReadAsByteArrayAsync());
+            Check(result.RootElement.GetArrayLength() == 3, "all rows");
+            Check(result.RootElement[0].EnumerateObject().Select(x => x.Name).SequenceEqual(
+                ["website", "expiresAt", "lastUpdated", "certificateType", "challengeType", "fastAcmeVersion"]), "six fields");
+        }
+
+        using var selected = JsonDocument.Parse(await valid.GetStringAsync("?website=EXample.org"));
+        Check(selected.RootElement.GetArrayLength() == 2, "case insensitive all matches");
+        Check(await valid.GetStringAsync("?website=not-found.example") == "[]", "unknown site");
+        foreach (var query in new[] { "?website=", "?website=x&website=y", "?website=%20", "?unexpected=x", "?website=x%2Fy", "?website=example.org&extra=x" })
+            Check((await valid.GetAsync(query)).StatusCode == HttpStatusCode.BadRequest, "reject " + query);
+        Check((await valid.GetAsync("/")).StatusCode == HttpStatusCode.NotFound, "no dashboard");
+        Check((await valid.PostAsync("", null)).StatusCode == HttpStatusCode.NotFound, "no writes");
+
+        using var anonymous = Client(url, server, null);
+        using var untrusted = Client(url, server, unknown);
+        await Denied(anonymous, "anonymous");
+        await Denied(untrusted, "untrusted");
+        File.Delete(path);
+        await Denied(valid, "revocation on open connection");
+        File.WriteAllText(path, unknown.ExportCertificatePem());
+        using var rotated = Client(url, server, unknown);
+        Check((await rotated.GetAsync("")).IsSuccessStatusCode, "hot reload");
+        await app.StopAsync();
+        Console.WriteLine("Read API mutual TLS, rotation, access and filtering tests passed.");
+    }
+
+    private static X509Certificate2 ReaderCertificate(bool expired = false, bool wrongUsage = false,
+        bool isCa = false, bool noSignature = false)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var req = new CertificateRequest("CN=test-reader", key, HashAlgorithmName.SHA256);
+        req.CertificateExtensions.Add(new X509BasicConstraintsExtension(isCa, false, 0, true));
+        if (!noSignature)
+            req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection
+        {
+            new(wrongUsage ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2")
+        }, false));
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-5), DateTimeOffset.UtcNow.AddDays(expired ? -1 : 1));
+        return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null,
+            OperatingSystem.IsWindows() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet);
+    }
+
+    private static HttpClient Client(Uri url, X509Certificate2 server, X509Certificate2? reader)
+    {
+        var handler = new HttpClientHandler
+        {
+            UseProxy = false,
+            ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
+                cert != null && cert.RawDataMemory.Span.SequenceEqual(server.RawDataMemory.Span)
+        };
+        if (reader != null) handler.ClientCertificates.Add(reader);
+        return new HttpClient(handler) { BaseAddress = url, Timeout = TimeSpan.FromSeconds(5) };
+    }
+
+    private static async Task Denied(HttpClient client, string name)
+    {
+        try
+        {
+            using var response = await client.GetAsync("");
+            throw new Exception($"Expected no HTTP response for {name}. Received {response.StatusCode}.");
+        }
+        catch (HttpRequestException)
+        {
+        }
+    }
+
+    private static void Check(bool passed, string name)
+    {
+        if (!passed) throw new Exception($"API check failed: {name}");
+    }
+}
