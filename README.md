@@ -27,7 +27,7 @@ These examples target Collector 1.2.0. If it is not listed on the [releases page
 
 Download the Windows x64 ZIP or Linux x64 tarball and `SHA256SUMS.txt` from the same release. [Verify both files against the release tag](docs/deployment.md#verify-a-release) and check the archive's SHA-256 digest before extracting it into a new directory.
 
-Both archives are self-contained. The Linux archive includes [systemd units](docs/deployment.md#debian-and-ubuntu) for the collector and optional read API in `deploy/` beside the executable.
+Both archives include the .NET runtime. On minimal Linux installations, [check the native libraries](docs/deployment.md#linux-prerequisites) before starting Collector. The Linux archive includes [systemd units](docs/deployment.md#debian-and-ubuntu) for the collector and optional read API in `deploy/` beside the executable.
 
 Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data.
 
