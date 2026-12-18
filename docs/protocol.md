@@ -2,7 +2,7 @@
 
 This document defines the UDP protocol between a FastACME reporter and FastACME Collector. Version 1 carries certificate snapshots to the collector. Version 2 adds a reply that carries signed management commands to hosts that have enabled management. A collector accepts both versions on the same port.
 
-`ReportCipher.cs` implements the shared cryptography and must stay identical in both repositories. [`protocol-vectors.json`](protocol-vectors.json) contains one complete exchange for each version. Both implementations check it in their tests.
+`ReportCipher.cs` implements the shared cryptography and must stay identical in both repositories. [`protocol-vectors.json`](protocol-vectors.json) contains one complete exchange for each version. The collector's tests recompute every value in it.
 
 The protocol has **not been independently audited**.
 
