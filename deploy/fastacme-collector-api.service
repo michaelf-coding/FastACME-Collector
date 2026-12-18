@@ -16,21 +16,40 @@ WorkingDirectory=/var/lib/fastacme-collector
 ExecStart=/opt/fastacme-collector/FastACME.Collector api --data /var/lib/fastacme-collector --readers /etc/fastacme-collector/readers --listen 127.0.0.1 --port 49743
 ReadOnlyPaths=/var/lib/fastacme-collector /etc/fastacme-collector/readers
 InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json
-# Hidden when present at start. Only the command line signs management commands.
-InaccessiblePaths=-/var/lib/fastacme-collector/state/management.key
+# The API reads published rows only and never needs client secrets.
+InaccessiblePaths=-/var/lib/fastacme-collector/clients
+# Only the command line uses the management key. The folder is hidden when it exists at start.
+InaccessiblePaths=-/var/lib/fastacme-collector/management
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 PrivateTmp=yes
 PrivateDevices=yes
+DevicePolicy=closed
 ProtectSystem=strict
 ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Matches the default loopback listener. Widen when --listen selects another address.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+KeyringMode=private
+MemoryMax=512M
+TasksMax=256
 Restart=on-failure
 RestartSec=5s
 

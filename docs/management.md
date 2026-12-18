@@ -24,9 +24,9 @@ sudo systemctl try-restart fastacme-collector.service
 sudo systemctl try-restart fastacme-collector-api.service
 ```
 
-The output shows the management key string, which starts with `fam1.`, and its SHA-256 fingerprint. Running `manage-key` again prints the same values. The key cannot be replaced, because hosts have pinned it.
+The output shows the management key string, which starts with `fam1.`, and its SHA-256 fingerprint. Running `manage-key` again asks for the passphrase and prints the same values, derived from the decrypted key. The key cannot be replaced, because hosts have pinned it.
 
-Create the key before starting either service where possible. Both units hide `management.key` only if it exists at startup. After creating it, restart every running unit. Skip the API command if its unit is absent. The commands leave stopped services stopped.
+The key is stored in its own `management` folder next to the state folder. Only command-line commands use it. Both units hide that folder if it exists at startup. `init` creates it, and any command-line command creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
 
 ## Enable management on a host
 

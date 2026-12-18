@@ -23,6 +23,9 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     }
 
     private readonly StateFiles files = new(data);
+    private readonly StateFiles management = new(data, StateFiles.Management);
+    private readonly StateFiles clients = new(data, StateFiles.Clients);
+    private readonly StateFiles published = new(data, StateFiles.Published);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly object cacheLock = new();
 
@@ -37,8 +40,11 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     public int Initialize(int port, int days = DefaultDays, string[]? names = null)
     {
         files.Create();
+        management.Create();
+        clients.Create();
+        published.Create();
         using var guard = files.Lock();
-        if (files.Exists(IdentityFile) || files.ClientFiles().Any())
+        if (files.Exists(IdentityFile) || files.ClientFiles().Any() || clients.ClientFiles().Any())
             throw new CollectorException("Already initialized. Existing server keys have been preserved.");
         if (port == 0)
         {
@@ -83,7 +89,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         var now = time.GetUtcNow();
         foreach (var client in Clients())
             if (client.Access.PendingUntil <= now)
-                files.Delete(FileName(client.Id));
+                clients.Delete(FileName(client.Id));
 
         var id = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(16));
         byte[] token = RandomNumberGenerator.GetBytes(32);
@@ -97,9 +103,10 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         ReadIdentity();
         using var guard = files.Lock();
         string name = FileName(id);
-        if (!files.Exists(name))
+        if (!clients.Exists(name))
             throw new CollectorException("Unknown client ID.");
-        files.Delete(name);
+        clients.Delete(name);
+        published.Delete(name);
         files.Delete(QueueName(id));
         lock (cacheLock) keys.Remove(id);
     }
@@ -110,8 +117,8 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         text.AppendLine($"Dashboard auth mode: {DashboardAuth()}");
         text.Append(CertificateStatus());
         if (HasManagementKey)
-            text.AppendLine(ManagementKey().Split(Environment.NewLine)[1]);
-        foreach (var name in files.ClientFiles().Order(StringComparer.Ordinal))
+            text.AppendLine("Management key: present (run manage-key to show it)");
+        foreach (var name in clients.ClientFiles().Order(StringComparer.Ordinal))
         {
             if (ReadClient(name) is not { } client)
             {
@@ -172,7 +179,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             {
                 nextRefresh = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
                 var refreshed = new Dictionary<string, Access>();
-                foreach (var name in files.ClientFiles())
+                foreach (var name in clients.ClientFiles())
                 {
                     string clientId = ClientId(name);
                     if (keys.TryGetValue(clientId, out var access) && access.PendingUntil == null)
@@ -210,6 +217,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             ReceivedAt = now,
             Nonces = client.Nonces.Append(report.Nonce).TakeLast(64).ToArray()
         });
+        Publish(id);
         Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.");
         return true;
     }
@@ -239,23 +247,102 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         return false;
     }
 
-    public IReadOnlyList<DashboardRow> Rows()
+    public IReadOnlyList<DashboardRow> Rows() => Clients().SelectMany(ClientRows).ToList();
+
+    private static IEnumerable<DashboardRow> ClientRows(Client client)
+    {
+        if (client.Snapshot is not { } snapshot || client.ReceivedAt is not { } updated)
+            yield break;
+        foreach (var cert in snapshot.Certificates)
+            yield return new(cert.Website, cert.ExpiresAt, updated, cert.CertificateType,
+                cert.ChallengeType, snapshot.FastAcmeVersion, client.Id);
+    }
+
+    // Rows published for the read API. They hold no key material, so the API process needs
+    // no access to client secrets. A missing or invalid file contributes no rows.
+    public IReadOnlyList<DashboardRow> PublishedRows()
     {
         var rows = new List<DashboardRow>();
-        foreach (var client in Clients())
+        if (!Directory.Exists(published.FolderPath))
+            return rows;
+        published.Check();
+        foreach (var name in published.ClientFiles())
         {
-            if (client.Snapshot is not { } snapshot || client.ReceivedAt is not { } updated)
-                continue;
-            foreach (var cert in snapshot.Certificates)
-                rows.Add(new(cert.Website, cert.ExpiresAt, updated, cert.CertificateType,
-                    cert.ChallengeType, snapshot.FastAcmeVersion));
+            try
+            {
+                var file = JsonSerializer.Deserialize<DashboardRow[]>(published.Read(name), JsonSerializerOptions.Strict);
+                if (file != null && file.All(row => row != null && row.ClientId == ClientId(name)))
+                    rows.AddRange(file);
+            }
+            catch (Exception e) when (e is JsonException or FileNotFoundException)
+            {
+                // Skip a file that is being replaced or was removed with its client.
+            }
         }
         return rows;
     }
 
+    // Writes the published rows of one client. Callers hold the state lock.
+    private void Publish(string id)
+    {
+        var client = ReadClient(FileName(id));
+        if (client?.Snapshot == null)
+            published.Delete(FileName(id));
+        else
+            published.Write(FileName(id), JsonSerializer.SerializeToUtf8Bytes(ClientRows(client).ToArray()));
+    }
+
+    // Moves files from the layout of earlier versions into their own folders. The command line
+    // also moves the management key. The serve process leaves the management folder alone.
+    public void Upgrade(bool moveManagementKey)
+    {
+        if (!Directory.Exists(files.FolderPath))
+            return; // Not initialized. The command reports it.
+        files.Check();
+        clients.Create();
+        published.Create();
+        if (moveManagementKey)
+            management.Create();
+        using var guard = files.Lock();
+        foreach (var name in files.ClientFiles())
+            files.MoveTo(name, clients);
+        if (moveManagementKey)
+        {
+            files.MoveTo(ManagementPublicFile, management);
+            files.MoveTo(ManagementKeyFile, management);
+        }
+    }
+
+    // Rewrites the published rows of every client and removes rows of removed clients.
+    public void PublishAll()
+    {
+        files.Check();
+        using var guard = files.Lock();
+        var current = new HashSet<string>();
+        foreach (var name in clients.ClientFiles())
+        {
+            current.Add(name);
+            Publish(ClientId(name));
+        }
+        foreach (var name in published.ClientFiles().Where(name => !current.Contains(name)).ToList())
+            published.Delete(name);
+    }
+
+    // Warnings for files that a network-facing process should not be able to read.
+    public IEnumerable<string> ExposureWarnings(bool api)
+    {
+        if (files.CanRead(ManagementKeyFile))
+            yield return "The management key is still in the state folder. Run any command-line command, " +
+                "such as status, to move it, then restart the services. See docs/deployment.md.";
+        if (management.CanRead(ManagementKeyFile))
+            yield return "The management key is readable by this process. See docs/deployment.md to restrict access.";
+        if (api && clients.HasReadableClients())
+            yield return "Client secrets are readable by the API process. See docs/deployment.md to restrict access.";
+    }
+
     private IEnumerable<Client> Clients()
     {
-        foreach (var name in files.ClientFiles())
+        foreach (var name in clients.ClientFiles())
             if (ReadClient(name) is { } client)
                 yield return client;
     }
@@ -264,7 +351,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     {
         try
         {
-            var client = JsonSerializer.Deserialize<Client>(files.Read(name), JsonSerializerOptions.Strict);
+            var client = JsonSerializer.Deserialize<Client>(clients.Read(name), JsonSerializerOptions.Strict);
             if (client == null || client.Id != ClientId(name) || client.Access.Secret.Length != 32 ||
                 client.Nonces.Length > 64)
                 return null;
@@ -288,7 +375,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
 
     private void Save(Client client)
     {
-        files.Write(FileName(client.Id), JsonSerializer.SerializeToUtf8Bytes(client));
+        clients.Write(FileName(client.Id), JsonSerializer.SerializeToUtf8Bytes(client));
         lock (cacheLock) keys[client.Id] = client.Access;
     }
 }

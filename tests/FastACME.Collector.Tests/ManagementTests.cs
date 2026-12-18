@@ -93,14 +93,25 @@ internal static class ManagementTests
                 capabilities ?? ["renew", "challenge-profile", "certificate"], results, ["http", "dns"], requests,
                 kind == "report" ? rows : null);
 
-        Reject<CollectorException>(() => store.ManagementKey(), "management key absent");
+        Reject<CollectorException>(() => store.ManagementKey(Passphrase), "management key absent");
         Reject<CollectorException>(() => store.CreateManagementKey("short"), "short passphrase");
         string shown = store.CreateManagementKey(Passphrase);
         Reject<CollectorException>(() => store.CreateManagementKey(Passphrase), "second management key");
         byte[] management = Base64Url.DecodeFromChars(shown.Split(Environment.NewLine)[0].Split("fam1.")[1]);
-        Check(shown == store.ManagementKey() && shown.Contains(Convert.ToHexString(SHA256.HashData(management))) &&
-            store.Status().Contains("Management key SHA256"), "management key text");
-        string keyFile = File.ReadAllText(Path.Combine(data, "state", "management.key"));
+        Check(shown == store.ManagementKey(Passphrase) && shown.Contains(Convert.ToHexString(SHA256.HashData(management))) &&
+            store.Status().Contains("Management key: present") && !store.Status().Contains("fam1."), "management key text");
+        Reject<CollectorException>(() => store.ManagementKey("incorrect passphrase"), "management key text needs the passphrase");
+        Check(!File.Exists(Path.Combine(data, "state", "management.key")) &&
+            !File.Exists(Path.Combine(data, "state", "management.pub")), "management key outside the state folder");
+        string publicFile = Path.Combine(data, "management", "management.pub");
+        byte[] publicCopy = File.ReadAllBytes(publicFile);
+        using (var replaced = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+            File.WriteAllBytes(publicFile, replaced.ExportSubjectPublicKeyInfo());
+        Reject<CollectorException>(() => store.ManagementKey(Passphrase), "management key text ignores a replaced public copy");
+        File.WriteAllBytes(publicFile, publicCopy);
+        Check(store.ExposureWarnings(api: false).Any(w => w.Contains("readable by this process")),
+            "warning for a readable management key");
+        string keyFile = File.ReadAllText(Path.Combine(data, "management", "management.key"));
         Check(keyFile.StartsWith("-----BEGIN ENCRYPTED PRIVATE KEY-----", StringComparison.Ordinal),
             "management key encrypted at rest");
 
@@ -426,7 +437,7 @@ internal static class ManagementTests
         Check((await Execute(null, "init")).Code == 0, "child init");
         Check((await Execute("short", "manage-key")).Code == 1, "child short passphrase");
         var created = await Execute(Passphrase, "manage-key");
-        var shown = await Execute(null, "manage-key");
+        var shown = await Execute(Passphrase, "manage-key");
         Check(created.Code == 0 && created.Output.StartsWith("Management key: fam1.", StringComparison.Ordinal) &&
             shown.Output == created.Output && !created.Output.Contains(Passphrase), "child management key");
 

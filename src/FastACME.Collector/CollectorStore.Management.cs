@@ -41,33 +41,63 @@ internal sealed partial class CollectorStore
     private static readonly TimeSpan DefaultLifetime = TimeSpan.FromHours(48);
     private static readonly string[] HostOutcomes = Protocol.Outcomes;
 
-    public bool HasManagementKey => files.Exists(ManagementKeyFile) && files.Exists(ManagementPublicFile);
+    public bool HasManagementKey => management.Exists(ManagementKeyFile) && management.Exists(ManagementPublicFile);
 
     public string CreateManagementKey(ReadOnlySpan<char> passphrase)
     {
         ReadIdentity();
+        management.Check();
         if (passphrase.Length < 12)
             throw new CollectorException("Use a management passphrase of at least 12 characters.");
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         string pem = key.ExportEncryptedPkcs8PrivateKeyPem(passphrase,
             new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000));
         using var guard = files.Lock();
-        if (files.Exists(ManagementKeyFile))
+        if (management.Exists(ManagementKeyFile) || files.Exists(ManagementKeyFile))
             throw new CollectorException("A management key already exists. Hosts have pinned it.");
-        files.Write(ManagementPublicFile, key.ExportSubjectPublicKeyInfo());
-        files.Write(ManagementKeyFile, Encoding.ASCII.GetBytes(pem));
-        return ManagementKey();
+        byte[] publicKey = key.ExportSubjectPublicKeyInfo();
+        management.Write(ManagementPublicFile, publicKey);
+        management.Write(ManagementKeyFile, Encoding.ASCII.GetBytes(pem));
+        return ManagementKeyText(publicKey);
     }
 
     // Text for the host administrator: the key string to enter and the fingerprint to compare.
-    public string ManagementKey()
+    // Both are derived from the decrypted private key.
+    public string ManagementKey(ReadOnlySpan<char> passphrase)
+    {
+        using var signer = LoadManagementKey(passphrase);
+        return ManagementKeyText(signer.ExportSubjectPublicKeyInfo());
+    }
+
+    private static string ManagementKeyText(byte[] publicKey) =>
+        $"Management key: fam1.{Base64Url.EncodeToString(publicKey)}{Environment.NewLine}" +
+        $"Management key SHA256: {Convert.ToHexString(SHA256.HashData(publicKey))}";
+
+    // Key derivation is slow by design. Callers complete it before taking the state lock.
+    private ECDsa LoadManagementKey(ReadOnlySpan<char> passphrase)
     {
         ReadIdentity();
+        management.Check();
         if (!HasManagementKey)
             throw new CollectorException("Run manage-key first.");
-        byte[] publicKey = files.Read(ManagementPublicFile);
-        return $"Management key: fam1.{Base64Url.EncodeToString(publicKey)}{Environment.NewLine}" +
-            $"Management key SHA256: {Convert.ToHexString(SHA256.HashData(publicKey))}";
+        var signer = ECDsa.Create();
+        try
+        {
+            signer.ImportFromEncryptedPem(Encoding.ASCII.GetString(management.Read(ManagementKeyFile)), passphrase);
+            if (!signer.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(management.Read(ManagementPublicFile)))
+                throw new CollectorException("Management key files do not match. Restore them from backup.");
+            return signer;
+        }
+        catch (Exception e) when (e is CryptographicException or ArgumentException)
+        {
+            signer.Dispose();
+            throw new CollectorException("Incorrect management passphrase.");
+        }
+        catch
+        {
+            signer.Dispose();
+            throw;
+        }
     }
 
     public QueuedCommand QueueCommand(string id, string action, string renewalId, ReadOnlySpan<char> passphrase,
@@ -78,22 +108,11 @@ internal sealed partial class CollectorStore
             throw new CollectorException("Run manage-key first.");
         if (!Protocol.Actions.Contains(action) || !Protocol.IsValid(renewalId, 128))
             throw new CollectorException("Invalid command.");
-        // Key derivation is slow by design. Complete it before taking the state lock.
-        using var signer = ECDsa.Create();
-        try
-        {
-            signer.ImportFromEncryptedPem(Encoding.ASCII.GetString(files.Read(ManagementKeyFile)), passphrase);
-        }
-        catch (Exception e) when (e is CryptographicException or ArgumentException)
-        {
-            throw new CollectorException("Incorrect management passphrase.");
-        }
-        if (!signer.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(files.Read(ManagementPublicFile)))
-            throw new CollectorException("Management key files do not match. Restore them from backup.");
+        using var signer = LoadManagementKey(passphrase);
 
         using var guard = files.Lock();
         var now = time.GetUtcNow();
-        var client = files.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
+        var client = clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
         if (client == null)
             throw new CollectorException("Unknown client ID.");
         if (client.Managed is not { } managed)
@@ -166,7 +185,7 @@ internal sealed partial class CollectorStore
     public string PendingRequest(string id, string renewalId)
     {
         ReadIdentity();
-        var client = files.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
+        var client = clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
         if (client == null)
             throw new CollectorException("Unknown client ID.");
         return client.Managed?.PendingRequests.FirstOrDefault(r => r.RenewalId == renewalId)?.Csr.Trim() ??
@@ -177,7 +196,7 @@ internal sealed partial class CollectorStore
     public string Describe(string id)
     {
         ReadIdentity();
-        var client = files.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
+        var client = clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
         if (client == null)
             throw new CollectorException("Unknown client ID.");
         var text = new StringBuilder().AppendLine($"Client: {client.Id}");
@@ -227,7 +246,7 @@ internal sealed partial class CollectorStore
         ReadIdentity();
         var text = new StringBuilder();
         var now = time.GetUtcNow();
-        foreach (var name in files.ClientFiles().Order(StringComparer.Ordinal))
+        foreach (var name in clients.ClientFiles().Order(StringComparer.Ordinal))
             foreach (var command in ReadQueue(ClientId(name)).CloseExpired(now).Commands.Where(c => c.Outcome == null))
                 text.AppendLine($"{ClientId(name)}  {Describe(command)}");
         return text.Length == 0 ? "No open commands." + Environment.NewLine : text.ToString();
@@ -289,7 +308,10 @@ internal sealed partial class CollectorStore
                 report.PendingRequests ?? [])
         });
         if (report.Certificates != null)
+        {
+            Publish(id);
             Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.");
+        }
         foreach (var command in deliver)
             Log?.Invoke($"Command {command.Sequence} ({command.Action}) sent to {id}.");
         return new(Protocol.Decode(report.ReplyKey, 65)!, Protocol.Encode(new ReplyBody("ok", deliver.Select(c =>

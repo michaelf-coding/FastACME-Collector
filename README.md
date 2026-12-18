@@ -129,12 +129,12 @@ The dashboard and the read API share one TLS identity. `renew-cert` replaces the
 
 ## Command reference
 
-Every command accepts `--data PATH` to select the state directory. Run `./FastACME.Collector --help` for the full syntax.
+Every command accepts `--data PATH` to select the data directory. Run `./FastACME.Collector --help` for the full syntax.
 
 | Command | Purpose |
 | --- | --- |
 | `init` | Create keys, the TLS certificate and the UDP port setting. |
-| `status` | Show the port, TLS certificate, management key fingerprint and clients. |
+| `status` | Show the port, TLS certificate, management key presence and clients. |
 | `serve` | Receive reports and serve the dashboard. |
 | `api --readers PATH` | Serve the [read-only API](docs/api.md). |
 | `key` | Print a single-use pairing key, valid for 15 minutes. |
@@ -145,7 +145,7 @@ Every command accepts `--data PATH` to select the state directory. Run `./FastAC
 | `renew-cert` | Create a new self-signed TLS certificate, optionally staged. |
 | `new-csr --name HOST` | Create a TLS key and print a signing request. |
 | `import-cert` | Install a CA-issued TLS certificate after validation. |
-| `manage-key` | Create or show the management key. |
+| `manage-key` | Create the management key, or show it after the passphrase is entered. |
 | `show CLIENT_ID` | Show a client's renewals, management state and commands. |
 | `csr CLIENT_ID RENEWAL_ID` | Print the signing request a host created. |
 | `command ACTION ...` | Queue, list or cancel management commands. |

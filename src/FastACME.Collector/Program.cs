@@ -49,8 +49,8 @@ internal static class Program
         processes load a renewed or imported certificate within a second.
 
         A host accepts commands only after its administrator enables management
-        with the key from manage-key. Signing commands prompt for the management
-        passphrase. A command expires after 48 hours unless --ttl sets another value.
+        with the key from manage-key. Showing the key and signing commands prompt
+        for the management passphrase. A command expires after 48 hours unless --ttl sets another value.
         """;
 
     public static async Task<int> Main(string[] args)
@@ -70,6 +70,8 @@ internal static class Program
         {
             var options = Options.Parse(args);
             var store = new CollectorStore(options.Data);
+            if (options.Command is not ("init" or "serve" or "api"))
+                store.Upgrade(moveManagementKey: true);
             switch (options.Command)
             {
                 case "init":
@@ -118,7 +120,7 @@ internal static class Program
                     Console.WriteLine("Client revoked.");
                     break;
                 case "manage-key":
-                    Console.WriteLine(store.HasManagementKey ? store.ManagementKey()
+                    Console.WriteLine(store.HasManagementKey ? store.ManagementKey(Passphrase.Read("Management passphrase"))
                         : store.CreateManagementKey(Passphrase.Read("New management passphrase", confirm: true)));
                     break;
                 case "show":
@@ -131,6 +133,8 @@ internal static class Program
                     RunCommand(options, store);
                     break;
                 case "api":
+                    foreach (var warning in store.ExposureWarnings(api: true))
+                        EventLog.Write(warning);
                     using (var source = new CertificateSource(store, EventLog.Write))
                     using (var shutdown = new CancellationTokenSource())
                     {
@@ -144,7 +148,7 @@ internal static class Program
                         try
                         {
                             await ReadApi.RunAsync(new IPEndPoint(options.Listen, options.Port), source.Leaf,
-                                options.Readers!, store.Rows, shutdown.Token, source);
+                                options.Readers!, store.PublishedRows, shutdown.Token, source);
                         }
                         catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
                         {
@@ -247,6 +251,10 @@ internal static class Program
     {
         var (port, pkcs8) = store.Settings();
         CollectorServer.CheckListener(options, store);
+        store.Upgrade(moveManagementKey: false);
+        store.PublishAll();
+        foreach (var warning in store.ExposureWarnings(api: false))
+            EventLog.Write(warning);
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
         await using var app = CollectorServer.Create(options, store, source.Leaf, source);

@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../../docs/protocol-vectors.json" LogicalName="vectors.json" />
+    <EmbeddedResource Include="../../deploy/fastacme-collector.service" LogicalName="collector.service" />
+    <EmbeddedResource Include="../../deploy/fastacme-collector-api.service" LogicalName="api.service" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/FastACME.Collector/FastACME.Collector.csproj" />

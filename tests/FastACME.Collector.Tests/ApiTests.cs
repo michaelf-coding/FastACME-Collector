@@ -29,10 +29,42 @@ internal static class ApiTests
         var path = Path.Combine(directory, "reader.crt");
         File.WriteAllText(path, reader.ExportCertificatePem());
         Check(trust.Trusted(reader) && !trust.Trusted(unknown) && !trust.Trusted(null), "exact trust");
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(path);
+            File.SetUnixFileMode(path, mode | UnixFileMode.GroupWrite);
+            Check(!new ReaderTrust(directory).Trusted(reader), "group-writable reader file ignored");
+            File.SetUnixFileMode(path, mode);
+            var folderMode = File.GetUnixFileMode(directory);
+            File.SetUnixFileMode(directory, folderMode | UnixFileMode.OtherWrite);
+            Check(!new ReaderTrust(directory).FolderTrusted && !new ReaderTrust(directory).Trusted(reader),
+                "writable readers folder refused");
+            Reject(() => ReadApi.Create(new IPEndPoint(IPAddress.Loopback, 0), server, directory, () => []),
+                "API start with a writable readers folder");
+            File.SetUnixFileMode(directory, folderMode);
+            var lookup = FolderTrust.OwnerLookup;
+            try
+            {
+                FolderTrust.OwnerLookup = file => file == path ? 4_000_000_000u : lookup(file);
+                Check(!new ReaderTrust(directory).Trusted(reader) && new ReaderTrust(directory).FolderTrusted,
+                    "reader file with a foreign owner ignored");
+                FolderTrust.OwnerLookup = file => 4_000_000_000u;
+                Check(!new ReaderTrust(directory).FolderTrusted, "readers folder with a foreign owner refused");
+                Reject(() => new CollectorStore(Directory.CreateTempSubdirectory("FastACME-Collector-owner-").FullName)
+                    .Initialize(0), "state folder with a foreign owner refused");
+                FolderTrust.OwnerLookup = file => 0u;
+                Check(new ReaderTrust(directory).Trusted(reader), "root-owned reader file trusted");
+            }
+            finally
+            {
+                FolderTrust.OwnerLookup = lookup;
+            }
+            Check(new ReaderTrust(directory).Trusted(reader), "trusted again after restoring permissions");
+        }
 
         var now = DateTimeOffset.UtcNow;
-        var row = new DashboardRow("example.org", now.AddDays(31), now, "RSA 2048", "dns-01", "2.5.0");
-        DashboardRow[] rows = [row, row with { Website = "EXAMPLE.ORG" }, row with { Website = "other.org" }];
+        var row = new DashboardRow("example.org", now.AddDays(31), now, "RSA 2048", "dns-01", "2.5.0", "client");
+        DashboardRow[] rows = [row, row with { Website = "EXAMPLE.ORG", ClientId = "second" }, row with { Website = "other.org" }];
         await using var app = ReadApi.Create(new IPEndPoint(IPAddress.Loopback, 0), server, directory, () => rows);
         await app.StartAsync();
         var url = new Uri(new Uri(app.Urls.Single()), "/api/v1/certificates");
@@ -43,11 +75,14 @@ internal static class ApiTests
             using var result = JsonDocument.Parse(await all.Content.ReadAsByteArrayAsync());
             Check(result.RootElement.GetArrayLength() == 3, "all rows");
             Check(result.RootElement[0].EnumerateObject().Select(x => x.Name).SequenceEqual(
-                ["website", "expiresAt", "lastUpdated", "certificateType", "challengeType", "fastAcmeVersion"]), "six fields");
+                ["website", "expiresAt", "lastUpdated", "certificateType", "challengeType", "fastAcmeVersion", "clientId"]),
+                "seven fields");
         }
 
         using var selected = JsonDocument.Parse(await valid.GetStringAsync("?website=EXample.org"));
         Check(selected.RootElement.GetArrayLength() == 2, "case insensitive all matches");
+        Check(selected.RootElement.EnumerateArray().Select(r => r.GetProperty("clientId").GetString()).ToHashSet()
+            .SetEquals(["client", "second"]), "reporting client for each row");
         Check(await valid.GetStringAsync("?website=not-found.example") == "[]", "unknown site");
         foreach (var query in new[] { "?website=", "?website=x&website=y", "?website=%20", "?unexpected=x", "?website=x%2Fy", "?website=example.org&extra=x" })
             Check((await valid.GetAsync(query)).StatusCode == HttpStatusCode.BadRequest, "reject " + query);
@@ -111,5 +146,12 @@ internal static class ApiTests
     private static void Check(bool passed, string name)
     {
         if (!passed) throw new Exception($"API check failed: {name}");
+    }
+
+    private static void Reject(Action operation, string name)
+    {
+        try { operation(); }
+        catch (CollectorException) { return; }
+        throw new Exception($"Expected rejection: {name}");
     }
 }

@@ -16,6 +16,7 @@ if (args is ["--vectors"])
 var data = Directory.CreateTempSubdirectory("FastACME-Collector-tests-");
 try
 {
+    CheckUnits();
     CheckUpgrade(data.CreateSubdirectory("upgrade").FullName);
     var clock = new TestClock();
     var store = new CollectorStore(data.FullName, clock);
@@ -38,7 +39,11 @@ try
     CryptographicOperations.ZeroMemory(key);
     Check(!store.GetKey(id)!.SequenceEqual(key) && store.GetKey("nonexistent") is null, "key access");
     Check(!Directory.GetFiles(Path.Combine(data.FullName, "state"), "*.json")
+        .Concat(Directory.GetFiles(Path.Combine(data.FullName, "clients"), "*.json"))
         .Any(path => File.ReadAllText(path).Contains(first[3])), "raw token absent");
+    Check(Directory.GetFiles(Path.Combine(data.FullName, "state"), "client-*.json").Length == 0 &&
+        Directory.GetFiles(Path.Combine(data.FullName, "clients"), "client-*.json").Length == 2,
+        "client secrets in their own folder");
 
     using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -95,19 +100,19 @@ try
         && store.Rows().Count == 0, "revocation overrides cached access");
     var corrupted = store.IssueKey().Split('.')[2];
     string name = "client-" + Convert.ToHexString(Base64Url.DecodeFromChars(corrupted)) + ".json";
-    File.WriteAllText(Path.Combine(data.FullName, "state", name), "{");
+    File.WriteAllText(Path.Combine(data.FullName, "clients", name), "{");
     var recovered = new CollectorStore(data.FullName, clock);
     Check(recovered.GetKey(corrupted) == null && recovered.GetKey(id) != null &&
         recovered.Status().Contains("invalid client state"), "corrupt client isolated");
 
     var html = Dashboard.Render([new DashboardRow("<site>", now, now.AddMinutes(-125),
-        "<key>", "<challenge>", "<version>")], now);
-    foreach (var field in new[] { "site", "key", "challenge", "version" })
+        "<key>", "<challenge>", "<version>", "<client>")], now);
+    foreach (var field in new[] { "site", "key", "challenge", "version", "client" })
         Check(html.Contains($"&lt;{field}&gt;") && !html.Contains($"<{field}>"), "dashboard escaped " + field);
     Check(html.Contains("2h 5m ago") && html.Contains("Expired"), "dashboard expiry and age");
     var cutoff = new DateTimeOffset(2028, 1, 31, 10, 0, 0, TimeSpan.Zero);
     DashboardRow Site(string host, DateTimeOffset expiry) =>
-        new(host, expiry, cutoff, "RSA 2048", "dns-01", "2.5.0");
+        new(host, expiry, cutoff, "RSA 2048", "dns-01", "2.5.0", "client");
     var february = cutoff.AddMonths(1);
     var ordered = Dashboard.Render([
         Site("later.example", february.AddTicks(1)),
@@ -133,6 +138,35 @@ try
 finally
 {
     data.Delete(recursive: true);
+}
+
+static void CheckUnits()
+{
+    static string[] Unit(string name)
+    {
+        using var stream = typeof(ManagementTests).Assembly.GetManifestResourceStream(name)!;
+        return new StreamReader(stream).ReadToEnd().Split('\n').Select(line => line.Trim()).ToArray();
+    }
+    string[] hardening =
+    [
+        "InaccessiblePaths=-/var/lib/fastacme-collector/management", "ProtectProc=invisible", "ProcSubset=pid",
+        "ProtectClock=yes", "ProtectHostname=yes", "ProtectKernelLogs=yes", "RestrictNamespaces=yes",
+        "SystemCallArchitectures=native", "SystemCallFilter=@system-service", "SystemCallErrorNumber=EPERM",
+        "RemoveIPC=yes", "KeyringMode=private", "DevicePolicy=closed", "MemoryMax=512M", "TasksMax=256",
+        "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectSystem=strict"
+    ];
+    var collector = Unit("collector.service");
+    var api = Unit("api.service");
+    foreach (var unit in new[] { collector, api })
+    {
+        Check(hardening.All(unit.Contains), "unit hardening directives");
+        Check(!unit.Any(line => line.Contains("MemoryDenyWriteExecute") || line.Contains("state/management.key")),
+            "unit directives compatible with the runtime");
+    }
+    Check(api.Contains("InaccessiblePaths=-/var/lib/fastacme-collector/clients") &&
+        api.Contains("InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json") &&
+        api.Contains("IPAddressDeny=any") && api.Contains("IPAddressAllow=localhost"), "API unit access");
+    Check(!collector.Any(line => line.StartsWith("IPAddress", StringComparison.Ordinal)), "collector unit network");
 }
 
 static void CheckUpgrade(string directory)
@@ -170,18 +204,53 @@ static void CheckUpgrade(string directory)
         Nonces = new[] { nonce }
     }));
 
+    files.Write("management.key", "legacy key"u8.ToArray());
+    files.Write("management.pub", "legacy public key"u8.ToArray());
     var store = new CollectorStore(directory, clock);
+    Check(store.ExposureWarnings(api: false).Any(w => w.Contains("still in the state folder")),
+        "warning for a management key in the state folder");
+    store.Upgrade(moveManagementKey: false);
+    Check(File.Exists(Path.Combine(directory, "clients", $"client-{Convert.ToHexString(client)}.json")) &&
+        File.Exists(Path.Combine(directory, "state", "management.key")) &&
+        !Directory.Exists(Path.Combine(directory, "management")), "serve upgrade moves client files only");
+    store.Upgrade(moveManagementKey: true);
+    Check(File.ReadAllText(Path.Combine(directory, "management", "management.key")) == "legacy key" &&
+        File.ReadAllText(Path.Combine(directory, "management", "management.pub")) == "legacy public key" &&
+        !File.Exists(Path.Combine(directory, "state", "management.key")) &&
+        !File.Exists(Path.Combine(directory, "state", "management.pub")) &&
+        Directory.GetFiles(Path.Combine(directory, "state"), "client-*.json").Length == 0,
+        "command-line upgrade moves the management key");
+    files.Write("management.key", "second"u8.ToArray());
+    store.Upgrade(moveManagementKey: true);
+    Check(File.ReadAllText(Path.Combine(directory, "management", "management.key")) == "legacy key",
+        "upgrade never replaces an existing management key");
+    files.Delete("management.key");
+    Check(store.PublishedRows().Count == 0, "no published rows before the first publication");
+    store.PublishAll();
     var settings = store.Settings();
     Check(settings.Port == 51877 && settings.ServerPkcs8.SequenceEqual(serverKey) &&
         store.GetKey(id)!.SequenceEqual(secret), "Collector 1.0 reporting identity and pairing");
-    var expected = rows.Select(r => new DashboardRow(r.Website, r.ExpiresAt, received, r.CertificateType, r.ChallengeType, "2.6.0"));
+    var expected = rows.Select(r => new DashboardRow(r.Website, r.ExpiresAt, received, r.CertificateType, r.ChallengeType, "2.6.0", id));
     Check(store.Rows().SequenceEqual(expected), "Collector 1.0 rows and original receipt time");
+    Check(store.PublishedRows().SequenceEqual(expected), "published rows after upgrade");
     var next = new Report(id, clock.UtcNow, nonce, "2.6.0", rows.Select(r =>
         new CertificateRow(r.Website, r.ExpiresAt, r.CertificateType, r.ChallengeType)).ToArray());
     Check(!Submit(store, signer, id, next), "Collector 1.0 nonce history");
     Check(Submit(store, signer, id, next with { Nonce = Nonce() }) &&
         new CollectorStore(directory, clock).Rows().SequenceEqual(expected.Select(r => r with { LastUpdated = clock.UtcNow })),
         "Collector 1.0 pairing accepts the next report and survives reopening");
+    Check(store.PublishedRows().SequenceEqual(store.Rows()), "published rows follow accepted reports");
+    string rowsFile = File.ReadAllText(Path.Combine(directory, "rows", $"client-{Convert.ToHexString(client)}.json"));
+    using (var document = JsonDocument.Parse(rowsFile))
+    {
+        var names = document.RootElement.EnumerateArray().SelectMany(row => row.EnumerateObject())
+            .Select(property => property.Name).ToHashSet();
+        Check(names.SetEquals(["Website", "ExpiresAt", "LastUpdated", "CertificateType", "ChallengeType",
+            "FastAcmeVersion", "ClientId"]), "published rows hold no secret fields");
+    }
+    store.Revoke(id);
+    Check(!File.Exists(Path.Combine(directory, "rows", $"client-{Convert.ToHexString(client)}.json")) &&
+        store.PublishedRows().Count == 0, "revocation removes published rows");
 }
 
 static async Task CheckProcesses(string directory)
