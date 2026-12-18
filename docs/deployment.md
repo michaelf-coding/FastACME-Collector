@@ -2,9 +2,10 @@
 
 ## Verify a release
 
-Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/michaelf-coding/FastACME-Collector/releases). Use GitHub CLI to verify the provenance of the checksum file before comparing your archive to it.
+Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/michaelf-coding/FastACME-Collector/releases). Every release file has its own build provenance attestation. Use GitHub CLI to verify the archive and the checksum file, then compare the archive with the checksum file.
 
 ```sh
+gh attestation verify FastACME-Collector.v1.1.1.linux-x64.tar.gz -R michaelf-coding/FastACME-Collector
 gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
