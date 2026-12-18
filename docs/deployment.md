@@ -57,7 +57,7 @@ For a new installation, run `./FastACME.Collector --version` in the extracted di
 
 ## Build from source
 
-Skip this step for release archives. With the .NET 10 SDK, publish from the repository root into a fresh directory. The Linux x64 build includes both systemd units. For Windows x64, replace `linux-x64` with `win-x64`.
+Skip this step for release archives. With the .NET 10 SDK (10.0.405 or later), publish from the repository root into a fresh directory. The Linux x64 build includes both systemd units. For Windows x64, replace `linux-x64` with `win-x64`.
 
 ```sh
 dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o collector-1.2.0

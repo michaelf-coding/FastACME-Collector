@@ -164,7 +164,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 
 ## Build and test
 
-With the .NET 10 SDK, run the following from the repository root.
+With the .NET 10 SDK (10.0.405 or later), run the following from the repository root.
 
 ```sh
 dotnet build src/FastACME.Collector -c Release
