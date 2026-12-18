@@ -2,15 +2,18 @@
 
 ## Verify a release
 
-Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/michaelf-coding/FastACME-Collector/releases). Every release file has its own build provenance attestation. Use GitHub CLI to verify the archive and the checksum file, then compare the archive with the checksum file.
+Download the archive for your platform and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/michaelf-coding/FastACME-Collector/releases). Run the following commands in a new directory containing just those two files. Use the tag you selected on the release page.
+
+**Collector 1.1.1** has a build provenance attestation for the checksum file. On Linux, verify that list and use it to check the archive.
 
 ```sh
-gh attestation verify FastACME-Collector.v1.1.1.linux-x64.tar.gz -R michaelf-coding/FastACME-Collector
-gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector
-sha256sum --check --ignore-missing SHA256SUMS.txt
+gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.1.1 &&
+  sha256sum --check --strict --ignore-missing SHA256SUMS.txt
 ```
 
-Check that the verified source tag matches the release and that the requested archive reports `OK`. On Windows use `Get-FileHash -Algorithm SHA256 .\FastACME-Collector.v1.1.1.win-x64.zip` and compare the full digest against the verified manifest. Stop if either check fails. Extract into a new directory and keep state outside it.
+Confirm the expected archive reports `OK`. On Windows, run the same `gh attestation verify` command for the checksum file, then use `Get-FileHash -Algorithm SHA256 .\FastACME-Collector.v1.1.1.win-x64.zip` in PowerShell. Compare the full digest with the line for that exact filename.
+
+**For releases with per-file attestations**, also run `gh attestation verify` on the archive itself. Use the same repository and source tag for both checks. Stop if any check fails. Extract into a new directory and keep state outside it.
 
 Use a dedicated, unprivileged account. Install the binaries in an administrator-controlled directory and keep writable state elsewhere. If building locally, publish for the target machine. Replace `linux-x64` with `win-x64` for 64-bit Windows.
 
