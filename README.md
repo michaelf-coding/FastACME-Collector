@@ -20,7 +20,7 @@ Run the published executable under a dedicated account. These examples use Linux
 
 `init` saves a randomly allocated UDP port. To choose one, use `init --port 51877` on first setup. `serve` listens for reports on all IPv4 interfaces by default. Restrict inbound UDP to reporter networks or a private tunnel. Use `--listen IP` to bind a specific interface and `--port N` for a temporary override.
 
-The dashboard opens at [https://127.0.0.1:9443/](https://127.0.0.1:9443/). Verify the self-signed certificate against the SHA-256 fingerprint from `status`. Loopback access has no password by default. See [deployment and access controls](docs/deployment.md) for shared hosts, Windows startup and Linux services.
+The dashboard opens at [https://127.0.0.1:9443/](https://127.0.0.1:9443/). Verify the self-signed certificate against the SHA-256 fingerprint from `status`. Loopback access has no password by default. See [deployment and access controls](docs/deployment.md) for shared hosts, Windows startup and Linux services. See [access mode and TLS certificate](docs/certificates.md) to require a password, renew the certificate or install one from a certificate authority.
 
 ## Pair a reporter
 

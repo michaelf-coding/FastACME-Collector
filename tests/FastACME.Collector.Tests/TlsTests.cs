@@ -1,0 +1,515 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using FastACME.Collector;
+using Microsoft.AspNetCore.Builder;
+
+// Dashboard auth mode, TLS certificate renewal, import and reload.
+internal static class TlsTests
+{
+    private const string ServerUsage = "1.3.6.1.5.5.7.3.1";
+    private const string ClientUsage = "1.3.6.1.5.5.7.3.2";
+
+    public static async Task Run(string directory)
+    {
+        Arguments(directory);
+        await AuthMode(Path.Combine(directory, "auth"));
+        await Renewal(Path.Combine(directory, "renewal"));
+        await Import(Path.Combine(directory, "import"));
+        await Cli(Path.Combine(directory, "cli"));
+        Console.WriteLine("Dashboard auth mode, TLS renewal, import and reload tests passed.");
+    }
+
+    private static void Arguments(string directory)
+    {
+        var renew = Options.Parse(["renew-cert", "--days", "90", "--name", "a.example", "--name", "10.1.2.3", "--stage"]);
+        Check(renew is { Days: 90, Stage: true, Activate: false } && renew.Names!.SequenceEqual(["a.example", "10.1.2.3"]),
+            "renewal arguments");
+        Check(Options.Parse(["renew-cert"]) is { Days: CollectorStore.DefaultDays, Names: null }, "renewal defaults");
+        Check(Options.Parse(["renew-cert", "--activate"]).Activate, "activation argument");
+        Check(Options.Parse(["init", "--days", "825", "--name", "a.example"]).Days == 825, "initial validity");
+        Check(Options.Parse(["dashboard-auth", "password"]).Arguments.SequenceEqual(["password"]), "mode argument");
+        var import = Options.Parse(["import-cert", "--cert", "chain.pem", "--key", "-", "--stage"]);
+        Check(import is { Key: "-", Stage: true, Pfx: null } && Path.IsPathFullyQualified(import.Certificate!),
+            "import arguments");
+        Check(Path.IsPathFullyQualified(Options.Parse(["import-cert", "--pfx", "identity.pfx"]).Pfx!), "PFX argument");
+        Check(Options.Parse(["server-cert", "--staged"]).Staged && !Options.Parse(["server-cert"]).Staged, "staged export argument");
+        string[][] invalid =
+        [
+            ["renew-cert", "--days", "826"], ["renew-cert", "--days", "0"], ["init", "--days", "900"],
+            ["renew-cert", "--activate", "--stage"], ["renew-cert", "--activate", "--days", "30"],
+            ["renew-cert", "--activate", "--name", "a.example"], ["renew-cert", "--name"],
+            ["status", "--days", "30"], ["key", "--name", "a.example"], ["status", "--stage"], ["serve", "--activate"], ["status", "--staged"],
+            ["import-cert"], ["import-cert", "--cert", "a", "--pfx", "b"], ["import-cert", "--pfx", "a", "--key", "b"],
+            ["import-cert", "--key", "b"], ["new-csr", "--cert", "a"], ["renew-cert", "--key", "a"],
+            ["dashboard-auth"], ["dashboard-auth", "remote"], ["dashboard-auth", "local", "password"],
+            ["dashboard-auth", "password", "--remote-dashboard"]
+        ];
+        foreach (var arguments in invalid)
+            Reject(() => Options.Parse(arguments), "arguments " + string.Join(' ', arguments));
+        Check(Options.Parse(["serve", "--web-listen", "10.0.0.1", "--data", directory]).WebListen.ToString() == "10.0.0.1",
+            "listener address is checked against the stored mode at start");
+    }
+
+    private static async Task AuthMode(string directory)
+    {
+        var store = new CollectorStore(directory);
+        store.Initialize(0);
+        var local = Serve(directory);
+        var exposed = Serve(directory, "10.0.0.1");
+        Check(store.DashboardAuth() == "local" && !store.PasswordMode, "local mode by default");
+        CollectorServer.CheckListener(local, store);
+        Reject(() => CollectorServer.CheckListener(exposed, store), "local mode on a non-loopback listener");
+        Reject(() => CollectorServer.CheckListener(Serve(directory, remote: true), store), "forced password mode without a password");
+        Reject(() => store.SetDashboardAuth("password"), "password mode without a password");
+        Check(store.DashboardAuth() == "local", "rejected mode change leaves the mode");
+
+        string password = store.RotatePassword();
+        using var source = new CertificateSource(store);
+        await using var app = CollectorServer.Create(local, store, source.Leaf, source);
+        await app.StartAsync();
+        using var client = Client(app);
+        Check((await client.GetAsync("/")).IsSuccessStatusCode, "local mode needs no password");
+
+        // Another instance stands for a CLI process. The running server follows within a second.
+        new CollectorStore(directory).SetDashboardAuth("password");
+        Check(store.DashboardAuth() == "password" && store.Status().Contains("Dashboard auth mode: password"), "mode stored");
+        await Task.Delay(1100);
+        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.Unauthorized, "password mode applies without restart");
+        using var authenticated = Client(app);
+        authenticated.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+            Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
+        Check((await authenticated.GetAsync("/")).IsSuccessStatusCode, "password accepted");
+        CollectorServer.CheckListener(exposed, store);
+
+        File.WriteAllText(Path.Combine(directory, "state", "settings.json"), "{");
+        Check(new CollectorStore(directory).DashboardAuth() == "password", "unreadable mode fails closed");
+        File.WriteAllText(Path.Combine(directory, "state", "settings.json"), "{\"DashboardAuth\":\"other\"}");
+        Check(new CollectorStore(directory).DashboardAuth() == "password", "unknown mode fails closed");
+
+        store.SetDashboardAuth("local");
+        Check((await client.GetAsync("/")).IsSuccessStatusCode && store.Status().Contains("Dashboard auth mode: local"),
+            "local mode restored");
+        await app.StopAsync();
+    }
+
+    private static async Task Renewal(string directory)
+    {
+        var clock = new TestClock();
+        var store = new CollectorStore(directory, clock);
+        Reject(() => new CollectorStore(directory + "-invalid", clock).Initialize(0, CollectorStore.MaxDays + 1), "initial validity limit");
+        Reject(() => new CollectorStore(directory + "-invalid", clock).Initialize(0, 30, ["not a name"]), "invalid initial name");
+        store.Initialize(0, names: ["collector.example", "10.1.2.3"]);
+        string pairing = store.IssueKey();
+        string id = pairing.Split('.')[2];
+        byte[] secret = store.GetKey(id)!;
+        using var first = store.LoadCertificate();
+        Check(first.NotAfter - first.NotBefore <= TimeSpan.FromDays(CollectorStore.MaxDays) &&
+            Names(first).SequenceEqual(["localhost", "collector.example", "127.0.0.1", "::1", "10.1.2.3"]),
+            "initial validity and names");
+
+        var events = new List<string>();
+        using var source = new CertificateSource(store, events.Add);
+        await using var app = CollectorServer.Create(Serve(directory), store, source.Leaf, source);
+        await app.StartAsync();
+        int port = new Uri(app.Urls.Single()).Port;
+        Check((await Served(port)).Leaf == Print(first), "initial certificate served");
+
+        Reject(() => store.RenewCertificate(0, null, false), "minimum validity");
+        Reject(() => store.RenewCertificate(CollectorStore.MaxDays + 1, null, false), "maximum validity");
+        Reject(() => store.RenewCertificate(30, ["bad name"], false), "invalid name");
+        Reject(() => store.RenewCertificate(30, Enumerable.Range(0, 40).Select(i => $"host{i}.example").ToArray(), false),
+            "name count");
+        using (var unchanged = store.LoadCertificate())
+            Check(Print(unchanged) == Print(first), "rejected renewal leaves the certificate");
+
+        string status = store.RenewCertificate(90, null, false);
+        using var second = store.LoadCertificate();
+        Check(Print(second) != Print(first) && status.Contains(Print(second)) &&
+            Names(second).SequenceEqual(Names(first)) &&
+            Math.Abs((second.NotAfter.ToUniversalTime() - clock.UtcNow.UtcDateTime).TotalDays - 89) < 1, "renewal keeps names");
+        Check(store.IssueKey().Split('.')[1] == pairing.Split('.')[1] && store.GetKey(id)!.SequenceEqual(secret),
+            "renewal leaves pairings and the reporting key");
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(second), "renewed certificate served without restart");
+
+        status = store.RenewCertificate(30, ["other.example"], stage: true);
+        using (var active = store.LoadCertificate())
+            Check(Print(active) == Print(second) && status.Contains("Staged certificate SHA256") &&
+                status.Contains("other.example"), "staged certificate is not active");
+        Check(store.CertificateChainPem(staged: true).Contains("BEGIN CERTIFICATE") &&
+            store.CertificateChainPem(staged: true) != store.CertificateChainPem(), "staged certificate exported");
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(second), "staged certificate is not served");
+        string staged = status.Split(Environment.NewLine).Single(line => line.StartsWith("Staged certificate SHA256"))[27..];
+        store.ActivateCertificate();
+        using var third = store.LoadCertificate();
+        Check(Print(third) == staged && Names(third).SequenceEqual(["localhost", "other.example", "127.0.0.1", "::1"]) &&
+            !store.Status().Contains("Staged"), "activation switches to the staged certificate");
+        Reject(() => store.ActivateCertificate(), "activation without a staged certificate");
+        Reject(() => store.CertificateChainPem(staged: true), "staged export without a staged certificate");
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(third), "activated certificate served without restart");
+
+        // A damaged identity file must not take down a running listener.
+        string path = Path.Combine(directory, "state", "dashboard.pfx");
+        byte[] valid = File.ReadAllBytes(path);
+        File.WriteAllBytes(path, [1, 2, 3]);
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(third), "previous certificate stays active when reload fails");
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(third) && events.Count(line => line.Contains("reload failed")) == 1 &&
+            events.Count(line => line.Contains("reloaded")) == 2, "reload failure logged once");
+        File.WriteAllBytes(path, valid);
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(third) && events.Count(line => line.Contains("reloaded")) == 3,
+            "repaired identity file loads again");
+        await app.StopAsync();
+    }
+
+    private static async Task Import(string directory)
+    {
+        var clock = new TestClock();
+        var now = clock.UtcNow;
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0);
+        using var original = store.LoadCertificate();
+
+        using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var firstKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var secondKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var root = Issue("CN=Test root", rootKey, "CN=Test root", rootKey, now, authority: true);
+        using var first = Issue("CN=Test issuer 1", firstKey, "CN=Test root", rootKey, now, authority: true);
+        using var second = Issue("CN=Test issuer 2", secondKey, "CN=Test issuer 1", firstKey, now, authority: true);
+        string[] names = ["collector.example", "localhost"];
+        X509Certificate2 Leaf(AsymmetricAlgorithm key, string[]? hosts = null, int from = -1, int to = 90,
+            bool authority = false, string? usage = ServerUsage, HashAlgorithmName? hash = null) =>
+            Issue("CN=collector.example", key, "CN=Test issuer 2", secondKey, now, authority, hosts ?? names, from, to, usage, hash);
+        string Pem(params X509Certificate2[] chain) => string.Concat(chain.Select(c => c.ExportCertificatePem() + "\n"));
+        string Import(string chain, AsymmetricAlgorithm? key, bool stage = false) =>
+            store.ImportCertificate(chain, key?.ExportPkcs8PrivateKeyPem(), null, null, stage);
+        void Refuse(string name, string chain, AsymmetricAlgorithm? key, string? keyPem = null, Func<string>? passphrase = null)
+        {
+            Reject(() => store.ImportCertificate(chain, keyPem ?? key?.ExportPkcs8PrivateKeyPem(), null, passphrase, false), name);
+            using var active = store.LoadCertificate();
+            Check(Print(active) == Print(original) && !store.Status().Contains("Staged"), name + " leaves the certificate");
+        }
+
+        using var leaf = Leaf(leafKey);
+        string chain = Pem(leaf, second, first);
+
+        Refuse("import without a key", chain, null);
+        Refuse("mismatched key", chain, otherKey);
+        Refuse("empty certificate file", "not a certificate", leafKey);
+        Refuse("issuer before leaf", Pem(second, leaf, first), leafKey);
+        Refuse("issuers out of order", Pem(leaf, first, second), leafKey);
+        Refuse("missing link", Pem(leaf, first), leafKey);
+        using (var unrelatedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+        using (var unrelated = Issue("CN=Unrelated", unrelatedKey, "CN=Unrelated", unrelatedKey, now, authority: true))
+        using (var forged = Issue("CN=Test issuer 2", unrelatedKey, "CN=Test issuer 1", unrelatedKey, now, authority: true))
+        {
+            Refuse("unrelated certificate", Pem(leaf, second, unrelated), leafKey);
+            Refuse("issuer with the right name and the wrong key", Pem(leaf, forged), leafKey);
+        }
+        using (var expiredIssuer = Issue("CN=Test issuer 2", secondKey, "CN=Test issuer 1", firstKey, now, authority: true, to: -2, from: -30))
+            Refuse("expired issuer", Pem(leaf, expiredIssuer, first), leafKey);
+        Refuse("more than eight certificates", Pem(leaf, second, first, root, root, root, root, root, root), leafKey);
+        using (var expired = Leaf(leafKey, from: -30, to: -1))
+            Refuse("expired leaf", Pem(expired, second, first), leafKey);
+        using (var future = Leaf(leafKey, from: 2, to: 30))
+            Refuse("leaf not yet valid", Pem(future, second, first), leafKey);
+        using (var authority = Leaf(leafKey, authority: true))
+            Refuse("CA leaf", Pem(authority, second, first), leafKey);
+        using (var clientOnly = Leaf(leafKey, usage: ClientUsage))
+            Refuse("leaf without server authentication", Pem(clientOnly, second, first), leafKey);
+        using (var unnamed = Leaf(leafKey, hosts: []))
+            Refuse("leaf without names", Pem(unnamed, second, first), leafKey);
+        using (var weakHash = Leaf(leafKey, hash: HashAlgorithmName.SHA1))
+            Refuse("SHA-1 signature", Pem(weakHash, second, first), leafKey);
+        using (var largeKey = ECDsa.Create(ECCurve.NamedCurves.nistP521))
+        using (var large = Leaf(largeKey))
+            Refuse("unsupported curve", Pem(large, second, first), largeKey);
+        using (var shortKey = RSA.Create(1024))
+        using (var weak = Leaf(shortKey))
+            Refuse("short RSA key", Pem(weak, second, first), shortKey);
+        string encrypted = leafKey.ExportEncryptedPkcs8PrivateKeyPem("key passphrase",
+            new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 10_000));
+        Refuse("encrypted key without a passphrase", chain, null, encrypted);
+        Refuse("encrypted key with the wrong passphrase", chain, null, encrypted, () => "wrong");
+
+        // Leaf and intermediates in PEM with an unencrypted key.
+        using var source = new CertificateSource(store);
+        await using var app = CollectorServer.Create(Serve(directory), store, source.Leaf, source);
+        await app.StartAsync();
+        int port = new Uri(app.Urls.Single()).Port;
+        string status = Import(chain, leafKey);
+        Check(status.Contains(Print(leaf)) && status.Contains("names: collector.example, localhost") &&
+            status.Contains("issuer: CN=Test issuer 2") && !status.Contains("Warning"), "PEM import");
+        Check(store.CertificateChainPem().ReplaceLineEndings("\n").TrimEnd() == chain.TrimEnd(), "chain exported in order");
+        await Task.Delay(1100);
+        var served = await Served(port);
+        Check(served.Leaf == Print(leaf) && served.Sent.Contains(Print(second)) && served.Sent.Contains(Print(first)),
+            "imported leaf and intermediates served without restart");
+
+        // Encrypted key, root included, and a warning for a certificate without localhost.
+        using (var remoteOnly = Leaf(leafKey, hosts: ["collector.example"], to: 20))
+        {
+            status = store.ImportCertificate(Pem(remoteOnly, second, first, root), encrypted, null, () => "key passphrase", false);
+            Check(status.Contains(Print(remoteOnly)) && status.Contains("expires within 30 days") &&
+                status.Contains("does not cover localhost"), "encrypted key and warnings");
+            await Task.Delay(1100);
+            using var client = Client(app);
+            Check((await client.GetStringAsync("/")).Contains("TLS certificate expires on"), "dashboard expiry notice");
+        }
+
+        // RSA leaf, staged and then activated.
+        using (var rsaKey = RSA.Create(2048))
+        using (var rsaLeaf = Leaf(rsaKey))
+        {
+            using var before = store.LoadCertificate();
+            status = Import(Pem(rsaLeaf, second), rsaKey, stage: true);
+            using var active = store.LoadCertificate();
+            Check(Print(active) == Print(before) && status.Contains("Staged certificate SHA256: " + Print(rsaLeaf)),
+                "staged import is not active");
+            store.ActivateCertificate();
+            using var activated = store.LoadCertificate();
+            Check(Print(activated) == Print(rsaLeaf), "staged import activated");
+            await Task.Delay(1100);
+            Check((await Served(port)).Leaf == Print(rsaLeaf), "RSA certificate served");
+        }
+
+        // PKCS#12 with and without a password. Certificate order inside the file does not matter.
+        using (var withKey = leaf.CopyWithPrivateKey(leafKey))
+        {
+            byte[] Pfx(string? password) => new X509Certificate2Collection { first, second, withKey }.Export(X509ContentType.Pfx, password)!;
+            Reject(() => store.ImportCertificate(null, null, Pfx("pfx password"), () => "wrong", false), "wrong PFX password");
+            status = store.ImportCertificate(null, null, Pfx("pfx password"), () => "pfx password", false);
+            Check(status.Contains(Print(leaf)) && store.CertificateChainPem().ReplaceLineEndings("\n").TrimEnd() == chain.TrimEnd(),
+                "PFX import with a password sorts the chain");
+            store.RenewCertificate(30, null, false);
+            int prompts = 0;
+            status = store.ImportCertificate(null, null, Pfx(null), () => { ++prompts; return ""; }, false);
+            Check(status.Contains(Print(leaf)) && prompts == 0, "PFX import without a password");
+            Reject(() => store.ImportCertificate(null, null, new X509Certificate2Collection { leaf, second }.Export(X509ContentType.Pfx)!,
+                null, false), "PFX without a private key");
+            Reject(() => store.ImportCertificate(null, null, [1, 2, 3], null, false), "unreadable PFX");
+        }
+
+        // Signing request: the key is created in the state directory and never leaves it.
+        Reject(() => store.CreateSigningRequest([]), "signing request without names");
+        Reject(() => store.CreateSigningRequest(["bad name"]), "signing request with an invalid name");
+        string csr = store.CreateSigningRequest(names);
+        Check(store.Status().Contains("signing request is pending"), "pending request shown");
+        var request = CertificateRequest.LoadSigningRequestPem(csr, HashAlgorithmName.SHA256,
+            CertificateRequestLoadOptions.UnsafeLoadCertificateExtensions);
+        var extension = request.CertificateExtensions.OfType<X509SubjectAlternativeNameExtension>().Single();
+        Check(request.SubjectName.Name == "CN=collector.example" && extension.EnumerateDnsNames().SequenceEqual(names),
+            "signing request names");
+        using var requestKey = ECDsa.Create();
+        requestKey.ImportSubjectPublicKeyInfo(request.PublicKey.ExportSubjectPublicKeyInfo(), out _);
+        Reject(() => store.ImportCertificate(chain, null, null, null, false), "certificate for another key");
+        Check(store.Status().Contains("signing request is pending"), "rejected import keeps the pending key");
+        using var signed = Issue("CN=collector.example", requestKey, "CN=Test issuer 2", secondKey, now, false, names);
+        status = store.ImportCertificate(Pem(signed, second, first), null, null, null, false);
+        Check(status.Contains(Print(signed)) && !status.Contains("pending") &&
+            !File.Exists(Path.Combine(directory, "state", "dashboard-pending.key")), "signing request completed");
+        Reject(() => store.ImportCertificate(Pem(signed, second, first), null, null, null, false), "pending key used once");
+        await Task.Delay(1100);
+        Check((await Served(port)).Leaf == Print(signed), "requested certificate served");
+
+        // Recovery: a self-signed certificate replaces any imported one.
+        store.RenewCertificate(CollectorStore.DefaultDays, null, false);
+        using var recovered = store.LoadCertificate();
+        Check(store.Status().Contains("issuer: self-signed") && Names(recovered).Contains("collector.example"),
+            "self-signed recovery keeps names");
+        await app.StopAsync();
+    }
+
+    private static async Task Cli(string directory)
+    {
+        async Task<(int Code, string Output, string Error)> Execute(string? input, params string[] args)
+        {
+            var info = new ProcessStartInfo("dotnet")
+            {
+                CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                RedirectStandardInput = true, UseShellExecute = false
+            };
+            info.ArgumentList.Add(typeof(CollectorStore).Assembly.Location);
+            foreach (var arg in args) info.ArgumentList.Add(arg);
+            info.ArgumentList.Add("--data");
+            info.ArgumentList.Add(directory);
+            using var process = Process.Start(info)!;
+            if (input != null) await process.StandardInput.WriteLineAsync(input);
+            process.StandardInput.Close();
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            return (process.ExitCode, (await output).Trim(), (await error).Trim());
+        }
+
+        var result = await Execute(null, "init", "--days", "30", "--name", "collector.example");
+        Check(result.Code == 0, "CLI init with validity and name");
+        result = await Execute(null, "status");
+        Check(result.Output.Contains("Dashboard auth mode: local") &&
+            result.Output.Contains("names: localhost, collector.example, 127.0.0.1, ::1") &&
+            result.Output.Contains("issuer: self-signed"), "CLI status");
+        result = await Execute(null, "dashboard-auth", "password");
+        Check(result.Code == 1 && result.Error.Contains("dashboard-key"), "CLI password mode needs a password");
+        Check((await Execute(null, "dashboard-key")).Code == 0 && (await Execute(null, "dashboard-auth", "password")).Code == 0 &&
+            (await Execute(null, "status")).Output.Contains("Dashboard auth mode: password"), "CLI password mode");
+
+        result = await Execute(null, "renew-cert", "--days", "60", "--stage");
+        Check(result.Code == 0 && result.Output.Contains("Staged certificate SHA256") && result.Output.Contains("--activate"),
+            "CLI staged renewal");
+        string exported = (await Execute(null, "server-cert", "--staged")).Output;
+        using (var staged = X509Certificate2.CreateFromPem(exported))
+            Check(result.Output.Contains("Staged certificate SHA256: " + Print(staged)), "CLI staged export");
+        result = await Execute(null, "renew-cert", "--activate");
+        Check(result.Code == 0 && !result.Output.Contains("Staged certificate") && result.Output.Contains("(58 days)"),
+            "CLI activation"); // Validity of 60 days starts one day in the past.
+        Check((await Execute(null, "renew-cert", "--activate")).Code == 1, "CLI activation without a staged certificate");
+
+        var now = DateTimeOffset.UtcNow;
+        using var issuerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var issuer = Issue("CN=Test issuer", issuerKey, "CN=Test issuer", issuerKey, now, authority: true);
+        string[] names = ["collector.example", "localhost"];
+        result = await Execute(null, "new-csr", "--name", "collector.example", "--name", "localhost");
+        Check(result.Code == 0 && result.Output.StartsWith("-----BEGIN CERTIFICATE REQUEST-----"), "CLI signing request");
+        var request = CertificateRequest.LoadSigningRequestPem(result.Output, HashAlgorithmName.SHA256);
+        using var requestKey = ECDsa.Create();
+        requestKey.ImportSubjectPublicKeyInfo(request.PublicKey.ExportSubjectPublicKeyInfo(), out _);
+        using var signed = Issue("CN=collector.example", requestKey, "CN=Test issuer", issuerKey, now, false, names);
+        string files = Directory.CreateDirectory(Path.Combine(directory, "files")).FullName;
+        string chain = Path.Combine(files, "chain.pem");
+        File.WriteAllText(chain, signed.ExportCertificatePem() + "\n" + issuer.ExportCertificatePem() + "\n");
+        result = await Execute(null, "import-cert", "--cert", chain);
+        Check(result.Code == 0 && result.Output.Contains(Print(signed)) && result.Output.Contains("Active"),
+            "CLI import for a signing request");
+        result = await Execute(null, "server-cert");
+        Check(result.Output.Split("-----BEGIN CERTIFICATE-----").Length == 3, "CLI chain export");
+
+        // Key on standard input, through a link as ACME clients publish files.
+        using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var leaf = Issue("CN=collector.example", leafKey, "CN=Test issuer", issuerKey, now, false, names);
+        File.WriteAllText(chain, leaf.ExportCertificatePem() + "\n" + issuer.ExportCertificatePem() + "\n");
+        string link = chain;
+        if (!OperatingSystem.IsWindows())
+        {
+            link = Path.Combine(files, "fullchain.pem");
+            File.CreateSymbolicLink(link, chain);
+        }
+        result = await Execute(leafKey.ExportPkcs8PrivateKeyPem(), "import-cert", "--cert", link, "--key", "-", "--stage");
+        Check(result.Code == 0 && result.Output.Contains("Staged certificate SHA256: " + Print(leaf)), "CLI import with key on input");
+        Check((await Execute(null, "renew-cert", "--activate")).Output.Contains(Print(leaf)), "CLI activation of an import");
+
+        // Password-protected PKCS#12 with the password on standard input.
+        using var pfxKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var pfxLeaf = Issue("CN=collector.example", pfxKey, "CN=Test issuer", issuerKey, now, false, names);
+        using var pfxIdentity = pfxLeaf.CopyWithPrivateKey(pfxKey);
+        string pfx = Path.Combine(files, "identity.pfx");
+        File.WriteAllBytes(pfx, new X509Certificate2Collection { issuer, pfxIdentity }.Export(X509ContentType.Pfx, "pfx password")!);
+        result = await Execute("wrong", "import-cert", "--pfx", pfx);
+        Check(result.Code == 1 && result.Error.Contains("could not be read"), "CLI PFX with the wrong password");
+        result = await Execute("pfx password", "import-cert", "--pfx", pfx);
+        Check(result.Code == 0 && result.Output.Contains(Print(pfxLeaf)), "CLI PFX import");
+
+        result = await Execute(null, "import-cert", "--cert", Path.Combine(files, "missing.pem"), "--key", "-");
+        Check(result.Code == 1 && result.Error.StartsWith("Cannot read"), "CLI missing file");
+        File.WriteAllBytes(chain, new byte[65_537]);
+        result = await Execute(null, "import-cert", "--cert", chain, "--key", "-");
+        Check(result.Code == 1 && result.Error.Contains("64 KiB"), "CLI file size limit");
+        result = await Execute(null, "status");
+        Check(result.Code == 0 && result.Output.Contains(Print(pfxLeaf)), "CLI failures leave the certificate");
+    }
+
+    // Certificate signed by the given issuer key. Validity is in days relative to now.
+    private static X509Certificate2 Issue(string subject, AsymmetricAlgorithm key, string issuer, ECDsa issuerKey,
+        DateTimeOffset now, bool authority, string[]? names = null, int from = -1, int to = 365,
+        string? usage = ServerUsage, HashAlgorithmName? hash = null)
+    {
+        var request = key is RSA rsa
+            ? new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            : new CertificateRequest(subject, (ECDsa)key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(authority, false, 0, true));
+        if (authority)
+            request.CertificateExtensions.Add(new X509KeyUsageExtension(
+                X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        else if (usage != null)
+            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new(usage) }, false));
+        if (names is { Length: > 0 })
+        {
+            var alternative = new SubjectAlternativeNameBuilder();
+            foreach (string name in names) alternative.AddDnsName(name);
+            request.CertificateExtensions.Add(alternative.Build());
+        }
+        X509SignatureGenerator generator = hash == HashAlgorithmName.SHA1
+            ? new Sha1Generator(issuerKey) : X509SignatureGenerator.CreateForECDsa(issuerKey);
+        return request.Create(new X500DistinguishedName(issuer), generator, now.AddDays(from), now.AddDays(to),
+            RandomNumberGenerator.GetBytes(12));
+    }
+
+    // The built-in generators refuse SHA-1, so this one produces ecdsa-with-SHA1 for the rejection test.
+    private sealed class Sha1Generator(ECDsa key) : X509SignatureGenerator
+    {
+        public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm) =>
+            [0x30, 0x09, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
+
+        public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm) =>
+            key.SignData(data, HashAlgorithmName.SHA1, DSASignatureFormat.Rfc3279DerSequence);
+
+        protected override PublicKey BuildPublicKey() => CreateForECDsa(key).PublicKey;
+    }
+
+    private static Options Serve(string directory, string listen = "127.0.0.1", bool remote = false) =>
+        new("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Parse(listen), 0, remote);
+
+    private static HttpClient Client(WebApplication app) => new(new HttpClientHandler
+    {
+        UseProxy = false,
+        ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+    }) { BaseAddress = new Uri(app.Urls.Single()) };
+
+    // Leaf fingerprint and fingerprints of the other certificates a new connection receives.
+    private static async Task<(string Leaf, string[] Sent)> Served(int port)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        string leaf = "";
+        string[] sent = [];
+        await using var stream = new SslStream(client.GetStream(), false, (_, certificate, chain, _) =>
+        {
+            leaf = Convert.ToHexString(SHA256.HashData(certificate!.GetRawCertData()));
+            sent = chain!.ChainPolicy.ExtraStore.Select(Print).ToArray();
+            return true;
+        });
+        await stream.AuthenticateAsClientAsync("localhost");
+        return (leaf, sent);
+    }
+
+    private static string Print(X509Certificate2 certificate) => certificate.GetCertHashString(HashAlgorithmName.SHA256);
+
+    private static string[] Names(X509Certificate2 certificate)
+    {
+        var extension = certificate.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single();
+        return [.. extension.EnumerateDnsNames(), .. extension.EnumerateIPAddresses().Select(address => address.ToString())];
+    }
+
+    private static void Check(bool passed, string name)
+    {
+        if (!passed) throw new Exception($"TLS check failed: {name}");
+    }
+
+    private static void Reject(Action operation, string name)
+    {
+        try { operation(); }
+        catch (CollectorException) { return; }
+        throw new Exception($"Expected rejection: {name}");
+    }
+}

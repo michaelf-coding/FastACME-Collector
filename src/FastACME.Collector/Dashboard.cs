@@ -8,9 +8,10 @@ public static class Dashboard
 {
     public static string Render(IReadOnlyList<DashboardRow> rows) => Render(rows, DateTimeOffset.UtcNow);
 
-    internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now)
+    internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice = null)
     {
-        var html = new StringBuilder(Template);
+        var html = new StringBuilder(notice == null ? Template
+            : Template.Replace("<main>", $"<p class=notice role=status>{E(notice)}</p><main>"));
         now = now.ToUniversalTime();
         foreach (var row in rows.OrderBy(r => r.ExpiresAt).ThenBy(r => r.Website, StringComparer.OrdinalIgnoreCase))
         {
@@ -64,6 +65,7 @@ public static class Dashboard
         svg{width:16px;height:16px;flex:none}code{background:var(--code);font-size:12.5px;line-height:1.8;padding:4px 7px;border-radius:5px}
         .expiry{display:inline-flex;gap:9px;align-items:center;font-size:13px;font-weight:650;padding:6px 12px;border-radius:8px;min-width:141px}
         small{display:block;font-size:11.5px;font-weight:500}.valid{color:var(--good);background:var(--goodbg)}.soon{color:var(--soon);background:var(--soonbg)}.expired{color:var(--red);background:var(--redbg)}
+        .notice{width:min(94%,1320px);margin:0 auto 18px;padding:12px 16px;border-radius:10px;font-weight:600;color:var(--soon);background:var(--soonbg)}
         .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
         .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
         @media(prefers-color-scheme:dark){:root{--back:#0b141e;--sheet:#131f2c;--ink:#ecf3fa;--copy:#c7d7e6;--muted:#acc0d3;--line:#2a394b;--head:#192736;--accent:#70d9d5;--icon:#86a4bc;--code:#243648;--hover:#182b3a;--good:#79e7be;--goodbg:#113931;--soon:#ffdc73;--soonbg:#443518;--red:#ffa0ab;--redbg:#48232f}}

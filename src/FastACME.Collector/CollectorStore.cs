@@ -31,7 +31,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private const string CertificateFile = "dashboard.pfx";
     private const string PasswordFile = "dashboard.sha256";
 
-    public int Initialize(int port)
+    public int Initialize(int port, int days = DefaultDays, string[]? names = null)
     {
         files.Create();
         using var guard = files.Lock();
@@ -44,22 +44,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         }
 
         using var ecdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
-        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
-        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
-        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection
-        {
-            new("1.3.6.1.5.5.7.3.1")
-        }, false));
-        var names = new SubjectAlternativeNameBuilder();
-        names.AddDnsName("localhost");
-        names.AddIpAddress(IPAddress.Loopback);
-        names.AddIpAddress(IPAddress.IPv6Loopback);
-        request.CertificateExtensions.Add(names.Build());
-        var now = time.GetUtcNow();
-        using var cert = request.CreateSelfSigned(now.AddDays(-1), now.AddYears(5));
-        files.Write(CertificateFile, cert.Export(X509ContentType.Pfx));
+        files.Write(CertificateFile, SelfSigned(time.GetUtcNow(), days, names ?? []));
         files.Write(IdentityFile, JsonSerializer.SerializeToUtf8Bytes(new Identity(port, ecdh.ExportPkcs8PrivateKey())));
         return port;
     }
@@ -119,8 +104,8 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     public string Status()
     {
         var text = new StringBuilder().AppendLine($"UDP port: {ReadIdentity().Port}");
-        using var certificate = LoadCertificate();
-        text.AppendLine($"Dashboard certificate SHA256: {certificate.GetCertHashString(HashAlgorithmName.SHA256)}");
+        text.AppendLine($"Dashboard auth mode: {DashboardAuth()}");
+        text.Append(CertificateStatus());
         if (HasManagementKey)
             text.AppendLine(ManagementKey().Split(Environment.NewLine)[1]);
         foreach (var name in files.ClientFiles().Order(StringComparer.Ordinal))
@@ -156,9 +141,16 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         if (!authorization.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
             return false;
         Span<byte> credentials = stackalloc byte[53]; // "collector:" plus a 43-character password
-        return Convert.TryFromBase64String(authorization[6..], credentials, out int count) &&
-            count == credentials.Length && CryptographicOperations.FixedTimeEquals(
-                SHA256.HashData(credentials), files.Read(PasswordFile));
+        try
+        {
+            return Convert.TryFromBase64String(authorization[6..], credentials, out int count) &&
+                count == credentials.Length && CryptographicOperations.FixedTimeEquals(
+                    SHA256.HashData(credentials), files.Read(PasswordFile));
+        }
+        catch (FileNotFoundException)
+        {
+            return false; // Password mode without a password admits nobody.
+        }
     }
 
     // Random UDP packets never cause a file lookup using a caller-supplied path.

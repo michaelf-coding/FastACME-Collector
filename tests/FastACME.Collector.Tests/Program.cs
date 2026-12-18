@@ -21,7 +21,6 @@ try
     var port = store.Initialize(0);
     Check(port > 0 && store.Settings().Port == port, "random port persisted");
     Reject(() => store.Initialize(1234), "reinitialization");
-    Reject(() => Options.Parse(["serve", "--web-listen", "10.0.0.1"]), "remote by default");
     Reject(() => Options.Parse(["serve", "--web-listen", "::", "--remote-dashboard"]), "wildcard dashboard");
     Reject(() => Options.Parse(["api"]), "missing readers");
     var api = Options.Parse(["api", "--readers", data.FullName]);
@@ -126,6 +125,7 @@ try
     await ApiTests.Run(store, data);
     await UdpTests.Run(data.CreateSubdirectory("udp").FullName);
     await ManagementTests.Run(data.CreateSubdirectory("management").FullName);
+    await TlsTests.Run(data.CreateSubdirectory("tls").FullName);
     await CheckProcesses(data.CreateSubdirectory("processes").FullName);
     Console.WriteLine("Collector storage, report validation and HTTPS dashboard tests passed.");
 }
