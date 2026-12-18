@@ -21,7 +21,7 @@ internal static class UdpTests
         using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var cancel = new CancellationTokenSource();
         var listener = ReportListener.RunAsync(endpoint, store.Settings().ServerPkcs8,
-            store.GetKey, store.Accept, cancel.Token);
+            store.GetKey, store.Accept, cancel.Token, limits: ListenerTests.Relaxed);
         try
         {
             if (listener.IsCompleted) await listener;

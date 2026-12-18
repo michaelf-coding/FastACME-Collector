@@ -33,5 +33,95 @@
   "managementKeyString": "fam1.MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjdj1Tod0PdP1OI-5psUtWXF9kumVkWOIsahHW5XDx4K68praYkssVrdAgm5Mdu3SvoRhSYUfYFpM2Iip3TVSFA",
   "managementFingerprint": "9C3908BFB82D1B20D63459B817EA7DBAC1CB2B667D82EA72A0AC43AC7E3A927B",
   "commandPayload": "{\"v\":1,\"clientId\":\"lI_mA_YdwDa1xZbcCf484w\",\"sequence\":7,\"issuedAt\":\"2027-01-15T12:00:00+00:00\",\"expiresAt\":\"2027-01-17T12:00:00+00:00\",\"action\":\"renew\",\"renewalId\":\"renewal-1\",\"force\":true}",
-  "commandSignature": "47EC30BFB3CB62C06F8215EE95DE59655307DF52D54956DAEDAA313A9EA12CB911A82B2A1DFBA27D88855710C303F7970ADE6BC99E5A6DEBEDADF2506C082B48"
+  "commandSignature": "47EC30BFB3CB62C06F8215EE95DE59655307DF52D54956DAEDAA313A9EA12CB911A82B2A1DFBA27D88855710C303F7970ADE6BC99E5A6DEBEDADF2506C082B48",
+  "textAccept": [
+    "RSA 2048",
+    "example.org",
+    "Gr\u00fc\u00dfe",
+    "\u65e5\u672c\u8a9e",
+    "\u0915\u094d\u200d\u0937",
+    "\ud83d\udd12 lock"
+  ],
+  "textReject": [
+    "a\u0007b",
+    "a\u0085b",
+    "a\u200bb",
+    "a\u202eb",
+    "a\u2028b",
+    "a\u2029b",
+    "a\ue000b",
+    "a\uffffb",
+    "a\ufffdb",
+    " "
+  ],
+  "websiteAccept": [
+    "example.org",
+    "*.example.org",
+    "xn--bcher-kva.example",
+    "_acme-challenge.example.org",
+    "192.0.2.1",
+    "2001:db8::1"
+  ],
+  "websiteReject": [
+    "",
+    "-bad.example",
+    "exa mple.org",
+    "b\u00fccher.example",
+    "example..org",
+    "example.org.",
+    "a/b.example",
+    "2001:DB8::1",
+    "*.",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example"
+  ],
+  "commandTimes": [
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-15T12:00:00+00:00",
+      "expiresAt": "2027-01-17T12:00:00+00:00",
+      "valid": true
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-15T12:05:00+00:00",
+      "expiresAt": "2027-01-16T12:00:00+00:00",
+      "valid": true
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-15T12:05:01+00:00",
+      "expiresAt": "2027-01-16T12:00:00+00:00",
+      "valid": false
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-15T12:00:00+00:00",
+      "expiresAt": "2027-01-15T12:00:00+00:00",
+      "valid": false
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-15T12:00:00+00:00",
+      "expiresAt": "2027-02-14T12:00:00+00:00",
+      "valid": true
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-15T12:00:00+00:00",
+      "expiresAt": "2027-02-14T12:00:01+00:00",
+      "valid": false
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-01T12:00:00+00:00",
+      "expiresAt": "2027-01-15T11:55:00+00:00",
+      "valid": true
+    },
+    {
+      "now": "2027-01-15T12:00:00+00:00",
+      "issuedAt": "2027-01-01T12:00:00+00:00",
+      "expiresAt": "2027-01-15T11:54:59+00:00",
+      "valid": false
+    }
+  ]
 }

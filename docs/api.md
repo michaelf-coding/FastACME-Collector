@@ -1,8 +1,8 @@
 # Read-only certificate API
 
-The optional `api` process reads the collector's latest snapshots. It exposes one HTTPS endpoint and uses mutual TLS. Every authorized reader can see **all** rows. The website filter provides no access control.
+The optional `api` process reads the certificate rows that `serve` publishes from the latest snapshots. It needs no access to client secrets or the management key. It exposes one HTTPS endpoint and uses mutual TLS. Every authorized reader can see **all** rows. The website filter provides no access control.
 
-Keep the default `127.0.0.1:49743` listener or bind a specific VPN address. The API accepts loopback, RFC 1918 IPv4, `100.64.0.0/10` and IPv6 unique-local addresses for both the listener and peers. It rejects wildcard and public binds. **TCP can still respond to connection attempts before TLS authentication.** Use a VPN and firewall rules that drop traffic from other interfaces and sources. Do not publish the port through NAT or a public proxy.
+Keep the default `127.0.0.1:49743` listener or bind a specific VPN address. The Linux unit allows loopback traffic only. When `--listen` selects another address, change `IPAddressAllow=` in the unit to the reader networks. The API accepts loopback, RFC 1918 IPv4, `100.64.0.0/10` and IPv6 unique-local addresses for both the listener and peers. It rejects wildcard and public binds. **TCP can still respond to connection attempts before TLS authentication.** Use a VPN and firewall rules that drop traffic from other interfaces and sources. Do not publish the port through NAT or a public proxy.
 
 ## Authorize one reader
 
@@ -16,7 +16,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -addext 'keyUsage=critical,digitalSignature' -addext 'extendedKeyUsage=clientAuth'
 ```
 
-Keep `reader.key` on the reader. Transfer only `reader.crt` to the collector through an authenticated channel. Use a dedicated local directory writable only by administrators. On the [Linux installation](deployment.md), install the public certificate and start the [optional API service](../deploy/fastacme-collector-api.service).
+Keep `reader.key` on the reader. Transfer only `reader.crt` to the collector through an authenticated channel. Use a dedicated local directory writable only by administrators. The directory and each certificate file must be owned by root or the collector account and must not be writable by group or other accounts. On Windows the owner must be the collector account, SYSTEM, Administrators or TrustedInstaller, and no other account may have write access. The API refuses to start when the directory fails this check and ignores files that fail it. On the [Linux installation](deployment.md), install the public certificate and start the [optional API service](../deploy/fastacme-collector-api.service).
 
 ```sh
 sudo install -d -o root -g fastacme-collector -m 0750 /etc/fastacme-collector/readers
@@ -67,7 +67,7 @@ curl --noproxy localhost --connect-to localhost:49743:10.8.0.5:49743 \
   https://localhost:49743/api/v1/certificates
 ```
 
-A successful GET returns a JSON array. `lastUpdated` is the collector's receipt time. Multiple reports can contain the same website. A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
+A successful GET returns a JSON array. `lastUpdated` is the collector's receipt time. `clientId` identifies the reporting host, as shown by `status`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
 
 ```json
 [
@@ -77,7 +77,8 @@ A successful GET returns a JSON array. `lastUpdated` is the collector's receipt 
     "lastUpdated": "2027-02-15T08:30:00+00:00",
     "certificateType": "RSA 2048",
     "challengeType": "dns-01",
-    "fastAcmeVersion": "2.6.1"
+    "fastAcmeVersion": "2.6.1",
+    "clientId": "Wq0r7v6P2m1QbJcV8hK3Ug"
   }
 ]
 ```

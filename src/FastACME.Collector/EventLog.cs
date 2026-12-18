@@ -1,36 +1,84 @@
 namespace FastACME.Collector;
 
-// Timestamped operational log on standard error. At most 120 lines per minute are written,
-// so an authorized but misbehaving reporter cannot fill the journal.
+// Timestamped operational log on standard error. At most 120 lines per minute are written in
+// total and at most 20 per minute for any one client, so an authorized but misbehaving reporter
+// can neither fill the journal nor hide the entries of other clients.
 internal static class EventLog
 {
-    private const int LinesPerMinute = 120;
-    private static readonly object Gate = new();
-    private static long windowStart = Environment.TickCount64;
-    private static int written;
-    private static int suppressed;
+    private static readonly LogBudget Shared = new(
+        line => Console.Error.WriteLine($"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ssZ} {line}"),
+        () => Environment.TickCount64);
 
-    public static void Write(string message)
+    public static void Write(string message) => Shared.Write(message);
+
+    public static void Write(string message, string? client) => Shared.Write(message, client);
+}
+
+internal sealed class LogBudget(Action<string> output, Func<long> clock, int linesPerMinute = 120,
+    int linesPerClient = 20)
+{
+    private const long Window = 60_000;
+    private const int MaxTrackedClients = 4096;
+
+    private sealed class Budget(long start)
     {
-        lock (Gate)
+        public long Start = start;
+        public int Written;
+        public int Suppressed;
+    }
+
+    private readonly object gate = new();
+    private readonly Budget total = new(clock());
+    private readonly Dictionary<string, Budget> clients = new();
+
+    public void Write(string message, string? client = null)
+    {
+        lock (gate)
         {
-            long now = Environment.TickCount64;
-            if (now - windowStart >= 60_000)
+            long now = clock();
+            if (client != null)
             {
-                if (suppressed > 0)
-                    Console.Error.WriteLine($"{Stamp()} {suppressed} log entries suppressed.");
-                windowStart = now;
-                written = suppressed = 0;
+                if (!clients.TryGetValue(client, out var budget))
+                {
+                    if (clients.Count >= MaxTrackedClients)
+                        foreach (var key in clients.Where(pair => now - pair.Value.Start >= Window &&
+                            pair.Value.Suppressed == 0).Select(pair => pair.Key).ToList())
+                            clients.Remove(key);
+                    clients[client] = budget = new Budget(now);
+                }
+                if (now - budget.Start >= Window)
+                {
+                    if (budget.Suppressed > 0)
+                        Emit($"{budget.Suppressed} log entries for client {client} suppressed.", now);
+                    budget.Start = now;
+                    budget.Written = budget.Suppressed = 0;
+                }
+                if (budget.Written >= linesPerClient)
+                {
+                    ++budget.Suppressed;
+                    return;
+                }
+                ++budget.Written;
             }
-            if (written >= LinesPerMinute)
-            {
-                ++suppressed;
-                return;
-            }
-            ++written;
-            Console.Error.WriteLine($"{Stamp()} {message}");
+            Emit(message, now);
         }
     }
 
-    private static string Stamp() => DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+    private void Emit(string message, long now)
+    {
+        if (now - total.Start >= Window)
+        {
+            if (total.Suppressed > 0)
+                output($"{total.Suppressed} log entries suppressed.");
+            total.Start = now;
+            total.Written = total.Suppressed = 0;
+        }
+        if (total.Written >= linesPerMinute)
+        {
+            ++total.Suppressed;
+            return;
+        }
+        ++total.Written;
+        output(message);
+    }
 }

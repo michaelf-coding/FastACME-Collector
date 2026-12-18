@@ -35,10 +35,11 @@ public static class Dashboard
                 .Append(minutes / 60).Append("h ").Append(minutes % 60).Append("m ago</time></td>");
             html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
                 .Append("<td data-label=\"Challenge type\"><code>").Append(E(row.ChallengeType)).Append("</code></td>")
-                .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td></tr>");
+                .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td>")
+                .Append("<td data-label=\"Client\"><code>").Append(E(row.ClientId)).Append("</code></td></tr>");
         }
         if (rows.Count == 0)
-            html.Append("<tr class=empty><td colspan=6>No certificates reported yet.</td></tr>");
+            html.Append("<tr class=empty><td colspan=7>No certificates reported yet.</td></tr>");
         return html.Append("</tbody></table></main></body></html>").ToString();
     }
 
@@ -58,7 +59,7 @@ public static class Dashboard
         table{border-collapse:collapse;width:100%;text-align:left;table-layout:fixed}
         th,td{padding:16px clamp(9px,1.45vw,22px);overflow-wrap:anywhere;vertical-align:middle}
         thead th{color:var(--muted);font-size:12px;line-height:1.4;font-weight:650;background:var(--head);padding-top:15px;padding-bottom:15px}
-        thead th:nth-child(1){width:25%}thead th:nth-child(2){width:19%}thead th:nth-child(3){width:15%}
+        thead th:nth-child(1){width:22%}thead th:nth-child(2){width:18%}thead th:nth-child(3){width:13%}
         tbody tr{border-top:1px solid var(--line)}tbody tr:hover{background:var(--hover)}
         tbody th{font-weight:600;color:var(--ink);padding-left:calc(25px + clamp(9px,1.45vw,22px));position:relative}
         .site{color:var(--icon);position:absolute;top:calc(50% - 8px);left:clamp(9px,1.45vw,22px)}
@@ -96,6 +97,7 @@ public static class Dashboard
         <main><table aria-label="Certificates"><thead><tr>
         <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Last updated</th>
         <th scope="col">Certificate type</th><th scope="col">Challenge type</th><th scope="col">FastACME version</th>
+        <th scope="col">Client</th>
         </tr></thead><tbody>
         """;
 }

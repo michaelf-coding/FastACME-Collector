@@ -50,7 +50,9 @@ The first 40 bytes are the header. They are identical in every datagram of a req
 
 The HMAC key is `HKDF(ikm = shared secret, salt = empty, info = "FastACME/v<v>/fragment", 32 bytes)`.
 
-The collector checks the HMAC before it allocates reassembly state. It keeps one transfer per client and 64 in total, and it discards a transfer that is incomplete after 5 seconds.
+The collector checks the HMAC before it allocates reassembly state. It keeps at most 2 transfers in progress per client and 64 in total. A fragment that would start a third transfer for a client is dropped and does not replace a transfer in progress. The collector discards a transfer that is incomplete after 5 seconds.
+
+Per client, the collector remembers the last 32 transfer IDs that completed or expired and drops later fragments with those IDs. It decrypts at most 6 complete envelopes per client per minute, refilled continuously, and silently drops the rest. These limits admit the reporter's retry schedule: a version 1 report makes at most 4 attempts, 2.5 seconds apart, and a version 2 exchange makes at most 2 attempts, 5 seconds apart. Each attempt uses a new transfer ID.
 
 ### Envelope
 
@@ -160,6 +162,8 @@ ciphertext     = AES-128-GCM(key, nonce, plaintext = reply body, aad = reply hea
 
 The reply key depends on the request context, which needs the shared secret and the collector reporting key, and on two ephemeral keys. Recorded replies stay confidential if the long-lived keys are disclosed later.
 
+Requests do not have this property. A request envelope is encrypted to the collector's static reporting key with the reporter's ephemeral key and the client's shared secret. Whoever later obtains both the collector's reporting private key and a client's shared secret can decrypt recorded requests of that client. Protect both, and revoke and re-pair clients after a suspected disclosure of the collector state.
+
 Reply datagrams use the request datagram layout with the reply header. The HMAC key is `HKDF(ikm = shared secret, salt = empty, info = "FastACME/v2/reply-fragment", 32 bytes)`. A reply fragment is therefore never valid as a request fragment.
 
 A reply envelope is at most 65,536 bytes. The reporter waits 5 seconds for all fragments and treats an incomplete reply as no reply.
@@ -189,12 +193,12 @@ signature = ECDSA(management key, "FastACME/v2/command" || 0x00 || payload)
 | `v` | Always | `1`, the payload format. |
 | `clientId` | Always | The only client that may run the command. |
 | `sequence` | Always | Per client, strictly increasing, from 1 to 9,007,199,254,740,991. Gaps are allowed. |
-| `issuedAt`, `expiresAt` | Always | UTC. The default lifetime is 48 hours. |
+| `issuedAt`, `expiresAt` | Always | UTC. The default lifetime is 48 hours and the maximum is 30 days. |
 | `action` | Always | `renew`, `setChallengeProfile`, `requestCsr` or `installCertificate`. |
 | `renewalId` | Always | A `renewalId` from the host's own report. |
 | `force` | `renew`, optional | `true` renews even when the certificate is not due. |
 | `profile` | `setChallengeProfile` | A name from the host's `challengeProfiles`. |
-| `certificateChain` | `installCertificate` | PEM, leaf first, at most 8 certificates and 16,384 characters. |
+| `certificateChain` | `installCertificate` | PEM, leaf first, each certificate signed by the next, at most 5 certificates and 16,384 characters. |
 
 | Action | Capability | Effect on the host |
 | --- | --- | --- |
@@ -212,12 +216,15 @@ A host checks each command in this order and stops at the first failure:
 1. Management is enabled and the signature verifies against the pinned management key.
 2. `v` is `1`, the payload has no unknown property, and `clientId` equals the host's client ID.
 3. `sequence` is greater than `lastSequence`.
-4. The command has not expired. The host allows a clock difference of 5 minutes.
-5. The capability of the action is enabled locally.
+4. The command times are within bounds: `issuedAt` is at most 5 minutes after the host clock, `expiresAt` is later than `issuedAt`, and the lifetime `expiresAt - issuedAt` is at most 30 days.
+5. The command has not expired. The host allows a clock difference of 5 minutes.
+6. The capability of the action is enabled locally.
 
-A command that fails rule 1, 2 or 3 is discarded without a result and without a change to `lastSequence`. A command that fails rule 4 or 5 sets `lastSequence` and produces a `rejected` result with reason `expired` or `capability`. A command that passes sets `lastSequence` before the action starts, so it runs at most once, and then produces `applied` or `failed`.
+A command that fails rule 1, 2 or 3 is discarded without a result and without a change to `lastSequence`. A command that fails rule 4 or 5 sets `lastSequence` and produces a `rejected` result with reason `expired`. A command that fails rule 6 does the same with reason `capability`. A command that passes sets `lastSequence` before the action starts, so it runs at most once, and then produces `applied` or `failed`.
 
-The host enforces its own limits regardless of the commands it receives. It allows one forced renewal per renewal ID per 24 hours, and it never runs a command and a scheduled renewal on the same renewal together.
+The host enforces its own limits regardless of the commands it receives. The updated policy allows at most one renewal attempt every 10 minutes and six in 24 hours per renewal ID, including at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host serializes scheduled and requested renewals.
+
+These limits depend on the installed reporter. FastACME 2.6.0 enforces the daily forced renewal limit only. Updating Collector alone does not change a host's policy.
 
 ### Delivery
 
@@ -255,10 +262,17 @@ The collector accepts a request only if all of these hold. It records nothing an
 | `pendingRequests` per request | 16, each at most 8,192 characters |
 | `challengeProfiles` | 64 names of at most 64 characters |
 | `capabilities` | 16 names of at most 40 characters |
-| `renewalId` | 128 characters, no control characters |
+| `renewalId` | 128 characters |
+| Command lifetime | 30 days |
+
+### Text fields
+
+Every text field in a request body, such as `website`, `certificateType`, `challengeType`, `fastAcmeVersion`, `renewalId`, `challengeProfile`, a capability, a result `reason` or `message`, and the text fields of a command, must be non-blank, within its length limit and contain no character in the Unicode categories Cc (control), Cf (format), Zl (line separator), Zp (paragraph separator), Co (private use) or Cn (unassigned), and no U+FFFD. U+200C and U+200D are allowed. A string that is not well-formed UTF-16 fails this rule.
+
+`website` must also be either a DNS name of ASCII labels, each of 1 to 63 letters, digits, hyphens or underscores and not starting the name with a hyphen, with an optional leading `*.`, or an IPv4 or IPv6 address in canonical text form. It is at most 253 characters long. A request with any field that fails these rules is refused as a whole.
 
 ## Test vectors
 
-[`protocol-vectors.json`](protocol-vectors.json) holds fixed keys in PKCS#8 form and every derived value in hexadecimal: fragment keys, envelopes, datagrams, the version 1 acknowledgement, the version 2 reply and one signed command. ECDSA signatures are randomized, so the file fixes the signatures and tests verify them.
+[`protocol-vectors.json`](protocol-vectors.json) holds fixed keys in PKCS#8 form and every derived value in hexadecimal: fragment keys, envelopes, datagrams, the version 1 acknowledgement, the version 2 reply and one signed command. ECDSA signatures are randomized, so the file fixes the signatures and tests verify them. `textAccept`, `textReject`, `websiteAccept` and `websiteReject` list values for the text rules, and `commandTimes` lists command times with the expected outcome of host rules 4 and 5.
 
 `dotnet run --project tests/FastACME.Collector.Tests -- --vectors` prints a new file with fresh keys.

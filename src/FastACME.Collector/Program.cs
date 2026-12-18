@@ -36,6 +36,13 @@ internal static class Program
                 install-certificate ID RENEWAL --cert FILE [--ttl HOURS]
                 cancel ID SEQUENCE
                 list
+                Add --export FILE to renew, set-profile, request-csr or install-certificate
+                to write the unsigned command for sign-command instead of signing it here.
+          sign-command --key FILE [--in FILE] [--out FILE]
+                                                   Sign an exported command with a management key file,
+                                                   or show the key without --in. Needs no data directory.
+          import-signature --in FILE --signature FILE [--data PATH]
+                                                   Queue an exported command with its signature
           serve [--data PATH] [--listen IP] [--port N]
                 [--web-listen IP] [--web-port N] [--remote-dashboard]
           api --readers PATH [--data PATH] [--listen IP] [--port N] (default 127.0.0.1:49743)
@@ -49,8 +56,8 @@ internal static class Program
         processes load a renewed or imported certificate within a second.
 
         A host accepts commands only after its administrator enables management
-        with the key from manage-key. Signing commands prompt for the management
-        passphrase. A command expires after 48 hours unless --ttl sets another value.
+        with the key from manage-key. Showing the key and signing commands prompt
+        for the management passphrase. A command expires after 48 hours unless --ttl sets another value.
         """;
 
     public static async Task<int> Main(string[] args)
@@ -70,6 +77,8 @@ internal static class Program
         {
             var options = Options.Parse(args);
             var store = new CollectorStore(options.Data);
+            if (options.Command is not ("init" or "serve" or "api"))
+                store.Upgrade(moveManagementKey: true);
             switch (options.Command)
             {
                 case "init":
@@ -118,19 +127,41 @@ internal static class Program
                     Console.WriteLine("Client revoked.");
                     break;
                 case "manage-key":
-                    Console.WriteLine(store.HasManagementKey ? store.ManagementKey()
+                    if (store.SignsOffline)
+                        throw new CollectorException("The management private key is not on this host. " +
+                            "Run sign-command --key FILE on the signing machine to show the key.");
+                    Console.WriteLine(store.HasManagementKey ? store.ManagementKey(Passphrase.Read("Management passphrase"))
                         : store.CreateManagementKey(Passphrase.Read("New management passphrase", confirm: true)));
+                    break;
+                case "sign-command":
+                    string keyPem = ReadFile(options.Key!);
+                    string? requestJson = options.Input == null ? null : ReadFile(options.Input);
+                    if (requestJson != null)
+                        Console.Error.Write(CollectorStore.DescribeRequest(requestJson));
+                    string signed = CollectorStore.SignOffline(keyPem, Passphrase.Read("Management passphrase"), requestJson);
+                    if (options.Output == null)
+                        Console.WriteLine(signed);
+                    else
+                        WriteNew(options.Output, signed + Environment.NewLine);
+                    break;
+                case "import-signature":
+                    var imported = store.ImportSignature(ReadFile(options.Input!), ReadFile(options.Signature!));
+                    Console.WriteLine($"Queued command {imported.Sequence}. It expires {imported.ExpiresAt:O}.");
                     break;
                 case "show":
                     Console.Write(store.Describe(options.Id!));
                     break;
                 case "csr":
-                    Console.WriteLine(store.PendingRequest(options.Id!, options.Arguments[0]));
+                    var (summary, request) = store.PendingRequest(options.Id!, options.Arguments[0]);
+                    Console.Error.Write(summary);
+                    Console.WriteLine(request);
                     break;
                 case "command":
                     RunCommand(options, store);
                     break;
                 case "api":
+                    foreach (var warning in store.ExposureWarnings(api: true))
+                        EventLog.Write(warning);
                     using (var source = new CertificateSource(store, EventLog.Write))
                     using (var shutdown = new CancellationTokenSource())
                     {
@@ -144,7 +175,7 @@ internal static class Program
                         try
                         {
                             await ReadApi.RunAsync(new IPEndPoint(options.Listen, options.Port), source.Leaf,
-                                options.Readers!, store.Rows, shutdown.Token, source);
+                                options.Readers!, store.PublishedRows, shutdown.Token, source);
                         }
                         catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
                         {
@@ -194,6 +225,20 @@ internal static class Program
 
     private static string ReadFile(string path) => System.Text.Encoding.UTF8.GetString(ReadBytes(path));
 
+    // Creates a new file. An existing file is never replaced.
+    private static void WriteNew(string path, string text)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            file.Write(System.Text.Encoding.UTF8.GetBytes(text));
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            throw new CollectorException($"The file already exists: {path}");
+        }
+    }
+
     private static byte[] ReadBytes(string path)
     {
         // Links are followed: ACME clients commonly publish certificates through symbolic links.
@@ -236,8 +281,18 @@ internal static class Program
             _ => "installCertificate"
         };
         string? chain = options.Certificate == null ? null : ReadFile(options.Certificate);
+        if (options.Export != null)
+        {
+            WriteNew(options.Export, store.ExportCommand(options.Id!, action, arguments[0], options.Force,
+                arguments.Length > 1 ? arguments[1] : null, chain, TimeSpan.FromHours(options.Hours)) + Environment.NewLine);
+            Console.WriteLine($"Wrote the unsigned command to {options.Export}. Sign it with sign-command, " +
+                "then queue it with import-signature.");
+            return;
+        }
         if (!store.HasManagementKey)
-            throw new CollectorException("Run manage-key first.");
+            throw new CollectorException(store.SignsOffline
+                ? "The management private key is not on this host. Use --export and sign-command."
+                : "Run manage-key first.");
         var queued = store.QueueCommand(options.Id!, action, arguments[0], Passphrase.Read("Management passphrase"),
             options.Force, arguments.Length > 1 ? arguments[1] : null, chain, TimeSpan.FromHours(options.Hours));
         Console.WriteLine($"Queued command {queued.Sequence} for {options.Id}. It expires {queued.ExpiresAt:O}.");
@@ -247,6 +302,10 @@ internal static class Program
     {
         var (port, pkcs8) = store.Settings();
         CollectorServer.CheckListener(options, store);
+        store.Upgrade(moveManagementKey: false);
+        store.PublishAll();
+        foreach (var warning in store.ExposureWarnings(api: false))
+            EventLog.Write(warning);
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
         await using var app = CollectorServer.Create(options, store, source.Leaf, source);
@@ -281,12 +340,14 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
     IPAddress WebListen, int WebPort, bool RemoteDashboard, string? Readers = null, string? Action = null,
     string[]? Values = null, bool Force = false, string? Certificate = null, int Hours = 48,
     int Days = CollectorStore.DefaultDays, string[]? Names = null, bool Stage = false, bool Activate = false,
-    string? Key = null, string? Pfx = null, bool Staged = false)
+    string? Key = null, string? Pfx = null, bool Staged = false, string? Export = null, string? Input = null,
+    string? Output = null, string? Signature = null)
 {
     private static readonly string[] Commands =
     [
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
-        "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth"
+        "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
+        "sign-command", "import-signature"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -302,6 +363,7 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
     public static Options Parse(string[] args)
     {
         string? command = null, data = null, readers = null, certificate = null, key = null, pfx = null;
+        string? export = null, input = null, output = null, signature = null;
         IPAddress listen = IPAddress.Any, webListen = IPAddress.Loopback;
         int port = 0, webPort = 9443, hours = 48, days = CollectorStore.DefaultDays;
         var flags = new HashSet<string>();
@@ -313,7 +375,7 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
             // Client IDs and other positional values may begin with a hyphen.
             bool flag = arg is "--data" or "--readers" or "--listen" or "--port" or "--web-listen" or "--web-port"
                 or "--remote-dashboard" or "--force" or "--cert" or "--ttl" or "--days" or "--name" or "--stage"
-                or "--activate" or "--key" or "--pfx" or "--staged";
+                or "--activate" or "--key" or "--pfx" or "--staged" or "--export" or "--in" or "--out" or "--signature";
             if (flag && !flags.Add(arg) && arg != "--name")
                 throw InvalidArguments();
             switch (arg)
@@ -342,6 +404,18 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
                     if (string.IsNullOrWhiteSpace(args[i]) || (args[i].StartsWith('-') && args[i] != "-"))
                         throw InvalidArguments();
                     key = args[i] == "-" ? "-" : Path.GetFullPath(args[i]);
+                    break;
+                case "--export" or "--in" or "--out" or "--signature" when ++i < args.Length:
+                    if (string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
+                        throw InvalidArguments();
+                    string file = Path.GetFullPath(args[i]);
+                    switch (arg)
+                    {
+                        case "--export": export = file; break;
+                        case "--in": input = file; break;
+                        case "--out": output = file; break;
+                        default: signature = file; break;
+                    }
                     break;
                 case "--name" when ++i < args.Length:
                     if (string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
@@ -418,7 +492,15 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
             (action != "renew" && flags.Contains("--force")) ||
             ((action == "install-certificate") != (certificate != null) && command != "import-cert") ||
             (command == "import-cert" && (certificate != null) == (pfx != null)) ||
-            (command != "import-cert" && (key != null || pfx != null)) || (key != null && pfx != null) ||
+            (command != "import-cert" && pfx != null) || (key != null && pfx != null) ||
+            (command is not ("import-cert" or "sign-command") && key != null) ||
+            (command == "sign-command" && (key == null || key == "-")) ||
+            (export != null && (action is null or "list" or "cancel")) ||
+            (command == "import-signature" && (input == null || signature == null)) ||
+            (command != "import-signature" && signature != null) ||
+            (command is not ("sign-command" or "import-signature") && input != null) ||
+            (command != "sign-command" && output != null) ||
+            (command == "sign-command" && flags.Contains("--data")) ||
             (command is not ("init" or "renew-cert") && flags.Contains("--days")) ||
             (command is not ("init" or "renew-cert" or "new-csr") && names.Count > 0) ||
             (command is not ("renew-cert" or "import-cert") && flags.Contains("--stage")) ||
@@ -447,7 +529,7 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
         return new(command, LocalDirectory(data), id, listen, port, webListen, webPort,
             flags.Contains("--remote-dashboard"), readers, action, [.. values], flags.Contains("--force"),
             certificate, hours, days, names.Count == 0 ? null : [.. names], flags.Contains("--stage"),
-            flags.Contains("--activate"), key, pfx, flags.Contains("--staged"));
+            flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature);
     }
 
     private static string LocalDirectory(string input)

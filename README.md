@@ -4,7 +4,7 @@
 
 **See which TLS certificates expire next and when each host last reported.**
 
-[Download Collector](https://github.com/michaelf-coding/FastACME-Collector/releases/latest) · [Verify a release](docs/deployment.md#verify-a-release) · [Quick start](#quick-start) · [Read-only API](docs/api.md) · [FastACME client](https://github.com/michaelf-coding/FastACME)
+[Download Collector](https://github.com/michaelf-coding/FastACME-Collector/releases/latest) · [Verify a release](docs/deployment.md#verify-a-release) · [Quick start](#quick-start) · [Upgrade](#upgrade-an-existing-collector) · [Read-only API](docs/api.md) · [FastACME client](https://github.com/michaelf-coding/FastACME)
 
 </div>
 
@@ -12,8 +12,10 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
-  <img alt="Certificate dashboard listing eleven certificates from six hosts, sorted by expiry. One certificate has expired, two expire within a month and the rest are valid." src="docs/dashboard.png">
+  <img alt="Example dashboard listing eleven certificates, sorted by expiry. One certificate has expired, two expire within a month and the rest are valid." src="docs/dashboard.png">
 </picture>
+
+_The screenshots show sample data from an earlier dashboard. The current dashboard also identifies the reporting client._
 
 **Reporting only** is the default after pairing. You can track expiry dates on the dashboard or query the [read-only API](docs/api.md) with a trusted client certificate. Scheduled renewals stay on each host.
 
@@ -21,11 +23,15 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 ## Quick start
 
+Already running Collector? [Back up and migrate your data](#upgrade-an-existing-collector) before running the new binary.
+
 [Download the self-contained Windows x64 ZIP or Linux x64 tarball](https://github.com/michaelf-coding/FastACME-Collector/releases/latest) and `SHA256SUMS.txt`. [Verify the release](docs/deployment.md#verify-a-release) before extraction. Collector 1.1.1 attests the checksum file only. For releases with per-file attestations, verify both the archive and the checksum file. In either case, check the source tag and compare the archive's SHA-256 digest with its entry.
 
-Extract the files into a new directory. Use a dedicated, unprivileged account and the same data directory for all collector commands. State defaults to the account's local application data directory. To choose another location, add `--data PATH` to each command.
+Extract the files into a new directory. Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data.
 
-### Start a collector
+The [Collector 1.1.1 release](https://github.com/michaelf-coding/FastACME-Collector/tree/v1.1.1) predates the separate data folders, client ID column and offline signing. To check for offline signing support, look for `sign-command` in `--help`.
+
+### Start a new collector
 
 Run these commands from the extracted directory. In Windows PowerShell, use `.\FastACME.Collector.exe` in place of `./FastACME.Collector` throughout this guide.
 
@@ -51,13 +57,25 @@ Use [FastACME 2.6 or later](https://github.com/michaelf-coding/FastACME/releases
 
 The [FastACME reporter guide](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md) covers an isolated first test, service requirements and report contents. To remove a client, its snapshot and its command queue, run `./FastACME.Collector revoke CLIENT_ID`.
 
+## Upgrade an existing collector
+
+If your data lives in a single `state` folder, follow the [migration guide](docs/deployment.md#upgrade-to-the-separated-folder-layout). **Even `status` moves files on the first run.**
+
+1. Stop `serve` and the optional `api` process. Back up the entire data directory before replacing the binaries. Keep the previous binaries with that backup for rollback.
+2. Install the new binaries and update any systemd units you use. As the collector account, run `./FastACME.Collector status` against the **existing data directory**. This moves client records into `clients` and management keys into `management`. The reporting and TLS identities, settings and command queues stay in `state`.
+3. Start `serve` to rebuild the API's `rows` folder from the latest reports, then start `api` if used. Verify the paired clients and dashboard certificate fingerprint with `status`.
+
+Keep [folder ownership and permissions](docs/deployment.md#state-and-recovery) intact when restoring a backup. The supplied systemd units hide the `management` folder at startup. If the folder was created while services were running, [restart those units](docs/management.md#create-the-management-key).
+
 ## Read the dashboard
 
 Rows appear in expiry order. Red marks expired certificates, amber marks certificates expiring within a month and green marks the rest. The page refreshes every 60 seconds and switches to cards on narrow screens.
 
+**Client** identifies the host by its paired ID, so you can distinguish hosts reporting the same website. The API returns this value as `clientId`.
+
 **Last updated** measures the time since the host's latest accepted report. An offline host leaves its previous snapshot visible. Check the live service separately to confirm which certificate it serves.
 
-Each new report replaces that host's entire snapshot, so an empty report clears its rows. A snapshot can contain up to 4,096 rows and 1 MiB of JSON.
+Each new report replaces that host's entire snapshot, so an empty report clears its rows. A snapshot can contain up to 4,096 rows and 1 MiB of JSON. If any field fails the [text and website checks](docs/protocol.md#text-fields), Collector rejects the whole report.
 
 <img alt="Dashboard on a phone-sized screen, showing each certificate as a card" src="docs/dashboard-mobile.png" width="320">
 
@@ -65,21 +83,48 @@ Each new report replaces that host's entire snapshot, so an empty report clears 
 
 FastACME 2.6 supports one management action, `renew`. Skip these steps for reporting only.
 
-1. **On the collector**, run `./FastACME.Collector manage-key` to create the signing key or display its public key. Follow the [management guide](docs/management.md#create-the-management-key) to restart any running systemd units after creating it.
-2. **On the paired host**, run `wacs --collector manage` with administrative privileges. Paste the public key, compare the fingerprint with the collector's output over a trusted channel and allow renewals. Run `wacs --collector once` to report that choice immediately.
-3. **On the collector**, replace `CLIENT_ID` with the paired ID from `status`. Use `show` to confirm the host advertises `renew` and choose a reported `RENEWAL_ID`.
+1. **Get the management public key.** Run `./FastACME.Collector manage-key` on the collector. Choose a passphrase of at least 12 characters for a new key, or enter the existing passphrase to display the public key and fingerprint. If `status` shows only a public key, retrieve the fingerprint on the [signing machine](#sign-on-a-separate-machine).
+2. **On the paired host**, run `wacs --collector manage` with administrative privileges. Paste the `fam1.` public key, compare the fingerprint with the collector's output over a trusted channel and allow renewals. Run `wacs --collector once` to report that choice immediately.
+3. **On the collector**, run `./FastACME.Collector show CLIENT_ID` with the paired ID from `status`. Confirm the host advertises `renew` and choose a reported `RENEWAL_ID`.
+
+### Sign on the collector
+
+If the private key is on the collector, enter its passphrase when prompted to queue the request. If the key is offline, skip to [signing on a separate machine](#sign-on-a-separate-machine).
 
 ```sh
-./FastACME.Collector show CLIENT_ID
 ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID
 ./FastACME.Collector command list
 ```
 
-The signing command prompts for the management passphrase. The signed request travels in the reply to the host's next managed request and expires after 48 hours by default. Use `show CLIENT_ID` again to check the result.
+### Sign on a separate machine
 
-By default, the host renews only when due. Adding `--force` can repeat installation steps and count toward the certificate authority's rate limits. FastACME limits forced attempts to one per renewal ID in 24 hours. Run `wacs --collector manage --off` on the host to return to reporting only.
+Follow the [offline signing guide](docs/management.md#sign-commands-on-another-machine) to copy `management/management.key` and the Collector binary to the signing machine. Run `./FastACME.Collector sign-command --key management.key` there and compare the public key and fingerprint before removing the private key from the collector. Keep `management/management.pub` on the collector. Confirm with `status` that only the public key remains.
 
-See [host management](docs/management.md) for cancellation, recovery and commands that require other reporter capabilities. FastACME 2.6 cannot change challenge profiles or install an externally signed certificate through Collector.
+1. **On the collector**, export an unsigned request. This queues nothing. Use fresh filenames for the request and signature.
+
+   ```sh
+   ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID --export request.json
+   ```
+
+2. **Copy `request.json` to the signing machine.** Review the command shown before entering the passphrase. `sign-command` does not accept `--data`.
+
+   ```sh
+   ./FastACME.Collector sign-command --key management.key --in request.json --out signature.txt
+   ```
+
+3. **Copy `signature.txt` back to the collector.** Import it with the original request. Collector verifies the signature and rechecks the host's latest state before queuing the command. Export and sign again if the request expired or another command used its sequence number.
+
+   ```sh
+   ./FastACME.Collector import-signature --in request.json --signature signature.txt
+   ```
+
+### Check the result
+
+The host receives the command in the reply to its next managed request. Use `./FastACME.Collector show CLIENT_ID` to check the result. The default lifetime is 48 hours from creation, including time spent signing offline. Use `--ttl HOURS` to choose 1 through 720 hours. Cancelling a command stops further delivery. A host that already received it may still run it.
+
+By default, the host renews only when due. Adding `--force` can repeat installation steps and count toward the certificate authority's rate limits. The host limits attempts per renewal ID. Run `wacs --collector manage --off` on the host to return to reporting only.
+
+See [host management](docs/management.md) for recovery and commands that require other reporter capabilities. FastACME 2.6 cannot change challenge profiles or install an externally signed certificate through Collector.
 
 ## Dashboard access and TLS
 
@@ -90,7 +135,7 @@ By default, anyone with loopback access can view the dashboard without a passwor
 ./FastACME.Collector dashboard-auth password
 ```
 
-The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). The API runs separately and requires a trusted reader certificate. Neither HTTPS listener accepts reports or queues commands.
+The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports or queues commands.
 
 ## Security model
 
@@ -108,9 +153,9 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 
 | Document | Contents |
 | --- | --- |
-| [Deployment](docs/deployment.md) | Windows and Linux installation, firewall guidance, state and recovery |
+| [Deployment](docs/deployment.md) | Windows and Linux installation, folder migration, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
-| [Host management](docs/management.md) | Management key, commands, certificates from another CA |
+| [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |
 | [Read-only API](docs/api.md) | Reader certificates and queries |
 | [Protocol](docs/protocol.md) | Wire format of protocol versions 1 and 2, with [test vectors](docs/protocol-vectors.json) |
 

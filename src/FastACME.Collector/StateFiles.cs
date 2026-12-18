@@ -5,11 +5,51 @@ using System.Security.Principal;
 
 namespace FastACME.Collector;
 
-internal sealed class StateFiles(string data)
+// A private folder under the data directory. The state folder holds the collector identity,
+// the TLS identity and command queues. Separate folders hold the management key, client
+// secrets and the published certificate rows, so that each process unit can be given access
+// to only the folders it needs.
+internal sealed class StateFiles(string data, string name = StateFiles.State)
 {
+    public const string State = "state";
+    public const string Management = "management";
+    public const string Clients = "clients";
+    public const string Published = "rows";
+
     private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    private readonly string folder = Path.Combine(data, "state");
+    private readonly string folder = Path.Combine(data, name);
+    private bool ownerVerified;
+
+    public string FolderPath => folder;
+
+    // True when this process can open the file for reading. Never throws.
+    public bool CanRead(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(Path.Combine(folder, file), FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    // True when this process can list the folder and it holds at least one client file.
+    public bool HasReadableClients()
+    {
+        try
+        {
+            return ClientFiles().Any();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 
     public void Create()
     {
@@ -39,20 +79,35 @@ internal sealed class StateFiles(string data)
         if (!directory.Exists)
             throw new CollectorException("Run init first.");
         if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
-            throw new CollectorException("State directory must not be a symbolic link or junction.");
+            throw new CollectorException($"{Label} must not be a symbolic link or junction: {folder}");
         if (OperatingSystem.IsWindows())
         {
             var acl = directory.GetAccessControl();
             if (!acl.AreAccessRulesProtected)
-                throw new CollectorException("State directory permissions must be private.");
+                throw new CollectorException($"{Label} permissions must be private: {folder}");
             if (AllowsOtherAccounts(acl))
-                throw new CollectorException("State directory must be private to the account that ran init.");
+                throw new CollectorException($"{Label} must be private to the account that ran init: {folder}");
+            if (!ownerVerified && !FolderTrust.TrustedWindowsOwner(acl))
+                throw new CollectorException($"{Label} must be owned by the account that ran init: {folder}");
         }
-        else if ((File.GetUnixFileMode(folder) & ~PrivateDirectory) != 0)
+        else
         {
-            throw new CollectorException("State directory must have mode 0700.");
+            if ((File.GetUnixFileMode(folder) & ~PrivateDirectory) != 0)
+                throw new CollectorException($"{Label} must have mode 0700: {folder}");
+            if (!ownerVerified && !FolderTrust.TrustedUnixOwner(folder))
+                throw new CollectorException($"{Label} must be owned by root or the account that runs the collector: {folder}");
         }
+        // Only an administrator can change the owner of an existing folder. Check it once per process.
+        ownerVerified = true;
     }
+
+    private string Label => name switch
+    {
+        Management => "Management key directory",
+        Clients => "Client directory",
+        Published => "Published rows directory",
+        _ => "State directory"
+    };
 
     [SupportedOSPlatform("windows")]
     private static bool AllowsOtherAccounts(FileSystemSecurity acl)
@@ -67,6 +122,19 @@ internal sealed class StateFiles(string data)
     {
         using var identity = WindowsIdentity.GetCurrent();
         return identity.User ?? throw new UnauthorizedAccessException();
+    }
+
+    // Moves a file into another private folder when the target does not exist yet.
+    // Returns true when the file was moved.
+    public bool MoveTo(string file, StateFiles target)
+    {
+        string source = Path.Combine(folder, file);
+        if (!File.Exists(source) || target.Exists(file))
+            return false;
+        if (File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint))
+            throw new CollectorException($"Refusing to move a linked file: {source}");
+        File.Move(source, Path.Combine(target.folder, file), overwrite: false);
+        return true;
     }
 
     public IEnumerable<string> ClientFiles() =>

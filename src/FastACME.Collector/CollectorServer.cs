@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using System.Net;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
@@ -23,8 +26,47 @@ internal static class CollectorServer
             server.AddServerHeader = false;
             server.Limits.MaxRequestBodySize = 0;
             server.Limits.MaxConcurrentConnections = 64;
+            server.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(30);
+            server.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10);
+            server.Limits.MaxRequestHeadersTotalSize = 8192;
         });
         return builder;
+    }
+
+    // Closes connections from an address that already holds the maximum number of open connections.
+    public static Func<ConnectionDelegate, ConnectionDelegate> PerAddressLimit(int limit = 8)
+    {
+        var open = new ConcurrentDictionary<IPAddress, int>();
+        return next => async connection =>
+        {
+            if (connection.RemoteEndPoint is not IPEndPoint { Address: var address })
+                return;
+            if (address.IsIPv4MappedToIPv6)
+                address = address.MapToIPv4();
+            if (open.AddOrUpdate(address, 1, (_, count) => count + 1) > limit)
+            {
+                Release(open, address);
+                return;
+            }
+            try
+            {
+                await next(connection);
+            }
+            finally
+            {
+                Release(open, address);
+            }
+        };
+    }
+
+    private static void Release(ConcurrentDictionary<IPAddress, int> open, IPAddress address)
+    {
+        while (true)
+        {
+            int count = open[address];
+            if (count == 1 ? open.TryRemove(new(address, 1)) : open.TryUpdate(address, count - 1, count))
+                return;
+        }
     }
 
     // With a certificate source, a renewed or imported certificate is served without restart.
@@ -33,15 +75,19 @@ internal static class CollectorServer
     {
         var builder = Builder();
         var fixedContext = source == null ? SslStreamCertificateContext.Create(certificate, null, offline: true) : null;
-        builder.WebHost.ConfigureKestrel(server => server.Listen(options.WebListen, options.WebPort,
-            endpoint => endpoint.UseHttps(new TlsHandshakeCallbackOptions
+        builder.WebHost.ConfigureKestrel(server => server.Listen(options.WebListen, options.WebPort, endpoint =>
+        {
+            endpoint.Protocols = HttpProtocols.Http1;
+            endpoint.Use(PerAddressLimit());
+            endpoint.UseHttps(new TlsHandshakeCallbackOptions
             {
                 OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
                 {
                     ServerCertificateContext = source?.Current() ?? fixedContext,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
                 })
-            })));
+            });
+        }));
 
         var app = builder.Build();
         app.Run(async context =>
@@ -53,6 +99,7 @@ internal static class CollectorServer
             response.Headers.XContentTypeOptions = "nosniff";
             response.Headers.XFrameOptions = "DENY";
             response.Headers["Referrer-Policy"] = "no-referrer";
+            response.Headers.StrictTransportSecurity = "max-age=31536000";
             response.Headers.ContentSecurityPolicy =
                 "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
             // The launch flag forces password mode. Otherwise the stored mode applies.
@@ -65,6 +112,7 @@ internal static class CollectorServer
             if (password && !store.Authenticate(request.Headers.Authorization.ToString()))
             {
                 response.Headers.WWWAuthenticate = "Basic realm=\"FastACME Collector\"";
+                response.Headers.Connection = "close";
                 response.StatusCode = StatusCodes.Status401Unauthorized;
                 return;
             }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
 using System.Security.Authentication;
@@ -30,6 +31,9 @@ internal static class ReadApi
         var readers = new ReaderTrust(readersDirectory);
         if (!readers.Available)
             throw new CollectorException("Provide a local, non-linked --readers directory.");
+        if (!readers.FolderTrusted)
+            throw new CollectorException("The readers directory must be owned by root or the collector account " +
+                $"and must not be writable by other accounts: {readersDirectory}");
         var serverContext = SslStreamCertificateContext.Create(serverCertificate, null, offline: true);
         var builder = CollectorServer.Builder();
         builder.WebHost.ConfigureKestrel(server => server.Listen(endpoint, listen =>
@@ -38,6 +42,7 @@ internal static class ReadApi
             listen.Use(next => connection =>
                 connection.RemoteEndPoint is IPEndPoint peer && PrivateAddress(peer.Address)
                     ? next(connection) : Task.CompletedTask);
+            listen.Use(CollectorServer.PerAddressLimit());
             listen.UseHttps(new TlsHandshakeCallbackOptions
             {
                 OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
@@ -123,16 +128,21 @@ internal static class ReadApi
     }
 }
 
+// Reader certificates are trusted only from a folder and files that pass the FolderTrust rule.
 internal sealed class ReaderTrust(string directory)
 {
+    private readonly ConcurrentDictionary<string, DateTime> verifiedOwners = new();
+
     public bool Available => Directory.Exists(directory) &&
         !File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint);
+
+    public bool FolderTrusted => FolderTrust.Trusted(new DirectoryInfo(directory), verifiedOwners);
 
     public bool Trusted(X509Certificate2? certificate)
     {
         try
         {
-            if (certificate == null || !Available)
+            if (certificate == null || !Available || !FolderTrusted)
                 return false;
             var now = DateTime.UtcNow;
             if (now < certificate.NotBefore.ToUniversalTime() || now >= certificate.NotAfter.ToUniversalTime() ||
@@ -146,7 +156,8 @@ internal sealed class ReaderTrust(string directory)
             foreach (string path in Directory.EnumerateFiles(directory, "*.crt"))
             {
                 var file = new FileInfo(path);
-                if (file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length > 32_768)
+                if (file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length > 32_768 ||
+                    !FolderTrust.Trusted(file, verifiedOwners))
                     continue;
                 var pem = File.ReadAllText(path).AsSpan().Trim();
                 if (PemEncoding.TryFind(pem, out var block) && pem[block.Location].Length == pem.Length &&
