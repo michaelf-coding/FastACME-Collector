@@ -1,12 +1,12 @@
 # Manage FastACME hosts
 
-A collector can send signed commands to hosts that have enabled management. Three actions exist: renew a certificate, select a challenge profile, and install a certificate for a key the host generated. The collector still never connects to a host. A command waits until the host's next request and travels in the reply.
+FastACME 2.6 supports signed renewal requests. The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities and are unavailable with FastACME 2.6.
 
 Management is off by default on every host. A host that has not enabled it behaves exactly as before, and the collector cannot change that remotely.
 
 ## Security model
 
-- **Local opt-in.** The host administrator pins the collector's management key and selects the capabilities `renew`, `challenge-profile` and `certificate`. The host rejects every other command.
+- **Local opt-in.** The host administrator pins the collector's management key and enables individual capabilities. The host checks each command against its current local settings.
 - **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them.
 - **No secrets and no free-form input.** A command names a renewal and, where needed, a profile that the host already defines or a public certificate chain. It never carries a path, a script, a credential or a private key.
 - **Limits on the host.** The host runs each command at most once, enforces its own renewal rate limit and checks an installed certificate against its own pending key and trust store.
@@ -19,18 +19,20 @@ Run the command as the collector account. It prompts twice for a passphrase of a
 
 ```sh
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector manage-key --data /var/lib/fastacme-collector
-sudo systemctl restart fastacme-collector.service
+sudo systemctl try-restart fastacme-collector.service
+# If the optional API unit is installed, refresh it too.
+sudo systemctl try-restart fastacme-collector-api.service
 ```
 
 The output shows the management key string, which starts with `fam1.`, and its SHA-256 fingerprint. Running `manage-key` again prints the same values. The key cannot be replaced, because hosts have pinned it.
 
-The restart lets the service unit hide `management.key` from the running process. The unit applies that rule only to a file that exists when the service starts.
+Create the key before starting either service where possible. Both units hide `management.key` only if it exists at startup. After creating it, restart every running unit. Skip the API command if its unit is absent. The commands leave stopped services stopped.
 
 ## Enable management on a host
 
 On the managed host, follow the FastACME reporter guide to enable management. Enter the management key string, compare the fingerprint with the collector's output, and select the capabilities to allow. The host then sends version 2 requests and polls for commands.
 
-`status` marks such a client as managed. `show CLIENT_ID` lists its capabilities, challenge profiles and renewal IDs.
+`status` and `show CLIENT_ID` report the last version 2 contact. A later version 1 report leaves the previously advertised capabilities unconfirmed. The host may have disabled management or temporarily fallen back to reporting only. The host checks local consent before acting.
 
 ```sh
 ./FastACME.Collector status
@@ -44,22 +46,21 @@ Each signing command prompts for the management passphrase. With redirected inpu
 ```sh
 ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID
 ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID --force
-./FastACME.Collector command set-profile CLIENT_ID RENEWAL_ID PROFILE
 ./FastACME.Collector command list
 ./FastACME.Collector command cancel CLIENT_ID SEQUENCE
 ```
 
-- `renew` renews only when the certificate is due. `--force` renews now. A host allows one forced renewal per certificate per 24 hours.
-- `set-profile` selects one of the challenge profiles the host reported. Profiles and their credentials are defined on the host.
+- `renew` renews only when the certificate is due. `--force` renews now. A host allows one forced renewal per renewal ID per 24 hours.
+- For reporters advertising `challenge-profile`, use `command set-profile CLIENT_ID RENEWAL_ID PROFILE` to select a reported profile. Profiles and credentials stay on the host.
 - A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720.
 - The collector refuses a command for a capability, renewal or profile the host has not reported.
-- A client can have 16 open commands.
+- A client can have 16 open commands. Expired commands leave the open list and release capacity even while the host is offline.
 
 `show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. A cancelled command that was already delivered may still run. The host's result then replaces the cancelled status.
 
 ## Install a certificate from another CA
 
-The private key is created on the host and never leaves it.
+This procedure requires the `certificate` capability. FastACME 2.6 does not advertise it. The private key is created on the host and never leaves it.
 
 1. Ask the host for a signing request. Wait until `show` reports `signing request pending`.
 
@@ -80,9 +81,9 @@ The collector checks that the leaf is valid now and matches the pending request.
 
 ## Timing and logs
 
-A command is delivered at the host's next request. The delay equals the host's poll interval.
+A command is eligible for delivery at the next successful managed request. Offline hosts, retries, fallback and queue size can increase the delay.
 
-`serve` writes one line to standard error for each accepted or rejected request, each delivered command and each result. The systemd journal keeps these lines. At most 120 lines per minute are written.
+`serve` logs accepted snapshots, command deliveries, results and selected rejections. Successful idle polls are quiet. Check the last contact time for liveness. After 120 entries per minute, further entries are suppressed and counted. Limit journal access and retention because these entries include client IDs and outcome reasons.
 
 ```sh
 journalctl -u fastacme-collector.service --since today

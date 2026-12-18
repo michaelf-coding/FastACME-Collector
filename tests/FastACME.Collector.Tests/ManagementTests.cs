@@ -117,6 +117,27 @@ internal static class ManagementTests
         var first = Body(Submit(store, signer, Request("report", capabilities: ["renew"])));
         Check(first is { Status: "ok", Commands.Length: 0 } && store.Rows().Count == 2 &&
             store.Status().Contains("managed (renew)"), "first managed report");
+
+        // A v1 report can follow a v2 request within the same tick of the collector clock.
+        var fallback = V1(id, now.AddSeconds(++tick), []);
+        Check(store.Accept(id, signer.ExportSubjectPublicKeyInfo(), Sign(signer, fallback), fallback),
+            "version 1 fallback");
+        var status = store.Status();
+        Check(!status.Contains("managed (") && status.Contains($"last v2 contact {now:O}") &&
+            status.Contains("capabilities unconfirmed"), "fallback leaves historical capabilities only");
+        clock.UtcNow = now.AddSeconds(1);
+        fallback = V1(id, now.AddSeconds(++tick), []);
+        Check(store.Accept(id, signer.ExportSubjectPublicKeyInfo(), Sign(signer, fallback), fallback),
+            "second version 1 report");
+        var history = new CollectorStore(data, clock).Describe(id);
+        Check(history.Contains($"Last contact: {clock.UtcNow:O}") && history.Contains($"Last v2 contact: {now:O}") &&
+            history.Contains("Capabilities: unconfirmed after v1 report (last v2: renew)"),
+            "latest report and latest management contact survive restart");
+        Check(Submit(store, signer, Request(capabilities: [])) != null &&
+            store.Describe(id).Contains("Capabilities: none") && !store.Status().Contains("managed (") &&
+            !store.Status().Contains("unconfirmed"), "v2 poll clears previous capabilities");
+        Check(Submit(store, signer, Request("report", capabilities: ["renew"])) != null &&
+            store.Status().Contains("managed (renew)"), "v2 report confirms capabilities again");
         var seen = store.Rows()[0].LastUpdated;
         clock.UtcNow = clock.UtcNow.AddMinutes(1);
         Check(Submit(store, signer, Request()) != null && store.Rows().Count == 2 &&
@@ -259,6 +280,29 @@ internal static class ManagementTests
         var batch = Body(limited).Commands.Select(c => Decode(Base64Url.DecodeFromChars(c.Payload)).Sequence).ToArray();
         Check(limited.Body.Length <= ReportFrame.MaxReply - 81 && batch.Length is > 1 and < 16 &&
             batch.SequenceEqual(batch.Order()) && batch[0] == install.Sequence, "reply size limit");
+
+        // All 16 slots are occupied until the exact expiry time, even if the host goes offline.
+        clock.UtcNow = install.ExpiresAt.AddTicks(-1);
+        Check(store.OpenCommands().Contains($"#{install.Sequence}  ") &&
+            store.OpenCommands().Contains($"#{install.Sequence + 15}  "), "open just before expiry");
+        clock.UtcNow = install.ExpiresAt;
+        Check(store.OpenCommands().Trim() == "No open commands." &&
+            store.Describe(id).Contains($"#{install.Sequence}  installCertificate  renewal-a  {install.Detail}  expired"),
+            "expired commands leave the open list without a poll");
+        Check(!store.CancelCommand(id, install.Sequence, out delivered) && delivered, "expired commands stay closed");
+        var replacement = store.QueueCommand(id, "renew", "renewal-a", Passphrase);
+        Check(replacement.Sequence == install.Sequence + 16 && store.OpenCommands().Contains($"#{replacement.Sequence}  "),
+            "expiry frees capacity without a poll");
+        clock.UtcNow = replacement.ExpiresAt;
+        var current = store.QueueCommand(id, "renew", "renewal-b", Passphrase);
+        var lines = store.Describe(id).Split(Environment.NewLine).Where(line => line.StartsWith("  #")).ToArray();
+        Check(lines.Length == 33 && lines[0].StartsWith("  #42  ") && lines[^1].StartsWith($"  #{current.Sequence}  "),
+            "offline queue retains the last 32 finished commands and all open commands");
+        var afterExpiry = Body(Submit(store, signer, Request(last: install.Sequence,
+            results: [new(install.Sequence, "applied")])));
+        Check(Decode(Base64Url.DecodeFromChars(afterExpiry.Commands.Single().Payload)).Sequence == current.Sequence &&
+            store.Describe(id).Contains($"#{install.Sequence}  installCertificate  renewal-a  {install.Detail}  applied"),
+            "late result replaces expiry and only open commands are delivered");
 
         store.Revoke(id);
         Check(Directory.GetFiles(Path.Combine(data, "state"), "commands-*.json").Length == 0, "revocation removes the queue");
@@ -416,7 +460,7 @@ internal static class ManagementTests
         Check((await Execute(null, "csr", id, "renewal-a")).Output.ReplaceLineEndings() == csr.Trim().ReplaceLineEndings(),
             "child signing request");
         Check((await Execute(null, "command", "cancel", id, "2")).Output == "Command cancelled." &&
-            (await Execute(null, "command", "cancel", id, "2")).Output == "The command already has a result.",
+            (await Execute(null, "command", "cancel", id, "2")).Output == "The command is already closed.",
             "child cancel");
         var sent = Body(Submit(store, signer, new(2, "poll", id, now.AddSeconds(1), Nonce(), "2.6.0",
             Point(replyKey), 0, ["renew", "certificate"])));

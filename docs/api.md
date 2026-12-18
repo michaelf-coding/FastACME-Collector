@@ -77,7 +77,7 @@ A successful GET returns a JSON array. `lastUpdated` is the collector's receipt 
     "lastUpdated": "2027-02-15T08:30:00+00:00",
     "certificateType": "RSA 2048",
     "challengeType": "dns-01",
-    "fastAcmeVersion": "2.5.0"
+    "fastAcmeVersion": "2.6.1"
   }
 ]
 ```

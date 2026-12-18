@@ -49,7 +49,7 @@ API readers that trust the exact server certificate fail from the moment it chan
 ./FastACME.Collector renew-cert --activate
 ```
 
-A staged certificate is stored next to the active one and is not served. Readers can trust both files during the transition. `import-cert --stage` works the same way. A later `renew-cert` or `import-cert` without `--stage` discards a staged certificate.
+A staged certificate is stored next to the active one and is not served. Readers can trust both files during the transition. Activation rechecks the key and certificate chain, including current validity, before replacing the active identity. A failed validation preserves both files. `import-cert --stage` works the same way. A later `renew-cert` or `import-cert` without `--stage` discards a staged certificate.
 
 ## Certificate from a certificate authority
 

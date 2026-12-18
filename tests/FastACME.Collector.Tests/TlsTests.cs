@@ -18,6 +18,7 @@ internal static class TlsTests
     public static async Task Run(string directory)
     {
         Arguments(directory);
+        Activation(Path.Combine(directory, "activation"));
         await AuthMode(Path.Combine(directory, "auth"));
         await Renewal(Path.Combine(directory, "renewal"));
         await Import(Path.Combine(directory, "import"));
@@ -98,6 +99,70 @@ internal static class TlsTests
         await app.StopAsync();
     }
 
+    private static void Activation(string directory)
+    {
+        var clock = new TestClock { UtcNow = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()) };
+        var now = clock.UtcNow;
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(51877, days: 90);
+        string active = Path.Combine(directory, "state", "dashboard.pfx");
+        string staged = Path.Combine(directory, "state", "dashboard-next.pfx");
+        byte[] original = File.ReadAllBytes(active);
+        using var first = store.LoadCertificate();
+        void Refuse(string name)
+        {
+            byte[] replacement = File.ReadAllBytes(staged);
+            Reject(() => store.ActivateCertificate(), name);
+            using var current = store.LoadCertificate();
+            Check(Print(current) == Print(first) && File.ReadAllBytes(active).SequenceEqual(original) &&
+                File.ReadAllBytes(staged).SequenceEqual(replacement), name + " preserves both identities");
+        }
+
+        store.RenewCertificate(30, null, stage: true);
+        clock.UtcNow = now.AddDays(31);
+        Refuse("staged certificate expired before activation");
+
+        clock.UtcNow = now;
+        using var issuerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string issuerName = $"CN=Test CA {Guid.NewGuid():N}";
+        using var issuer = Issue(issuerName, issuerKey, issuerName, issuerKey, now, authority: true, to: 30);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var leaf = Issue("CN=localhost", key, issuerName, issuerKey, now, false, ["localhost"], to: 90);
+        store.ImportCertificate(leaf.ExportCertificatePem() + "\n" + issuer.ExportCertificatePem(),
+            key.ExportPkcs8PrivateKeyPem(), null, null, stage: true);
+        clock.UtcNow = now.AddDays(31);
+        Refuse("staged issuer expired before activation");
+        File.WriteAllBytes(staged, leaf.Export(X509ContentType.Pfx));
+        Refuse("staged identity without a private key");
+        File.WriteAllBytes(staged, [1, 2, 3]);
+        Refuse("unreadable staged identity");
+
+        store.RenewCertificate(1, null, stage: true);
+        if (OperatingSystem.IsWindows())
+        {
+            // Allow reading and validation but block removing the staging file.
+            using var held = File.OpenRead(staged);
+            Refuse("locked staged identity");
+        }
+        else
+        {
+            var mode = File.GetUnixFileMode(staged);
+            File.SetUnixFileMode(staged, mode | UnixFileMode.GroupRead);
+            Refuse("non-private staged identity");
+            File.SetUnixFileMode(staged, mode);
+        }
+        store.ActivateCertificate();
+        using var oneDay = store.LoadCertificate();
+        Check(oneDay.NotBefore.ToUniversalTime() <= clock.UtcNow.UtcDateTime &&
+            oneDay.NotAfter.ToUniversalTime() == clock.UtcNow.AddDays(1).UtcDateTime,
+            "one-day renewal is valid for a full day");
+        store.RenewCertificate(CollectorStore.MaxDays, null, stage: false);
+        using var longest = store.LoadCertificate();
+        Check(longest.NotAfter.ToUniversalTime() == clock.UtcNow.AddDays(CollectorStore.MaxDays).UtcDateTime &&
+            longest.NotAfter.ToUniversalTime() - longest.NotBefore.ToUniversalTime() <= TimeSpan.FromDays(CollectorStore.MaxDays),
+            "maximum renewal stays within the certificate validity limit");
+    }
+
     private static async Task Renewal(string directory)
     {
         var clock = new TestClock();
@@ -132,7 +197,8 @@ internal static class TlsTests
         using var second = store.LoadCertificate();
         Check(Print(second) != Print(first) && status.Contains(Print(second)) &&
             Names(second).SequenceEqual(Names(first)) &&
-            Math.Abs((second.NotAfter.ToUniversalTime() - clock.UtcNow.UtcDateTime).TotalDays - 89) < 1, "renewal keeps names");
+            Math.Abs((second.NotAfter.ToUniversalTime() - clock.UtcNow.AddDays(90).UtcDateTime).TotalSeconds) < 1,
+            "renewal keeps names and requested lifetime");
         Check(store.IssueKey().Split('.')[1] == pairing.Split('.')[1] && store.GetKey(id)!.SequenceEqual(secret),
             "renewal leaves pairings and the reporting key");
         await Task.Delay(1100);
@@ -185,13 +251,18 @@ internal static class TlsTests
         using var secondKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        using var root = Issue("CN=Test root", rootKey, "CN=Test root", rootKey, now, authority: true);
-        using var first = Issue("CN=Test issuer 1", firstKey, "CN=Test root", rootKey, now, authority: true);
-        using var second = Issue("CN=Test issuer 2", secondKey, "CN=Test issuer 1", firstKey, now, authority: true);
+        // Isolate the generated chain from intermediates cached by earlier test runs.
+        string run = Guid.NewGuid().ToString("N");
+        string rootName = $"CN=Test root {run}";
+        string firstName = $"CN=Test issuer 1 {run}";
+        string secondName = $"CN=Test issuer 2 {run}";
+        using var root = Issue(rootName, rootKey, rootName, rootKey, now, authority: true);
+        using var first = Issue(firstName, firstKey, rootName, rootKey, now, authority: true);
+        using var second = Issue(secondName, secondKey, firstName, firstKey, now, authority: true);
         string[] names = ["collector.example", "localhost"];
         X509Certificate2 Leaf(AsymmetricAlgorithm key, string[]? hosts = null, int from = -1, int to = 90,
             bool authority = false, string? usage = ServerUsage, HashAlgorithmName? hash = null) =>
-            Issue("CN=collector.example", key, "CN=Test issuer 2", secondKey, now, authority, hosts ?? names, from, to, usage, hash);
+            Issue("CN=collector.example", key, secondName, secondKey, now, authority, hosts ?? names, from, to, usage, hash);
         string Pem(params X509Certificate2[] chain) => string.Concat(chain.Select(c => c.ExportCertificatePem() + "\n"));
         string Import(string chain, AsymmetricAlgorithm? key, bool stage = false) =>
             store.ImportCertificate(chain, key?.ExportPkcs8PrivateKeyPem(), null, null, stage);
@@ -213,12 +284,12 @@ internal static class TlsTests
         Refuse("missing link", Pem(leaf, first), leafKey);
         using (var unrelatedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256))
         using (var unrelated = Issue("CN=Unrelated", unrelatedKey, "CN=Unrelated", unrelatedKey, now, authority: true))
-        using (var forged = Issue("CN=Test issuer 2", unrelatedKey, "CN=Test issuer 1", unrelatedKey, now, authority: true))
+        using (var forged = Issue(secondName, unrelatedKey, firstName, unrelatedKey, now, authority: true))
         {
             Refuse("unrelated certificate", Pem(leaf, second, unrelated), leafKey);
             Refuse("issuer with the right name and the wrong key", Pem(leaf, forged), leafKey);
         }
-        using (var expiredIssuer = Issue("CN=Test issuer 2", secondKey, "CN=Test issuer 1", firstKey, now, authority: true, to: -2, from: -30))
+        using (var expiredIssuer = Issue(secondName, secondKey, firstName, firstKey, now, authority: true, to: -2, from: -30))
             Refuse("expired issuer", Pem(leaf, expiredIssuer, first), leafKey);
         Refuse("more than eight certificates", Pem(leaf, second, first, root, root, root, root, root, root), leafKey);
         using (var expired = Leaf(leafKey, from: -30, to: -1))
@@ -251,7 +322,7 @@ internal static class TlsTests
         int port = new Uri(app.Urls.Single()).Port;
         string status = Import(chain, leafKey);
         Check(status.Contains(Print(leaf)) && status.Contains("names: collector.example, localhost") &&
-            status.Contains("issuer: CN=Test issuer 2") && !status.Contains("Warning"), "PEM import");
+            status.Contains($"issuer: {secondName}") && !status.Contains("Warning"), "PEM import");
         Check(store.CertificateChainPem().ReplaceLineEndings("\n").TrimEnd() == chain.TrimEnd(), "chain exported in order");
         await Task.Delay(1100);
         var served = await Served(port);
@@ -316,7 +387,7 @@ internal static class TlsTests
         requestKey.ImportSubjectPublicKeyInfo(request.PublicKey.ExportSubjectPublicKeyInfo(), out _);
         Reject(() => store.ImportCertificate(chain, null, null, null, false), "certificate for another key");
         Check(store.Status().Contains("signing request is pending"), "rejected import keeps the pending key");
-        using var signed = Issue("CN=collector.example", requestKey, "CN=Test issuer 2", secondKey, now, false, names);
+        using var signed = Issue("CN=collector.example", requestKey, secondName, secondKey, now, false, names);
         status = store.ImportCertificate(Pem(signed, second, first), null, null, null, false);
         Check(status.Contains(Print(signed)) && !status.Contains("pending") &&
             !File.Exists(Path.Combine(directory, "state", "dashboard-pending.key")), "signing request completed");
@@ -372,20 +443,21 @@ internal static class TlsTests
         using (var staged = X509Certificate2.CreateFromPem(exported))
             Check(result.Output.Contains("Staged certificate SHA256: " + Print(staged)), "CLI staged export");
         result = await Execute(null, "renew-cert", "--activate");
-        Check(result.Code == 0 && !result.Output.Contains("Staged certificate") && result.Output.Contains("(58 days)"),
-            "CLI activation"); // Validity of 60 days starts one day in the past.
+        Check(result.Code == 0 && !result.Output.Contains("Staged certificate") && result.Output.Contains("(59 days)"),
+            "CLI activation");
         Check((await Execute(null, "renew-cert", "--activate")).Code == 1, "CLI activation without a staged certificate");
 
         var now = DateTimeOffset.UtcNow;
         using var issuerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        using var issuer = Issue("CN=Test issuer", issuerKey, "CN=Test issuer", issuerKey, now, authority: true);
+        string issuerName = $"CN=Test issuer {Guid.NewGuid():N}";
+        using var issuer = Issue(issuerName, issuerKey, issuerName, issuerKey, now, authority: true);
         string[] names = ["collector.example", "localhost"];
         result = await Execute(null, "new-csr", "--name", "collector.example", "--name", "localhost");
         Check(result.Code == 0 && result.Output.StartsWith("-----BEGIN CERTIFICATE REQUEST-----"), "CLI signing request");
         var request = CertificateRequest.LoadSigningRequestPem(result.Output, HashAlgorithmName.SHA256);
         using var requestKey = ECDsa.Create();
         requestKey.ImportSubjectPublicKeyInfo(request.PublicKey.ExportSubjectPublicKeyInfo(), out _);
-        using var signed = Issue("CN=collector.example", requestKey, "CN=Test issuer", issuerKey, now, false, names);
+        using var signed = Issue("CN=collector.example", requestKey, issuerName, issuerKey, now, false, names);
         string files = Directory.CreateDirectory(Path.Combine(directory, "files")).FullName;
         string chain = Path.Combine(files, "chain.pem");
         File.WriteAllText(chain, signed.ExportCertificatePem() + "\n" + issuer.ExportCertificatePem() + "\n");
@@ -397,7 +469,7 @@ internal static class TlsTests
 
         // Key on standard input, through a link as ACME clients publish files.
         using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        using var leaf = Issue("CN=collector.example", leafKey, "CN=Test issuer", issuerKey, now, false, names);
+        using var leaf = Issue("CN=collector.example", leafKey, issuerName, issuerKey, now, false, names);
         File.WriteAllText(chain, leaf.ExportCertificatePem() + "\n" + issuer.ExportCertificatePem() + "\n");
         string link = chain;
         if (!OperatingSystem.IsWindows())
@@ -411,7 +483,7 @@ internal static class TlsTests
 
         // Password-protected PKCS#12 with the password on standard input.
         using var pfxKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        using var pfxLeaf = Issue("CN=collector.example", pfxKey, "CN=Test issuer", issuerKey, now, false, names);
+        using var pfxLeaf = Issue("CN=collector.example", pfxKey, issuerName, issuerKey, now, false, names);
         using var pfxIdentity = pfxLeaf.CopyWithPrivateKey(pfxKey);
         string pfx = Path.Combine(files, "identity.pfx");
         File.WriteAllBytes(pfx, new X509Certificate2Collection { issuer, pfxIdentity }.Export(X509ContentType.Pfx, "pfx password")!);

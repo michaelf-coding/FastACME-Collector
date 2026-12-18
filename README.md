@@ -1,10 +1,10 @@
 # FastACME Collector
 
-**Version 1.1.0** · [Apache 2.0](LICENSE)
+**Version 1.1.1** · [Apache 2.0](LICENSE)
 
 FastACME Collector gathers certificate status from [FastACME](https://github.com/michaelf-coding/FastACME) hosts and shows every certificate in one dashboard. Each host runs a FastACME reporter that sends signed, encrypted snapshots over UDP. The collector never connects to managed hosts and never probes their websites.
 
-A host can also allow the collector to request renewals and other management actions. Management is off by default, is enabled per capability on each host, and uses commands signed with a passphrase-protected key. Collector and FastACME ship independently.
+FastACME 2.6 hosts can opt in to signed renewal requests. Management is off by default. The administrator pins a management key on each participating host. Collector and FastACME ship independently.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
@@ -15,7 +15,7 @@ A host can also allow the collector to request renewals and other management act
 
 - **Certificate dashboard.** One HTTPS page lists every reported certificate with its expiry, receipt time, key type, challenge type and FastACME version. It sorts by expiry, marks expired certificates and those expiring within one month, follows the system light or dark theme and refreshes every 60 seconds.
 - **Reporter-initiated protocol.** Hosts pair with a single-use key and send authenticated UDP reports. The collector never opens a connection to a host.
-- **Host management.** Hosts that opt in accept signed commands to renew a certificate, select a challenge profile or install a certificate from another CA. Commands travel only in replies to requests that the host sends.
+- **Host management.** A signed renewal request travels only in a reply to a request from the host. Each host controls which actions it accepts.
 - **Read-only REST API.** An optional, separate HTTPS listener serves the same data to readers that present a trusted client certificate.
 - **Dashboard access control.** Loopback-only access by default, or HTTP Basic authentication for every request.
 - **TLS certificate management.** Renew the self-signed certificate, stage a replacement or install a certificate from a certificate authority. Running processes load the change within one second.
@@ -89,12 +89,12 @@ Create the management key once, then enable management on each host with the key
 ```text
 $ ./FastACME.Collector show sE3yhqqGwYevoCTRt0TN6Q
 Client: sE3yhqqGwYevoCTRt0TN6Q
-FastACME version: 2.5.0
+FastACME version: 2.6.1
 Last report: 2026-12-18T07:10:21.6983513+00:00
 Last contact: 2026-12-18T07:10:21.6983513+00:00
 Capabilities: renew
 Challenge profiles: none
-Last executed command: 1
+Last consumed sequence: 1
 Certificates:
   www.example.com  expires 2027-02-27T04:12:00.0000000+00:00  http-01  renewal www-example-com
   shop.example.com  expires 2027-03-17T09:47:00.0000000+00:00  http-01  renewal shop-example-com
@@ -104,9 +104,11 @@ Commands:
   #2  renew  static-example-com  forced  queued, expires 2026-12-20T07:19:21.0000000+00:00
 ```
 
+FastACME 2.6 supports `renew` only. The profile, signing request and certificate installation commands below require a reporter that explicitly advertises the corresponding capability.
+
 | Command | Capability | Effect on the host |
 | --- | --- | --- |
-| `command renew CLIENT_ID RENEWAL_ID [--force]` | `renew` | Renews when due, or now with `--force`. One forced renewal per certificate per 24 hours. |
+| `command renew CLIENT_ID RENEWAL_ID [--force]` | `renew` | Renews when due, or now with `--force`. One forced renewal per renewal ID per 24 hours. |
 | `command set-profile CLIENT_ID RENEWAL_ID PROFILE` | `challenge-profile` | Selects a challenge profile that the host defines. |
 | `command request-csr CLIENT_ID RENEWAL_ID` | `certificate` | Asks the host to create a key and a signing request. Read it with `csr`. |
 | `command install-certificate CLIENT_ID RENEWAL_ID --cert FILE` | `certificate` | Installs a CA-signed chain for the pending request. The private key never leaves the host. |

@@ -222,7 +222,7 @@ internal static class Program
                 return;
             case "cancel":
                 bool cancelled = store.CancelCommand(options.Id!, ulong.Parse(arguments[0]), out bool delivered);
-                Console.WriteLine(!cancelled ? "The command already has a result."
+                Console.WriteLine(!cancelled ? "The command is already closed."
                     : delivered ? "Command cancelled. It was already sent and the host may still run it."
                     : "Command cancelled.");
                 return;

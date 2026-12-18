@@ -24,7 +24,15 @@ internal sealed record QueuedCommand(ulong Sequence, string Action, string Renew
 // create them.
 internal sealed partial class CollectorStore
 {
-    private sealed record CommandQueue(ulong NextSequence, QueuedCommand[] Commands);
+    private sealed record CommandQueue(ulong NextSequence, QueuedCommand[] Commands)
+    {
+        // Evaluate expiry even when a client is offline. Readers need no write lock.
+        public CommandQueue CloseExpired(DateTimeOffset now) => this with
+        {
+            Commands = Commands.Select(c => c.Outcome == null && c.ExpiresAt <= now
+                ? c with { Outcome = new("expired", null, null, now) } : c).ToArray()
+        };
+    }
 
     private const string ManagementKeyFile = "management.key";
     private const string ManagementPublicFile = "management.pub";
@@ -90,6 +98,8 @@ internal sealed partial class CollectorStore
             throw new CollectorException("Unknown client ID.");
         if (client.Managed is not { } managed)
             throw new CollectorException("This client has not enabled management.");
+        if (!client.LastContactWasV2())
+            throw new CollectorException("Capabilities are unconfirmed after a v1 report. Wait for a v2 report.");
         string capability = Protocol.Capability(action);
         if (!managed.Capabilities.Contains(capability))
             throw new CollectorException($"This client has not enabled the {capability} capability.");
@@ -117,7 +127,7 @@ internal sealed partial class CollectorStore
         if (action != "setChallengeProfile") profile = null;
         if (action != "installCertificate") certificateChain = null;
 
-        var queue = ReadQueue(id);
+        var queue = ReadQueue(id).CloseExpired(now);
         if (queue.Commands.Count(c => c.Outcome == null) >= MaxOpenCommands)
             throw new CollectorException("Too many open commands for this client. Cancel one or wait for results.");
         ulong sequence = Math.Max(Math.Max(queue.NextSequence, managed.LastSequence + 1), 1);
@@ -133,12 +143,13 @@ internal sealed partial class CollectorStore
         return queued;
     }
 
-    // Returns false when the command already has a result.
+    // Returns false when the command is already closed.
     public bool CancelCommand(string id, ulong sequence, out bool delivered)
     {
         ReadIdentity();
         using var guard = files.Lock();
-        var queue = ReadQueue(id);
+        var now = time.GetUtcNow();
+        var queue = ReadQueue(id).CloseExpired(now);
         var command = queue.Commands.FirstOrDefault(c => c.Sequence == sequence) ??
             throw new CollectorException("Unknown command for this client.");
         delivered = command.Deliveries > 0;
@@ -147,7 +158,7 @@ internal sealed partial class CollectorStore
         WriteQueue(id, queue with
         {
             Commands = queue.Commands.Select(c => c.Sequence == sequence
-                ? c with { Outcome = new("cancelled", null, null, time.GetUtcNow()) } : c).ToArray()
+                ? c with { Outcome = new("cancelled", null, null, now) } : c).ToArray()
         });
         return true;
     }
@@ -172,18 +183,23 @@ internal sealed partial class CollectorStore
         var text = new StringBuilder().AppendLine($"Client: {client.Id}");
         if (client.Snapshot is not { } snapshot)
             return text.AppendLine("Pairing is pending.").ToString();
+        bool current = client.LastContactWasV2();
         text.AppendLine($"FastACME version: {snapshot.FastAcmeVersion}")
-            .AppendLine($"Last report: {client.ReceivedAt:O}");
+            .AppendLine($"Last report: {client.ReceivedAt:O}")
+            .AppendLine($"Last contact: {(current ? client.Managed?.SeenAt : client.ReceivedAt):O}");
         if (client.Managed is { } managed)
         {
-            text.AppendLine($"Last contact: {managed.SeenAt:O}")
-                .AppendLine($"Capabilities: {List(managed.Capabilities)}")
+            string capabilities = List(managed.Capabilities);
+            if (!current)
+                capabilities = $"unconfirmed after v1 report (last v2: {capabilities})";
+            text.AppendLine($"Last v2 contact: {managed.SeenAt:O}")
+                .AppendLine($"Capabilities: {capabilities}")
                 .AppendLine($"Challenge profiles: {List(managed.ChallengeProfiles)}")
-                .AppendLine($"Last executed command: {managed.LastSequence}");
+                .AppendLine($"Last consumed sequence: {managed.LastSequence}");
         }
         else
         {
-            text.AppendLine("Management: not enabled on the host");
+            text.AppendLine("Management: no v2 request received");
         }
         text.AppendLine("Certificates:");
         foreach (var row in snapshot.Certificates)
@@ -195,12 +211,12 @@ internal sealed partial class CollectorStore
                 text.Append("  signing request pending");
             text.AppendLine();
         }
-        var queue = ReadQueue(id);
+        var queue = ReadQueue(id).CloseExpired(time.GetUtcNow());
         if (queue.Commands.Length > 0)
         {
             text.AppendLine("Commands:");
             foreach (var command in queue.Commands.OrderBy(c => c.Sequence))
-                text.AppendLine("  " + Describe(command, time.GetUtcNow()));
+                text.AppendLine("  " + Describe(command));
         }
         return text.ToString();
     }
@@ -212,17 +228,16 @@ internal sealed partial class CollectorStore
         var text = new StringBuilder();
         var now = time.GetUtcNow();
         foreach (var name in files.ClientFiles().Order(StringComparer.Ordinal))
-            foreach (var command in ReadQueue(ClientId(name)).Commands.Where(c => c.Outcome == null))
-                text.AppendLine($"{ClientId(name)}  {Describe(command, now)}");
+            foreach (var command in ReadQueue(ClientId(name)).CloseExpired(now).Commands.Where(c => c.Outcome == null))
+                text.AppendLine($"{ClientId(name)}  {Describe(command)}");
         return text.Length == 0 ? "No open commands." + Environment.NewLine : text.ToString();
     }
 
-    internal static string Describe(QueuedCommand command, DateTimeOffset now)
+    private static string Describe(QueuedCommand command)
     {
         string status = command.Outcome is { } outcome
             ? outcome.Status + (outcome.Reason == null ? "" : $" ({outcome.Reason})") +
               (outcome.Message == null ? "" : $": {outcome.Message}")
-            : command.ExpiresAt <= now ? "expired"
             : command.Deliveries == 0 ? $"queued, expires {command.ExpiresAt:O}"
             : $"delivered {command.Deliveries} times, expires {command.ExpiresAt:O}";
         return $"#{command.Sequence}  {command.Action}  {command.RenewalId}" +
@@ -258,7 +273,7 @@ internal sealed partial class CollectorStore
         }
 
         var queue = ReadQueue(id);
-        var commands = Settle(id, queue.Commands, report, now, out var deliver);
+        var commands = Settle(id, queue.CloseExpired(now).Commands, report, now, out var deliver);
         if (!commands.SequenceEqual(queue.Commands))
             WriteQueue(id, queue with { Commands = commands });
         Save(client! with
@@ -307,10 +322,6 @@ internal sealed partial class CollectorStore
             {
                 current = current with { Outcome = new("lost", "no result reported", null, now) };
             }
-            else if (current.Outcome == null && current.ExpiresAt <= now)
-            {
-                current = current with { Outcome = new("expired", null, null, now) };
-            }
             else if (current.Outcome == null && !full)
             {
                 // Base64url text, two property names and JSON punctuation per command.
@@ -330,9 +341,7 @@ internal sealed partial class CollectorStore
             updated.Add(current);
         }
 
-        var finished = updated.Where(c => c.Outcome != null).OrderByDescending(c => c.Sequence)
-            .Take(FinishedHistory).Select(c => c.Sequence).ToHashSet();
-        return updated.Where(c => c.Outcome == null || finished.Contains(c.Sequence)).ToArray();
+        return updated.ToArray();
     }
 
     // Returns the chain as normalized PEM after checking it against the host's signing request.
@@ -402,6 +411,12 @@ internal sealed partial class CollectorStore
         throw new CollectorException("Invalid command queue. Restore it from backup or revoke the client.");
     }
 
-    private void WriteQueue(string id, CommandQueue queue) =>
-        files.Write(QueueName(id), JsonSerializer.SerializeToUtf8Bytes(queue));
+    // Bound history on every write, including repeated enqueues while the host is offline.
+    private void WriteQueue(string id, CommandQueue queue)
+    {
+        var finished = queue.Commands.Where(c => c.Outcome != null).OrderByDescending(c => c.Sequence)
+            .Take(FinishedHistory).Select(c => c.Sequence).ToHashSet();
+        var retained = queue.Commands.Where(c => c.Outcome == null || finished.Contains(c.Sequence)).ToArray();
+        files.Write(QueueName(id), JsonSerializer.SerializeToUtf8Bytes(queue with { Commands = retained }));
+    }
 }

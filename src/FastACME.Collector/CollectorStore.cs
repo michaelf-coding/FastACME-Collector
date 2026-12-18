@@ -14,16 +14,19 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private sealed record Identity(int Port, byte[] ServerPkcs8);
     private sealed record Access(byte[] Secret, DateTimeOffset? PendingUntil);
 
-    // Watermark is the timestamp of the latest accepted poll. Managed is present once a
-    // client has sent a version 2 request.
+    // Watermark is the signed timestamp of the latest accepted v2 report or poll.
     private sealed record Client(string Id, Access Access, byte[]? PublicKey, Report? Snapshot,
-        DateTimeOffset? ReceivedAt, string[] Nonces, DateTimeOffset? Watermark = null, Managed? Managed = null);
+        DateTimeOffset? ReceivedAt, string[] Nonces, DateTimeOffset? Watermark = null, Managed? Managed = null)
+    {
+        // Accepted timestamps strictly increase, even when local receipt times coincide.
+        public bool LastContactWasV2() => Managed != null && Watermark >= Snapshot?.ReportedAt;
+    }
 
     private readonly StateFiles files = new(data);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly object cacheLock = new();
 
-    // Receives one line per accepted or rejected request and per command event.
+    // Idle polls are quiet. Reports, rejections and command events are logged.
     public Action<string>? Log { get; set; }
     private Dictionary<string, Access> keys = new();
     private long nextRefresh;
@@ -117,9 +120,15 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             }
             var status = client.Access.PendingUntil is { } until
                 ? (until <= time.GetUtcNow() ? "expired" : $"pending until {until:O}")
-                : $"paired, {client.Snapshot!.Certificates.Length} certificates, last updated {client.ReceivedAt:O}" +
-                  (client.Managed is { Capabilities.Length: > 0 } managed
-                      ? $", managed ({string.Join(", ", managed.Capabilities)})" : "");
+                : $"paired, {client.Snapshot!.Certificates.Length} certificates, last updated {client.ReceivedAt:O}";
+            if (client.Managed is { } managed)
+            {
+                status += $", last v2 contact {managed.SeenAt:O}";
+                if (!client.LastContactWasV2())
+                    status += ", capabilities unconfirmed after v1 report";
+                else if (managed.Capabilities.Length > 0)
+                    status += $", managed ({List(managed.Capabilities)})";
+            }
             text.AppendLine($"{client.Id}  {status}");
         }
         return text.ToString();

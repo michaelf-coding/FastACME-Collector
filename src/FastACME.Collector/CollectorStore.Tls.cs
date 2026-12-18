@@ -87,7 +87,10 @@ internal sealed partial class CollectorStore
         var ordered = new X509Certificate2Collection();
         foreach (var certificate in loaded.Where(c => c.HasPrivateKey).Take(1)) ordered.Add(certificate);
         if (ordered.Count != 1)
+        {
+            foreach (var certificate in loaded) certificate.Dispose();
             throw new CryptographicException("The TLS identity has no private key.");
+        }
         foreach (var certificate in loaded)
             if (!ReferenceEquals(certificate, ordered[0])) ordered.Add(certificate);
         return ordered;
@@ -110,11 +113,13 @@ internal sealed partial class CollectorStore
     }
 
     // Fingerprint, expiry and names of the active certificate, and of a staged one if present.
-    public string CertificateStatus()
+    public string CertificateStatus() => CertificateStatus(files.Read(CertificateFile), includeStaged: true);
+
+    private string CertificateStatus(byte[] active, bool includeStaged)
     {
         var text = new StringBuilder();
-        Append(text, "Dashboard certificate", files.Read(CertificateFile));
-        if (files.Exists(NextCertificateFile))
+        Append(text, "Dashboard certificate", active);
+        if (includeStaged && files.Exists(NextCertificateFile))
             Append(text, "Staged certificate", files.Read(NextCertificateFile));
         if (files.Exists(PendingKeyFile))
             text.AppendLine("A signing request is pending. Install its certificate with import-cert --cert FILE.");
@@ -174,9 +179,20 @@ internal sealed partial class CollectorStore
         using var guard = files.Lock();
         if (!files.Exists(NextCertificateFile))
             throw new CollectorException("No staged certificate. Use --stage first.");
-        files.Write(CertificateFile, files.Read(NextCertificateFile));
-        files.Delete(NextCertificateFile);
-        return CertificateStatus();
+        byte[] staged = files.Read(NextCertificateFile);
+        string status;
+        try
+        {
+            string? warning = CheckIdentity(staged, time.GetUtcNow());
+            status = CertificateStatus(staged, includeStaged: false) +
+                (warning == null ? "" : warning + Environment.NewLine);
+        }
+        catch (Exception e) when (e is CryptographicException or ArgumentException)
+        {
+            throw new CollectorException("The staged certificate or private key could not be read.");
+        }
+        files.Replace(NextCertificateFile, CertificateFile);
+        return status;
     }
 
     private static byte[] SelfSigned(DateTimeOffset now, int days, string[] names)
@@ -192,7 +208,9 @@ internal sealed partial class CollectorStore
             new(ServerAuthentication)
         }, false));
         request.CertificateExtensions.Add(AlternativeNames(["localhost", "127.0.0.1", "::1", .. names]).Build());
-        using var certificate = request.CreateSelfSigned(now.AddDays(-1), now.AddDays(days - 1));
+        // Allow for clock skew where the total validity can still fit within MaxDays.
+        var start = days == MaxDays ? now : now - Protocol.ClockSkew;
+        using var certificate = request.CreateSelfSigned(start, now.AddDays(days));
         return certificate.Export(X509ContentType.Pfx);
     }
 
@@ -275,7 +293,7 @@ internal sealed partial class CollectorStore
 
             string? warning = Validate(candidate, now);
             byte[] identity = candidate.Export(X509ContentType.Pfx)!;
-            Handshake(identity);
+            CheckIdentity(identity);
             files.Write(stage ? NextCertificateFile : CertificateFile, identity);
             if (!stage) files.Delete(NextCertificateFile);
             if (pending) files.Delete(PendingKeyFile);
@@ -337,8 +355,9 @@ internal sealed partial class CollectorStore
         }
         if (candidate.Any(c => !Sha2Signatures.Contains(c.SignatureAlgorithm.Value)))
             throw new CollectorException("Every certificate must be signed with SHA-256, SHA-384 or SHA-512.");
-        if (now < leaf.NotBefore.ToUniversalTime() || now >= leaf.NotAfter.ToUniversalTime())
-            throw new CollectorException("The leaf certificate is not valid at the current time.");
+        // Some chain engines omit time errors on a self-signed issuer.
+        if (candidate.Any(c => now < c.NotBefore.ToUniversalTime() || now >= c.NotAfter.ToUniversalTime()))
+            throw new CollectorException("Every certificate in the chain must be valid at the current time.");
         if (leaf.Extensions.OfType<X509BasicConstraintsExtension>().Any(b => b.CertificateAuthority))
             throw new CollectorException("The leaf certificate is a CA certificate.");
         var usages = leaf.Extensions.OfType<X509EnhancedKeyUsageExtension>().ToArray();
@@ -395,10 +414,30 @@ internal sealed partial class CollectorStore
         }
     }
 
-    // Completes a TLS handshake on loopback with the identity exactly as a server would load it.
-    private void Handshake(byte[] pfx)
+    // Imports have just passed validation. Staged identities must pass it again at activation.
+    private string? CheckIdentity(byte[] pfx, DateTimeOffset? revalidateAt = null)
     {
         var identity = LoadIdentity(pfx);
+        try
+        {
+            string? warning = null;
+            if (revalidateAt is { } now)
+            {
+                Sort(identity, now);
+                warning = Validate(identity, now);
+            }
+            Handshake(identity);
+            return warning;
+        }
+        finally
+        {
+            foreach (var certificate in identity) certificate.Dispose();
+        }
+    }
+
+    // Completes a TLS handshake on loopback with the identity exactly as a server would load it.
+    private static void Handshake(X509Certificate2Collection identity)
+    {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         try
         {
@@ -437,7 +476,6 @@ internal sealed partial class CollectorStore
         finally
         {
             listener.Stop();
-            foreach (var certificate in identity) certificate.Dispose();
         }
     }
 }
