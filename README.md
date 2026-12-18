@@ -4,7 +4,7 @@
 
 **See which TLS certificates expire next and when each host last reported.**
 
-[Download Collector](https://github.com/michaelf-coding/FastACME-Collector/releases/latest) · [Verify a release](docs/deployment.md#verify-a-release) · [Quick start](#quick-start) · [Upgrade](#upgrade-an-existing-collector) · [Read-only API](docs/api.md) · [FastACME client](https://github.com/michaelf-coding/FastACME)
+[Download Collector](https://github.com/michaelf-coding/FastACME-Collector/releases) · [Verify a release](docs/deployment.md#verify-a-release) · [Quick start](#quick-start) · [Upgrade](#upgrade-an-existing-collector) · [Read-only API](docs/api.md) · [FastACME client](https://github.com/michaelf-coding/FastACME)
 
 </div>
 
@@ -12,10 +12,8 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
-  <img alt="Example dashboard listing eleven certificates, sorted by expiry. One certificate has expired, two expire within a month and the rest are valid." src="docs/dashboard.png">
+  <img alt="Dashboard showing eleven certificates in expiry order with the reporting client ID for each row. One certificate has expired and two expire within a month." src="docs/dashboard.png">
 </picture>
-
-_The screenshots show sample data from an earlier dashboard. The current dashboard also identifies the reporting client._
 
 **Reporting only** is the default after pairing. You can track expiry dates on the dashboard or query the [read-only API](docs/api.md) with a trusted client certificate. Scheduled renewals stay on each host.
 
@@ -23,13 +21,15 @@ _The screenshots show sample data from an earlier dashboard. The current dashboa
 
 ## Quick start
 
-Already running Collector? [Back up and migrate your data](#upgrade-an-existing-collector) before running the new binary.
+If you already run Collector, [back up and migrate your data](#upgrade-an-existing-collector) before starting the new version.
 
-[Download the self-contained Windows x64 ZIP or Linux x64 tarball](https://github.com/michaelf-coding/FastACME-Collector/releases/latest) and `SHA256SUMS.txt`. [Verify the release](docs/deployment.md#verify-a-release) before extraction. Collector 1.1.1 attests the checksum file only. For releases with per-file attestations, verify both the archive and the checksum file. In either case, check the source tag and compare the archive's SHA-256 digest with its entry.
+These examples target Collector 1.2.0. If it is not listed on the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases) yet, use the guide for your installed version.
 
-Extract the files into a new directory. Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data.
+Download the Windows x64 ZIP or Linux x64 tarball and `SHA256SUMS.txt` from the same release. [Verify both files against the release tag](docs/deployment.md#verify-a-release) and check the archive's SHA-256 digest before extracting it into a new directory.
 
-The [Collector 1.1.1 release](https://github.com/michaelf-coding/FastACME-Collector/tree/v1.1.1) predates the separate data folders, client ID column and offline signing. To check for offline signing support, look for `sign-command` in `--help`.
+Both archives are self-contained. The Linux archive includes [systemd units](docs/deployment.md#debian-and-ubuntu) for the collector and optional read API in `deploy/` beside the executable.
+
+Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data.
 
 ### Start a new collector
 
@@ -59,10 +59,10 @@ The [FastACME reporter guide](https://github.com/michaelf-coding/FastACME/blob/m
 
 ## Upgrade an existing collector
 
-If your data lives in a single `state` folder, follow the [migration guide](docs/deployment.md#upgrade-to-the-separated-folder-layout). **Even `status` moves files on the first run.**
+Collector 1.2.0 moves data out of the single `state` folder used by earlier releases. Follow the [migration guide](docs/deployment.md#upgrade-to-the-separated-folder-layout) before running the new binary. **Even `status` moves files on the first run.**
 
 1. Stop `serve` and the optional `api` process. Back up the entire data directory before replacing the binaries. Keep the previous binaries with that backup for rollback.
-2. Install the new binaries and update any systemd units you use. As the collector account, run `./FastACME.Collector status` against the **existing data directory**. This moves client records into `clients` and management keys into `management`. The reporting and TLS identities, settings and command queues stay in `state`.
+2. Install the new binaries. On Linux, save your unit files and drop-ins, then merge any local changes with the supplied units before restarting. As the collector account, run `./FastACME.Collector status` against the **existing data directory**. This moves client records into `clients` and management keys into `management`. The reporting and TLS identities, settings and command queues stay in `state`.
 3. Start `serve` to rebuild the API's `rows` folder from the latest reports, then start `api` if used. Verify the paired clients and dashboard certificate fingerprint with `status`.
 
 Keep [folder ownership and permissions](docs/deployment.md#state-and-recovery) intact when restoring a backup. The supplied systemd units hide the `management` folder at startup. If the folder was created while services were running, [restart those units](docs/management.md#create-the-management-key).
@@ -153,6 +153,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 
 | Document | Contents |
 | --- | --- |
+| [Release notes](docs/release-notes/1.2.0.md) | Changes in Collector 1.2.0 and upgrade instructions |
 | [Deployment](docs/deployment.md) | Windows and Linux installation, folder migration, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |

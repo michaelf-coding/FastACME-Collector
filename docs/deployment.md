@@ -1,31 +1,67 @@
 # Deploy FastACME Collector
 
+For a fresh installation, [verify the release](#verify-a-release) and follow the [Windows](#windows) or [Debian and Ubuntu](#debian-and-ubuntu) instructions. For an existing installation, read the [upgrade steps](#upgrade-to-the-separated-folder-layout) before running 1.2.0. Even `status` can move existing files.
+
 ## Verify a release
 
-Download the archive for your platform and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/michaelf-coding/FastACME-Collector/releases). Run the following commands in a new directory containing just those two files. Use the tag you selected on the release page.
+These examples target Collector 1.2.0. If it is not listed on the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases) yet, use the guide for your installed version. See [earlier releases](#earlier-releases) for the 1.1.1 verification steps.
 
-**Collector 1.1.1** has a build provenance attestation for the checksum file. On Linux, verify that list and use it to check the archive.
+Download `SHA256SUMS.txt` and one self-contained archive from the same release into an empty directory. Run the following checks there with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). Both attestation checks require the source tag `refs/tags/v1.2.0`. **Stop if either attestation or the checksum check fails.**
+
+### Linux x64
 
 ```sh
-gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.1.1 &&
+gh attestation verify FastACME-Collector.v1.2.0.linux-x64.tar.gz -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.2.0 &&
+  gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.2.0 &&
   sha256sum --check --strict --ignore-missing SHA256SUMS.txt
 ```
 
-Confirm the expected archive reports `OK`. On Windows, run the same `gh attestation verify` command for the checksum file, then use `Get-FileHash -Algorithm SHA256 .\FastACME-Collector.v1.1.1.win-x64.zip` in PowerShell. Compare the full digest with the line for that exact filename.
-
-**For releases with per-file attestations**, also run `gh attestation verify` on the archive itself. Use the same repository and source tag for both checks. Stop if any check fails. Extract into a new directory and keep state outside it.
-
-Use a dedicated, unprivileged account. Install the binaries in an administrator-controlled directory and keep writable state elsewhere. If building locally, publish for the target machine. Replace `linux-x64` with `win-x64` for 64-bit Windows.
+Confirm the Linux tarball reports `OK`. The checksum command skips the Windows ZIP. Extract into a new directory.
 
 ```sh
-dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o out
+mkdir collector-1.2.0 &&
+  tar -xzf FastACME-Collector.v1.2.0.linux-x64.tar.gz -C collector-1.2.0
+```
+
+### Windows x64
+
+Run this block in PowerShell to check both attestations and match the full digest and filename against the checksum file.
+
+```powershell
+$archive = 'FastACME-Collector.v1.2.0.win-x64.zip'
+foreach ($file in @($archive, 'SHA256SUMS.txt')) {
+    gh attestation verify $file -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.2.0
+    if (-not $? -or $LASTEXITCODE -ne 0) { throw "Attestation failed for $file" }
+}
+$hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+$checksums = Get-Content -LiteralPath 'SHA256SUMS.txt' -ErrorAction Stop
+if ($checksums -cnotcontains "$hash  $archive") { throw "Checksum failed for $archive" }
+Write-Output "$archive OK"
+```
+
+After the ZIP reports `OK`, extract it into a new directory.
+
+```powershell
+Expand-Archive -LiteralPath $archive -DestinationPath .\collector-1.2.0
+```
+
+### Earlier releases
+
+[Collector 1.1.1](https://github.com/michaelf-coding/FastACME-Collector/releases/tag/v1.1.1) attests only `SHA256SUMS.txt`. For that release, verify the checksum file with `gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.1.1`. Then check the archive's SHA-256 digest against the exact filename in that list. Use the matching release's instructions for older versions.
+
+## Build from source
+
+Skip this step for release archives. With the .NET 10 SDK, publish from the repository root into a fresh directory. The Linux x64 build includes both systemd units. For Windows x64, replace `linux-x64` with `win-x64`.
+
+```sh
+dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o collector-1.2.0
 ```
 
 ## Windows
 
-Use the collector account for both `serve` and the optional `api` process. The Linux unit files provide additional directory isolation that does not apply to Windows tasks.
+Use a dedicated, unprivileged collector account for both `serve` and the optional `api` process. Windows tasks do not use the Linux units' directory restrictions.
 
-Install the complete output in `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the service account and administrators. Run these PowerShell commands as the account that will run the collector.
+For a fresh installation, copy the **contents** of `collector-1.2.0` to `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the collector account and administrators. Run these PowerShell commands as the collector account.
 
 ```powershell
 $collector = 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe'
@@ -39,26 +75,28 @@ For unattended startup, stop the foreground process and create a Windows Task Sc
 
 ## Debian and Ubuntu
 
-The [collector unit](../deploy/fastacme-collector.service) runs under a static account and keeps the dashboard on loopback. For a fresh install, run these commands from the repository root after publishing to `out`.
+The Linux tarball contains `FastACME.Collector` and a `deploy/` directory with the [collector unit](../deploy/fastacme-collector.service) and the [optional API unit](../deploy/fastacme-collector-api.service). Run the commands from the directory **containing** the extracted `collector-1.2.0/` folder. For a fresh installation, create a dedicated account and install the collector first.
 
 ```sh
 sudo useradd --system --user-group --home-dir /var/lib/fastacme-collector --no-create-home --shell /usr/sbin/nologin fastacme-collector
 sudo install -d -m 0755 /opt/fastacme-collector
-sudo cp -R out/. /opt/fastacme-collector/
+sudo cp -R collector-1.2.0/. /opt/fastacme-collector/
 sudo chmod 0755 /opt/fastacme-collector/FastACME.Collector
 sudo install -d -m 0700 -o fastacme-collector -g fastacme-collector /var/lib/fastacme-collector
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector init --data /var/lib/fastacme-collector
-sudo install -m 0644 deploy/fastacme-collector.service /etc/systemd/system/
+sudo install -m 0644 collector-1.2.0/deploy/fastacme-collector.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now fastacme-collector.service
 sudo systemctl status fastacme-collector.service
 ```
 
-Use an unprivileged UDP port. The unit drops Linux capabilities. `serve` writes accepted and rejected requests to standard error, which the journal keeps. Read them with `journalctl -u fastacme-collector.service`. For administration, replace `status` below with `key` or `revoke CLIENT_ID` as needed.
+The supplied unit keeps the dashboard on loopback. Use an unprivileged UDP reporting port. To inspect the service log, run `journalctl -u fastacme-collector.service`. For administration, replace `status` below with `key` or `revoke CLIENT_ID` as needed.
 
 ```sh
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector
 ```
+
+If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.2.0/` directory.
 
 ## Dashboard access
 
@@ -72,36 +110,79 @@ For direct access over a VPN, also set `--web-listen` to the private interface I
 
 ## Upgrade to the separated folder layout
 
-From this version the collector keeps four private folders under the data directory. `state` holds the reporting identity, the TLS identity, settings and command queues. `clients` holds each client's derived secret, signing public key, replay state and latest snapshot. `management` holds the passphrase-encrypted management key. `rows` holds the certificate rows that the read API serves, without key material. The units give the `api` process no access to `clients` or `management` and the `serve` process no access to `management`.
+Collector 1.2.0 moves files from the old `state` folder into four folders under the same data directory.
 
-On Windows, stop the collector and any API task. Back up the complete data directory, install the new binaries, and run the `status` command above as the collector account before restarting the tasks. Keep the backup with the old binaries for rollback.
+| Folder | Contents |
+| --- | --- |
+| `state` | Reporting identity, TLS identity, settings and command queues |
+| `clients` | Client records, including signing public keys, derived secrets, replay state and the latest reports |
+| `management` | Management public key and, for local signing, the encrypted private key |
+| `rows` | Certificate rows that `serve` publishes for the read API |
 
-On Debian and Ubuntu, stop the installed services and back up the complete data directory before replacing any files. Skip the API commands if you do not use that service. Use the same data directory for every command.
+**Before running the new binary**, stop the optional API and the collector. Prevent scheduled tasks or service wrappers from restarting them. Make and verify an encrypted backup of the **whole data directory**. Keep the previous binaries, service definitions and local overrides with that backup. Use the same account and data directory throughout the upgrade. Skip `init` on existing installations.
+
+### Upgrade on Windows
+
+1. Stop the API task if installed, then the collector task. Complete the backup above.
+2. Install all files from the verified ZIP in place of the old binaries. Retain your existing task settings.
+3. Run `status` as the collector account. For the paths used in the [Windows installation](#windows), run the following command.
+
+```powershell
+& 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe' status --data 'C:\ProgramData\FastACME-Collector'
+```
+
+Check the paired clients and dashboard certificate fingerprint, then restart the collector. Start the API task only if you used it previously. Restore the previous startup settings.
+
+### Upgrade on Debian and Ubuntu
+
+These commands use the [installation paths above](#debian-and-ubuntu). If the optional API is running, stop it first with `sudo systemctl stop fastacme-collector-api.service`.
 
 ```sh
-sudo systemctl stop fastacme-collector-api.service  # only if the API is used
 sudo systemctl stop fastacme-collector.service
 ```
 
-After verifying the backup, save any local unit changes before replacing the files. Reapply necessary settings as systemd drop-ins and check the [read API instructions](api.md) if you use a VPN listener. Install the binaries and unit files, then run `status` as the collector account to migrate the data before starting the services.
+Complete the backup above. Inspect `systemctl cat fastacme-collector.service` and, if installed, `systemctl cat fastacme-collector-api.service`. Save the existing unit files and drop-ins before replacing them. Compare them with the new files in `collector-1.2.0/deploy/`. Preserve local changes such as custom paths, listener addresses and VPN settings as drop-ins.
+
+Install the verified release files and collector unit. If your installation uses custom paths, adjust the examples and corresponding unit settings.
 
 ```sh
-sudo cp -R out/. /opt/fastacme-collector/
+sudo cp -R collector-1.2.0/. /opt/fastacme-collector/
 sudo chmod 0755 /opt/fastacme-collector/FastACME.Collector
-sudo install -m 0644 deploy/fastacme-collector.service /etc/systemd/system/
-sudo install -m 0644 deploy/fastacme-collector-api.service /etc/systemd/system/  # only if the API is used
-sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector
-sudo systemctl daemon-reload
-sudo systemctl start fastacme-collector.service
-sudo systemctl start fastacme-collector-api.service  # only if the API is used
+sudo install -m 0644 collector-1.2.0/deploy/fastacme-collector.service /etc/systemd/system/
 ```
 
-`serve` also moves client files at startup and republishes the rows for every client. It leaves the management key alone and logs a warning while the key is still in the `state` folder. `manage-key` now asks for the passphrase before it shows the key. On Windows, all folders belong to the collector account, so the separation between processes depends on running `serve` and `api` under the same account as before.
+**Only if the API is installed**, update its unit too.
+
+```sh
+sudo install -m 0644 collector-1.2.0/deploy/fastacme-collector-api.service /etc/systemd/system/
+```
+
+Reapply the saved local changes. For a [VPN API listener](api.md), check both `--listen` and `IPAddressAllow=`. Reload the units and run `status` as the collector account to migrate the data.
+
+```sh
+sudo systemctl daemon-reload
+sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector
+```
+
+Check the paired clients and dashboard certificate fingerprint before starting the collector.
+
+```sh
+sudo systemctl start fastacme-collector.service
+sudo systemctl status fastacme-collector.service
+```
+
+Once the collector is running, restart the API with `sudo systemctl start fastacme-collector-api.service` only if it was running before the upgrade. [Query the API](api.md#query-snapshots) to confirm that the expected clients appear.
+
+### Check the migration
+
+`status` moves the client and management files. `serve` can move client records and rebuilds the API rows at startup, but leaves any old management key in `state`. If the log reports a key there, stop the processes, run `status` against the existing data directory and restart the collector before the optional API. The supplied systemd units hide `management` from both processes and `clients` from the API when the folders exist at startup.
+
+For [host management](management.md), `status` reports whether the key is local or signing takes place offline. Use `manage-key` and the passphrase to display the public key and fingerprint for local signing.
 
 ## State and recovery
 
-Before upgrading from 1.0, stop both processes and save a complete backup of the 1.0 state. Collector 1.1 reads the earlier format and writes additional fields. A 1.0 reader can reject the new records even on reporting-only installations. To roll back, restore the matching pre-upgrade state and binary together. Changes since the backup require reconciliation before the service is reopened.
+To roll back, stop both processes and restore the previous binaries, unit or task settings and matching pre-upgrade data together. Older releases expect a different folder layout. Collector 1.0 can also reject records written by 1.1, even on reporting-only installations. Reconcile any changes since the backup before reopening access.
 
-Without `--data`, the data directory is `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management` and `rows` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux, and by the collector account, SYSTEM, Administrators or TrustedInstaller on Windows. The collector refuses to run with a folder that fails these checks and names the folder in the error. With [host management](management.md) the folders also hold the passphrase-encrypted management key and the signed command queues.
+Without `--data`, the data directory is `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management` and `rows` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux, and by the collector account, SYSTEM, Administrators or TrustedInstaller on Windows. The collector refuses to run with a folder that fails these checks and names the folder in the error.
 
 Stop both processes before making a consistent, encrypted backup of the whole data directory. Restore it with the original account permissions. A restored backup can bring back revoked clients and older replay state. Review `status` and repeat any affected revocations before reopening access. Review `command list` as well and cancel restored commands that should not run. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery. If the restored TLS certificate has expired, run `renew-cert`.

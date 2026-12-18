@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <IsPackable>false</IsPackable>
     <!-- Never copy runtime state or arbitrary JSON into a published application. -->
     <EnableDefaultContentItems>false</EnableDefaultContentItems>
@@ -12,5 +12,9 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="FastACME.Collector.Tests" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
+    <None Include="../../deploy/fastacme-collector.service" Link="deploy/fastacme-collector.service" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="../../deploy/fastacme-collector-api.service" Link="deploy/fastacme-collector-api.service" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
