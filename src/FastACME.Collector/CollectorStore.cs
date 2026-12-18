@@ -30,7 +30,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private readonly object cacheLock = new();
 
     // Idle polls are quiet. Reports, rejections and command events are logged.
-    public Action<string>? Log { get; set; }
+    public Action<string, string?>? Log { get; set; }
     private Dictionary<string, Access> keys = new();
     private long nextRefresh;
     private const string IdentityFile = "identity.json";
@@ -118,6 +118,8 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         text.Append(CertificateStatus());
         if (HasManagementKey)
             text.AppendLine("Management key: present (run manage-key to show it)");
+        else if (SignsOffline)
+            text.AppendLine("Management key: public key only, commands are signed offline");
         foreach (var name in clients.ClientFiles().Order(StringComparer.Ordinal))
         {
             if (ReadClient(name) is not { } client)
@@ -218,7 +220,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             Nonces = client.Nonces.Append(report.Nonce).TakeLast(64).ToArray()
         });
         Publish(id);
-        Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.");
+        Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.", id);
         return true;
     }
 
@@ -243,7 +245,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     // Callers hold a valid client secret. The reason never reaches the sender.
     private bool Rejected(string id, string reason)
     {
-        Log?.Invoke($"Request rejected from {id}: {reason}.");
+        Log?.Invoke($"Request rejected from {id}: {reason}.", id);
         return false;
     }
 

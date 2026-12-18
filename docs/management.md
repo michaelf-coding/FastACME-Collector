@@ -52,13 +52,37 @@ Each signing command prompts for the management passphrase. With redirected inpu
 ./FastACME.Collector command cancel CLIENT_ID SEQUENCE
 ```
 
-- `renew` renews only when the certificate is due. `--force` renews now. A host allows one forced renewal per renewal ID per 24 hours.
+- `renew` renews only when the certificate is due. `--force` renews now. Per renewal ID a host starts at most one renewal attempt every 10 minutes and at most 6 in 24 hours, of which at most one forced renewal. It rejects other commands with reason `rate-limited`.
 - For reporters advertising `challenge-profile`, use `command set-profile CLIENT_ID RENEWAL_ID PROFILE` to select a reported profile. Profiles and credentials stay on the host.
-- A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720.
+- A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720. Hosts reject commands with a lifetime above 30 days.
 - The collector refuses a command for a capability, renewal or profile the host has not reported.
 - A client can have 16 open commands. Expired commands leave the open list and release capacity even while the host is offline.
 
-`show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. A cancelled command that was already delivered may still run. The host's result then replaces the cancelled status.
+`show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. Cancelling stops delivery only. A command that already left the collector stays valid on the host until it expires or the host accepts a command with a higher sequence, and the host's result then replaces the cancelled status. Use a short `--ttl` for commands that may need to be withdrawn.
+
+## Sign commands on another machine
+
+The management key can stay off the collector host. Create it with `manage-key` as usual, copy `management/management.key` from the data directory to the signing machine together with the collector binary, and confirm there that `sign-command --key management.key` shows the same key string. Then delete `management.key` from the collector. The collector keeps `management.pub` to verify signatures, and `status` reports that commands are signed offline.
+
+1. On the collector, add `--export FILE` to a `command` action. It runs the same checks as signing, writes the unsigned command to `FILE` and queues nothing.
+
+   ```sh
+   ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID --export request.json
+   ```
+
+2. Move `request.json` to the signing machine. `sign-command` shows the exact command on standard error, asks for the passphrase and writes the signature.
+
+   ```sh
+   ./FastACME.Collector sign-command --key management.key --in request.json --out signature.txt
+   ```
+
+3. Move `signature.txt` back and queue the command.
+
+   ```sh
+   ./FastACME.Collector import-signature --in request.json --signature signature.txt
+   ```
+
+`import-signature` verifies the signature against `management.pub`, repeats the checks against the client's latest state and queues the command with the exported sequence and times. If another command was queued after the export, or the exported command has expired, export it again. Neither file is secret, but check the command text before signing it.
 
 ## Install a certificate from another CA
 
@@ -79,13 +103,15 @@ This procedure requires the `certificate` capability. FastACME 2.6 does not adve
    ./FastACME.Collector command install-certificate CLIENT_ID RENEWAL_ID --cert chain.pem
    ```
 
-The collector checks that the leaf is valid now and matches the pending request. The host repeats those checks, verifies the names and the issuer, and reports the result. The file may hold up to 8 certificates and 16,384 characters.
+`csr` prints the subject, the names and the SHA-256 of the public key on standard error, and the request on standard output. Compare them before you submit the request. `csr` refuses a request with a name that the renewal does not report.
+
+The collector checks that every name in the request belongs to the renewal, that the leaf is valid now, matches the pending request and contains only requested names, and that each certificate is signed by the next one. The host repeats those checks, verifies the issuer, and reports the result. The file may hold up to 5 certificates and 16,384 characters.
 
 ## Timing and logs
 
 A command is eligible for delivery at the next successful managed request. Offline hosts, retries, fallback and queue size can increase the delay.
 
-`serve` logs accepted snapshots, command deliveries, results and selected rejections. Successful idle polls are quiet. Check the last contact time for liveness. After 120 entries per minute, further entries are suppressed and counted. Limit journal access and retention because these entries include client IDs and outcome reasons.
+`serve` logs accepted snapshots, command deliveries, results and selected rejections. Successful idle polls are quiet. Check the last contact time for liveness. After 120 entries per minute in total, or 20 per minute for one client, further entries are suppressed and counted. Limit journal access and retention because these entries include client IDs and outcome reasons.
 
 ```sh
 journalctl -u fastacme-collector.service --since today

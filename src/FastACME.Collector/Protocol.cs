@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Globalization;
+using System.Text;
 using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -43,6 +45,7 @@ internal static class Protocol
     public const ulong MaxSequence = 9_007_199_254_740_991; // Exact in every JSON implementation.
     public const int MaxChainChars = 16_384;
     public static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan MaxCommandLifetime = TimeSpan.FromDays(30);
     public static readonly string[] Actions = ["renew", "setChallengeProfile", "requestCsr", "installCertificate"];
     public static readonly string[] Outcomes = ["applied", "failed", "rejected"];
 
@@ -135,7 +138,7 @@ internal static class Protocol
         report.ClientId == id && report.ReportedAt.Offset == TimeSpan.Zero &&
         Decode(report.Nonce, 16) != null && IsValid(report.FastAcmeVersion, 48) &&
         report.Certificates is { Length: <= 4096 } && report.Certificates.All(c => c != null &&
-            IsValid(c.Website, 253) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40) &&
+            IsWebsite(c.Website) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40) &&
             (c.RenewalId == null || IsValid(c.RenewalId, 128)) &&
             (c.ChallengeProfile == null || IsValid(c.ChallengeProfile, 64)));
 
@@ -154,8 +157,43 @@ internal static class Protocol
             r.Sequence is > 0 and <= MaxSequence && Outcomes.Contains(r.Status) &&
             (r.Reason == null || IsValid(r.Reason, 40)) && (r.Message == null || IsValid(r.Message, 200)));
 
-    internal static bool IsValid(string text, int limit) =>
-        !string.IsNullOrWhiteSpace(text) && text.Length <= limit && !text.Any(char.IsControl);
+    // Host rules 4 and 5 for command times. Hosts apply the same rule.
+    internal static bool ValidCommandTimes(DateTimeOffset issued, DateTimeOffset expires, DateTimeOffset now) =>
+        issued - now <= ClockSkew && expires > issued && expires - issued <= MaxCommandLifetime &&
+        now - expires <= ClockSkew;
+
+    // Text fields: not blank, within the limit, and only printable characters (see Printable).
+    internal static bool IsValid(string? text, int limit) =>
+        !string.IsNullOrWhiteSpace(text) && text.Length <= limit && text.EnumerateRunes().All(Printable);
+
+    // A DNS name of ASCII labels with an optional leading "*.", or an IP address in canonical form.
+    internal static bool IsWebsite(string? text)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length > 253)
+            return false;
+        if (System.Net.IPAddress.TryParse(text, out var address))
+            return address.ToString() == text;
+        string name = text.StartsWith("*.", StringComparison.Ordinal) ? text[2..] : text;
+        return name.Length > 0 && name[0] != '-' && name.Split('.').All(label =>
+            label.Length is > 0 and <= 63 && label.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
+    }
+
+    // Rejects control, format, separator, private use and unassigned characters and U+FFFD,
+    // which also stands for ill-formed UTF-16. Zero-width non-joiner and joiner are allowed.
+    internal static bool Printable(Rune rune)
+    {
+        if (rune.Value is 0x200C or 0x200D)
+            return true;
+        if (rune == Rune.ReplacementChar)
+            return false;
+        return Rune.GetUnicodeCategory(rune) is not (UnicodeCategory.Control or UnicodeCategory.Format or
+            UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.PrivateUse or
+            UnicodeCategory.OtherNotAssigned);
+    }
+
+    // Text for terminal output. Characters that fail the text rule are shown as "?".
+    internal static string Printable(string? text) =>
+        text == null ? "" : string.Concat(text.EnumerateRunes().Select(r => Printable(r) ? r.ToString() : "?"));
 
     // PEM text: printable ASCII and line breaks only.
     internal static bool ValidPem(string text, int limit) =>

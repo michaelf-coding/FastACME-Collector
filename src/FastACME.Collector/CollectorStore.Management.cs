@@ -15,6 +15,29 @@ internal sealed record Managed(DateTimeOffset SeenAt, ulong LastSequence, string
 // sets "cancelled", "expired" and "lost", and a later host result replaces them.
 internal sealed record CommandOutcome(string Status, string? Reason, string? Message, DateTimeOffset At);
 
+// An exported, unsigned command. Payload is the exact payload in base64url.
+internal sealed record CommandRequest(string Format, string ClientId, string Payload)
+{
+    public const string Version = "fastacme-command-request-1";
+
+    public byte[] Bytes => Base64Url.DecodeFromChars(Payload);
+
+    public static CommandRequest Parse(string json)
+    {
+        try
+        {
+            var request = JsonSerializer.Deserialize<CommandRequest>(json, JsonSerializerOptions.Web);
+            if (request is { Format: Version } && Protocol.Decode(request.ClientId, 16) != null &&
+                request.Payload.Length <= 65_536 && Base64Url.IsValid(request.Payload))
+                return request;
+        }
+        catch (JsonException)
+        {
+        }
+        throw new CollectorException("The command request file is not valid.");
+    }
+}
+
 internal sealed record QueuedCommand(ulong Sequence, string Action, string RenewalId, DateTimeOffset IssuedAt,
     DateTimeOffset ExpiresAt, byte[] Payload, byte[] Signature, string? Detail = null, int Deliveries = 0,
     CommandOutcome? Outcome = null);
@@ -43,6 +66,9 @@ internal sealed partial class CollectorStore
 
     public bool HasManagementKey => management.Exists(ManagementKeyFile) && management.Exists(ManagementPublicFile);
 
+    // Only the public key is present: commands are signed on another machine with sign-command.
+    public bool SignsOffline => !management.Exists(ManagementKeyFile) && management.Exists(ManagementPublicFile);
+
     public string CreateManagementKey(ReadOnlySpan<char> passphrase)
     {
         ReadIdentity();
@@ -53,7 +79,8 @@ internal sealed partial class CollectorStore
         string pem = key.ExportEncryptedPkcs8PrivateKeyPem(passphrase,
             new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000));
         using var guard = files.Lock();
-        if (management.Exists(ManagementKeyFile) || files.Exists(ManagementKeyFile))
+        if (management.Exists(ManagementKeyFile) || management.Exists(ManagementPublicFile) ||
+            files.Exists(ManagementKeyFile))
             throw new CollectorException("A management key already exists. Hosts have pinned it.");
         byte[] publicKey = key.ExportSubjectPublicKeyInfo();
         management.Write(ManagementPublicFile, publicKey);
@@ -80,39 +107,128 @@ internal sealed partial class CollectorStore
         management.Check();
         if (!HasManagementKey)
             throw new CollectorException("Run manage-key first.");
+        var signer = DecryptManagementKey(Encoding.ASCII.GetString(management.Read(ManagementKeyFile)), passphrase);
+        if (!signer.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(management.Read(ManagementPublicFile)))
+        {
+            signer.Dispose();
+            throw new CollectorException("Management key files do not match. Restore them from backup.");
+        }
+        return signer;
+    }
+
+    private static ECDsa DecryptManagementKey(string pem, ReadOnlySpan<char> passphrase)
+    {
         var signer = ECDsa.Create();
         try
         {
-            signer.ImportFromEncryptedPem(Encoding.ASCII.GetString(management.Read(ManagementKeyFile)), passphrase);
-            if (!signer.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(management.Read(ManagementPublicFile)))
-                throw new CollectorException("Management key files do not match. Restore them from backup.");
+            signer.ImportFromEncryptedPem(pem, passphrase);
+            if (signer.KeySize != 256)
+                throw new CryptographicException();
             return signer;
         }
         catch (Exception e) when (e is CryptographicException or ArgumentException)
         {
             signer.Dispose();
-            throw new CollectorException("Incorrect management passphrase.");
-        }
-        catch
-        {
-            signer.Dispose();
-            throw;
+            throw new CollectorException("Incorrect management passphrase or not a management key file.");
         }
     }
+
+    // Offline signing, step 2, on the machine that holds the key file. Without a request, returns the
+    // key text that hosts pin. With a request, returns the signature in base64url.
+    public static string SignOffline(string keyPem, ReadOnlySpan<char> passphrase, string? requestJson)
+    {
+        using var signer = DecryptManagementKey(keyPem, passphrase);
+        if (requestJson == null)
+            return ManagementKeyText(signer.ExportSubjectPublicKeyInfo());
+        return Base64Url.EncodeToString(ReportCommand.Sign(signer, CommandRequest.Parse(requestJson).Bytes));
+    }
+
+    // The exact command an exported request asks to sign, for review before signing.
+    public static string DescribeRequest(string requestJson) =>
+        "Command: " + Protocol.Printable(Encoding.UTF8.GetString(CommandRequest.Parse(requestJson).Bytes)) +
+        Environment.NewLine;
 
     public QueuedCommand QueueCommand(string id, string action, string renewalId, ReadOnlySpan<char> passphrase,
         bool force = false, string? profile = null, string? certificateChain = null, TimeSpan? lifetime = null)
     {
-        ReadIdentity();
+        CheckRequest(action, renewalId, lifetime);
         if (!HasManagementKey)
             throw new CollectorException("Run manage-key first.");
+        using var signer = LoadManagementKey(passphrase);
+        using var guard = files.Lock();
+        var (queue, draft) = Draft(id, action, renewalId, force, profile, certificateChain, lifetime, null);
+        return Enqueue(id, queue, draft with { Signature = ReportCommand.Sign(signer, draft.Payload) });
+    }
+
+    // Offline signing, step 1: the unsigned payload of a command, for sign-command on another machine.
+    // Nothing is queued. The sequence is checked again when the signature is imported.
+    public string ExportCommand(string id, string action, string renewalId, bool force = false,
+        string? profile = null, string? certificateChain = null, TimeSpan? lifetime = null)
+    {
+        CheckRequest(action, renewalId, lifetime);
+        ManagementPublicKey();
+        using var guard = files.Lock();
+        var (_, draft) = Draft(id, action, renewalId, force, profile, certificateChain, lifetime, null);
+        return JsonSerializer.Serialize(new CommandRequest(CommandRequest.Version, id,
+            Base64Url.EncodeToString(draft.Payload)), JsonSerializerOptions.Web);
+    }
+
+    // Offline signing, step 3: queues an exported command with a signature made by sign-command.
+    public QueuedCommand ImportSignature(string requestJson, string signatureText)
+    {
+        ReadIdentity();
+        var request = CommandRequest.Parse(requestJson);
+        byte[] payload = request.Bytes;
+        byte[] signature = Protocol.Decode(signatureText.Trim(), 64) ??
+            throw new CollectorException("The signature file is not valid.");
+        if (!ReportCommand.Verify(ManagementPublicKey(), payload, signature))
+            throw new CollectorException("The signature does not match the management key and this command.");
+        Command command;
+        try
+        {
+            command = JsonSerializer.Deserialize<Command>(payload, JsonSerializerOptions.Web) ??
+                throw new JsonException();
+        }
+        catch (JsonException)
+        {
+            throw new CollectorException("The command request is not valid.");
+        }
+        if (command.ClientId != request.ClientId)
+            throw new CollectorException("The command request is not valid.");
+        CheckRequest(command.Action, command.RenewalId, command.ExpiresAt - command.IssuedAt);
+        using var guard = files.Lock();
+        var (queue, draft) = Draft(command.ClientId, command.Action, command.RenewalId, command.Force == true,
+            command.Profile, command.CertificateChain, null, command);
+        if (!draft.Payload.AsSpan().SequenceEqual(payload))
+            throw new CollectorException("The command request is not valid.");
+        return Enqueue(command.ClientId, queue, draft with { Signature = signature });
+    }
+
+    private static void CheckRequest(string action, string renewalId, TimeSpan? lifetime)
+    {
         if (!Protocol.Actions.Contains(action) || !Protocol.IsValid(renewalId, 128))
             throw new CollectorException("Invalid command.");
-        using var signer = LoadManagementKey(passphrase);
+        if (lifetime is { } requested && (requested <= TimeSpan.Zero || requested > Protocol.MaxCommandLifetime))
+            throw new CollectorException("A command lifetime must be between one hour and 30 days.");
+    }
 
-        using var guard = files.Lock();
+    // The management public key, for verifying imported signatures.
+    private byte[] ManagementPublicKey()
+    {
+        ReadIdentity();
+        management.Check();
+        if (!management.Exists(ManagementPublicFile))
+            throw new CollectorException("Run manage-key first.");
+        return management.Read(ManagementPublicFile);
+    }
+
+    // Validates a command against the client's latest state and builds its payload. With an imported
+    // command, its sequence and times are kept if they are still acceptable. Callers hold the state lock.
+    private (CommandQueue Queue, QueuedCommand Draft) Draft(string id, string action, string renewalId, bool force,
+        string? profile, string? certificateChain, TimeSpan? lifetime, Command? imported)
+    {
         var now = time.GetUtcNow();
-        var client = clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
+        var client = Protocol.Decode(id, 16) != null && clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
         if (client == null)
             throw new CollectorException("Unknown client ID.");
         if (client.Managed is not { } managed)
@@ -139,7 +255,8 @@ internal sealed partial class CollectorStore
             case "installCertificate":
                 var request = managed.PendingRequests.FirstOrDefault(r => r.RenewalId == renewalId) ??
                     throw new CollectorException("This renewal has no pending signing request.");
-                certificateChain = CheckedChain(certificateChain ?? "", request.Csr, now, out detail);
+                var (requestKey, requestNames) = CheckedRequest(request.Csr, Websites(client, renewalId));
+                certificateChain = CheckedChain(certificateChain ?? "", requestKey, requestNames, now, out detail);
                 break;
         }
         if (action != "renew") force = false;
@@ -150,16 +267,27 @@ internal sealed partial class CollectorStore
         if (queue.Commands.Count(c => c.Outcome == null) >= MaxOpenCommands)
             throw new CollectorException("Too many open commands for this client. Cancel one or wait for results.");
         ulong sequence = Math.Max(Math.Max(queue.NextSequence, managed.LastSequence + 1), 1);
-        if (sequence >= Protocol.MaxSequence)
-            throw new CollectorException("Command sequence exhausted for this client.");
         var issued = new DateTimeOffset(now.UtcTicks - now.UtcTicks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
         var expires = issued + (lifetime ?? DefaultLifetime);
+        if (imported != null)
+        {
+            if (imported.Sequence < sequence)
+                throw new CollectorException("Another command was queued after the export. Export the command again.");
+            if (!Protocol.ValidCommandTimes(imported.IssuedAt, imported.ExpiresAt, now) || imported.ExpiresAt <= now)
+                throw new CollectorException("The exported command has expired. Export the command again.");
+            (sequence, issued, expires) = (imported.Sequence, imported.IssuedAt, imported.ExpiresAt);
+        }
+        if (sequence >= Protocol.MaxSequence)
+            throw new CollectorException("Command sequence exhausted for this client.");
         byte[] payload = Protocol.Encode(new Command(1, id, sequence, issued, expires, action, renewalId,
             force ? true : null, profile, certificateChain));
-        var queued = new QueuedCommand(sequence, action, renewalId, issued, expires, payload,
-            ReportCommand.Sign(signer, payload), detail);
-        WriteQueue(id, new(sequence + 1, [.. queue.Commands, queued]));
-        return queued;
+        return (queue, new QueuedCommand(sequence, action, renewalId, issued, expires, payload, [], detail));
+    }
+
+    private QueuedCommand Enqueue(string id, CommandQueue queue, QueuedCommand command)
+    {
+        WriteQueue(id, new(command.Sequence + 1, [.. queue.Commands, command]));
+        return command;
     }
 
     // Returns false when the command is already closed.
@@ -182,14 +310,83 @@ internal sealed partial class CollectorStore
         return true;
     }
 
-    public string PendingRequest(string id, string renewalId)
+    // The signing request a host created, with a summary of its subject, names and key.
+    public (string Summary, string Pem) PendingRequest(string id, string renewalId)
     {
         ReadIdentity();
         var client = clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
         if (client == null)
             throw new CollectorException("Unknown client ID.");
-        return client.Managed?.PendingRequests.FirstOrDefault(r => r.RenewalId == renewalId)?.Csr.Trim() ??
+        string csr = client.Managed?.PendingRequests.FirstOrDefault(r => r.RenewalId == renewalId)?.Csr.Trim() ??
             throw new CollectorException("This renewal has no pending signing request.");
+        var (publicKey, names) = CheckedRequest(csr, Websites(client, renewalId), out string subject);
+        return (new StringBuilder()
+            .AppendLine($"Subject: {Protocol.Printable(subject)}")
+            .AppendLine($"Names: {string.Join(", ", names.Select(Protocol.Printable))}")
+            .AppendLine($"Public key SHA256: {Convert.ToHexString(SHA256.HashData(publicKey))}")
+            .ToString(), csr);
+    }
+
+    // Websites of one renewal in the client's latest report.
+    private static string[] Websites(Client client, string renewalId) =>
+        client.Snapshot?.Certificates.Where(c => c.RenewalId == renewalId).Select(c => c.Website).ToArray() ?? [];
+
+    private static (byte[] PublicKey, string[] Names) CheckedRequest(string pem, string[] websites) =>
+        CheckedRequest(pem, websites, out _);
+
+    // Loads a signing request with its signature checked and returns its public key and names.
+    // Every name must be a website of the renewal in the host's latest report.
+    private static (byte[] PublicKey, string[] Names) CheckedRequest(string pem, string[] websites, out string subject)
+    {
+        CertificateRequest request;
+        try
+        {
+            // Extensions are loaded only to read the requested names. Nothing is issued from them.
+            request = CertificateRequest.LoadSigningRequestPem(pem, HashAlgorithmName.SHA256,
+                CertificateRequestLoadOptions.UnsafeLoadCertificateExtensions);
+        }
+        catch (Exception e) when (e is CryptographicException or ArgumentException)
+        {
+            throw new CollectorException("The pending signing request is not valid.");
+        }
+        subject = request.SubjectName.Name;
+        var san = request.CertificateExtensions.FirstOrDefault(e => e.Oid?.Value == SubjectAlternativeName);
+        var names = Names(request.SubjectName, san == null ? null : new X509SubjectAlternativeNameExtension(san.RawData));
+        if (names.Length == 0)
+            throw new CollectorException("The pending signing request contains no names.");
+        var unknown = names.Where(n => !websites.Contains(n, StringComparer.OrdinalIgnoreCase)).ToArray();
+        if (unknown.Length > 0)
+            throw new CollectorException("The pending signing request contains names that the renewal does not " +
+                $"report: {string.Join(", ", unknown.Select(Protocol.Printable))}");
+        return (request.PublicKey.ExportSubjectPublicKeyInfo(), names);
+    }
+
+    private const string SubjectAlternativeName = "2.5.29.17";
+
+    // DNS names and IP addresses from the subject alternative names and the common name.
+    private static string[] Names(X500DistinguishedName subject, X509SubjectAlternativeNameExtension? san)
+    {
+        var names = new List<string>();
+        try
+        {
+            if (san != null)
+            {
+                names.AddRange(san.EnumerateDnsNames());
+                names.AddRange(san.EnumerateIPAddresses().Select(ip => ip.ToString()));
+            }
+            foreach (var part in subject.EnumerateRelativeDistinguishedNames())
+            {
+                if (part.HasMultipleElements)
+                    throw new CollectorException("Certificate names with multi-valued components are not supported.");
+                if (part.GetSingleElementType().Value == "2.5.4.3" && part.GetSingleElementValue() is { } common)
+                    names.Add(common);
+            }
+        }
+        catch (CryptographicException)
+        {
+            throw new CollectorException("The certificate names cannot be read.");
+        }
+        return names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     // Renewals, management state and commands of one client.
@@ -203,7 +400,7 @@ internal sealed partial class CollectorStore
         if (client.Snapshot is not { } snapshot)
             return text.AppendLine("Pairing is pending.").ToString();
         bool current = client.LastContactWasV2();
-        text.AppendLine($"FastACME version: {snapshot.FastAcmeVersion}")
+        text.AppendLine($"FastACME version: {Protocol.Printable(snapshot.FastAcmeVersion)}")
             .AppendLine($"Last report: {client.ReceivedAt:O}")
             .AppendLine($"Last contact: {(current ? client.Managed?.SeenAt : client.ReceivedAt):O}");
         if (client.Managed is { } managed)
@@ -223,9 +420,9 @@ internal sealed partial class CollectorStore
         text.AppendLine("Certificates:");
         foreach (var row in snapshot.Certificates)
         {
-            text.Append($"  {row.Website}  expires {row.ExpiresAt:O}  {row.ChallengeType}");
-            if (row.RenewalId != null) text.Append($"  renewal {row.RenewalId}");
-            if (row.ChallengeProfile != null) text.Append($"  profile {row.ChallengeProfile}");
+            text.Append($"  {Protocol.Printable(row.Website)}  expires {row.ExpiresAt:O}  {Protocol.Printable(row.ChallengeType)}");
+            if (row.RenewalId != null) text.Append($"  renewal {Protocol.Printable(row.RenewalId)}");
+            if (row.ChallengeProfile != null) text.Append($"  profile {Protocol.Printable(row.ChallengeProfile)}");
             if (client.Managed?.PendingRequests.Any(r => r.RenewalId == row.RenewalId) == true)
                 text.Append("  signing request pending");
             text.AppendLine();
@@ -255,15 +452,17 @@ internal sealed partial class CollectorStore
     private static string Describe(QueuedCommand command)
     {
         string status = command.Outcome is { } outcome
-            ? outcome.Status + (outcome.Reason == null ? "" : $" ({outcome.Reason})") +
-              (outcome.Message == null ? "" : $": {outcome.Message}")
+            ? Protocol.Printable(outcome.Status) +
+              (outcome.Reason == null ? "" : $" ({Protocol.Printable(outcome.Reason)})") +
+              (outcome.Message == null ? "" : $": {Protocol.Printable(outcome.Message)}")
             : command.Deliveries == 0 ? $"queued, expires {command.ExpiresAt:O}"
             : $"delivered {command.Deliveries} times, expires {command.ExpiresAt:O}";
-        return $"#{command.Sequence}  {command.Action}  {command.RenewalId}" +
-            (command.Detail == null ? "" : $"  {command.Detail}") + $"  {status}";
+        return $"#{command.Sequence}  {command.Action}  {Protocol.Printable(command.RenewalId)}" +
+            (command.Detail == null ? "" : $"  {Protocol.Printable(command.Detail)}") + $"  {status}";
     }
 
-    private static string List(string[] values) => values.Length == 0 ? "none" : string.Join(", ", values);
+    private static string List(string[] values) =>
+        values.Length == 0 ? "none" : string.Join(", ", values.Select(Protocol.Printable));
 
     // Accepts a version 2 request. The reply carries the open commands of that client.
     public Reply? AcceptManaged(string id, byte[] publicKey, byte[] signature, byte[] body)
@@ -310,10 +509,10 @@ internal sealed partial class CollectorStore
         if (report.Certificates != null)
         {
             Publish(id);
-            Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.");
+            Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.", id);
         }
         foreach (var command in deliver)
-            Log?.Invoke($"Command {command.Sequence} ({command.Action}) sent to {id}.");
+            Log?.Invoke($"Command {command.Sequence} ({command.Action}) sent to {id}.", id);
         return new(Protocol.Decode(report.ReplyKey, 65)!, Protocol.Encode(new ReplyBody("ok", deliver.Select(c =>
             new SignedCommand(Base64Url.EncodeToString(c.Payload), Base64Url.EncodeToString(c.Signature))).ToArray())));
     }
@@ -337,8 +536,8 @@ internal sealed partial class CollectorStore
             if (!reported && results.TryGetValue(current.Sequence, out var result))
             {
                 current = current with { Outcome = new(result.Status, result.Reason, result.Message, now) };
-                Log?.Invoke($"Command {current.Sequence} ({current.Action}) for {id}: {result.Status}" +
-                    (result.Reason == null ? "." : $" ({result.Reason})."));
+                Log?.Invoke($"Command {current.Sequence} ({current.Action}) for {id}: {Protocol.Printable(result.Status)}" +
+                    (result.Reason == null ? "." : $" ({Protocol.Printable(result.Reason)})."), id);
             }
             else if (current.Outcome == null && current.Sequence <= report.LastSequence)
             {
@@ -366,8 +565,11 @@ internal sealed partial class CollectorStore
         return updated.ToArray();
     }
 
-    // Returns the chain as normalized PEM after checking it against the host's signing request.
-    private static string CheckedChain(string pem, string request, DateTimeOffset now, out string detail)
+    // Returns the chain as normalized PEM after checking it against the host's signing request:
+    // the leaf holds the requested key, only requested names and is currently valid, and each
+    // certificate is signed by the next one.
+    private static string CheckedChain(string pem, byte[] requestKey, string[] requestNames, DateTimeOffset now,
+        out string detail)
     {
         var chain = new X509Certificate2Collection();
         try
@@ -380,23 +582,22 @@ internal sealed partial class CollectorStore
             {
                 throw new CollectorException("The certificate file is not valid PEM.");
             }
-            if (chain.Count is 0 or > 8)
-                throw new CollectorException("Provide the leaf certificate followed by at most 7 intermediates.");
+            if (chain.Count is 0 or > MaxChainCertificates)
+                throw new CollectorException($"Provide the leaf certificate followed by at most {MaxChainCertificates - 1} intermediates.");
             var leaf = chain[0];
             if (now < leaf.NotBefore.ToUniversalTime() || now >= leaf.NotAfter.ToUniversalTime())
                 throw new CollectorException("The leaf certificate is not valid at the current time.");
-            byte[] requested;
-            try
-            {
-                requested = CertificateRequest.LoadSigningRequestPem(request, HashAlgorithmName.SHA256)
-                    .PublicKey.ExportSubjectPublicKeyInfo();
-            }
-            catch (Exception e) when (e is CryptographicException or ArgumentException)
-            {
-                throw new CollectorException("The pending signing request is not valid.");
-            }
-            if (!requested.AsSpan().SequenceEqual(leaf.PublicKey.ExportSubjectPublicKeyInfo()))
+            if (!requestKey.AsSpan().SequenceEqual(leaf.PublicKey.ExportSubjectPublicKeyInfo()))
                 throw new CollectorException("The leaf certificate does not match the pending signing request.");
+            var san = leaf.Extensions.OfType<X509SubjectAlternativeNameExtension>().FirstOrDefault();
+            var extra = Names(leaf.SubjectName, san)
+                .Where(n => !requestNames.Contains(n, StringComparer.OrdinalIgnoreCase)).ToArray();
+            if (extra.Length > 0)
+                throw new CollectorException("The leaf certificate contains names that were not requested: " +
+                    string.Join(", ", extra.Select(Protocol.Printable)));
+            for (int i = 0; i + 1 < chain.Count; ++i)
+                if (!CertificateSignature.IssuedBy(chain[i], chain[i + 1]))
+                    throw new CollectorException($"Certificate {i + 1} of the chain is not issued by the certificate after it.");
             string text = string.Concat(chain.Select(c => c.ExportCertificatePem() + "\n"));
             if (text.Length > Protocol.MaxChainChars)
                 throw new CollectorException("The certificate chain is too large.");
@@ -408,6 +609,8 @@ internal sealed partial class CollectorStore
             foreach (var certificate in chain) certificate.Dispose();
         }
     }
+
+    private const int MaxChainCertificates = 5;
 
     private static string QueueName(string id) =>
         $"commands-{Convert.ToHexString(Base64Url.DecodeFromChars(id))}.json";

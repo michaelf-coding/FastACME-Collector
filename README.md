@@ -108,7 +108,7 @@ FastACME 2.6 supports `renew` only. The profile, signing request and certificate
 
 | Command | Capability | Effect on the host |
 | --- | --- | --- |
-| `command renew CLIENT_ID RENEWAL_ID [--force]` | `renew` | Renews when due, or now with `--force`. One forced renewal per renewal ID per 24 hours. |
+| `command renew CLIENT_ID RENEWAL_ID [--force]` | `renew` | Renews when due, or now with `--force`. Hosts limit renewal attempts per renewal ID. |
 | `command set-profile CLIENT_ID RENEWAL_ID PROFILE` | `challenge-profile` | Selects a challenge profile that the host defines. |
 | `command request-csr CLIENT_ID RENEWAL_ID` | `certificate` | Asks the host to create a key and a signing request. Read it with `csr`. |
 | `command install-certificate CLIENT_ID RENEWAL_ID --cert FILE` | `certificate` | Installs a CA-signed chain for the pending request. The private key never leaves the host. |
@@ -148,7 +148,9 @@ Every command accepts `--data PATH` to select the data directory. Run `./FastACM
 | `manage-key` | Create the management key, or show it after the passphrase is entered. |
 | `show CLIENT_ID` | Show a client's renewals, management state and commands. |
 | `csr CLIENT_ID RENEWAL_ID` | Print the signing request a host created. |
-| `command ACTION ...` | Queue, list or cancel management commands. |
+| `command ACTION ...` | Queue, list or cancel management commands. `--export FILE` writes an unsigned command instead. |
+| `sign-command --key FILE` | Sign an exported command on a machine that holds the management key file. |
+| `import-signature --in FILE --signature FILE` | Queue an exported command with its signature. |
 | `--version` | Print the collector version. |
 
 ## Security model
@@ -157,7 +159,7 @@ The reporting port accepts authenticated UDP fragments. The first accepted repor
 
 The application protocol uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Protect the pairing key as a secret. Whoever uses it first can claim that client ID. An authorized reporter can misstate its own inventory. Network observers can see endpoints, timing, client IDs and packet sizes. Use a VPN and firewall rules to limit exposure and denial-of-service risk.
 
-Management commands are signed with a key that is stored encrypted and used only by the command line. The `serve` process relays stored commands and cannot create or alter them. Commands never carry paths, scripts, credentials or private keys. Whoever holds the management key file and its passphrase can run the enabled actions on every managed host.
+Management commands are signed with a key that is stored encrypted and used only by the command line. The key can also stay on a separate machine, as described in [host management](docs/management.md#sign-commands-on-another-machine). The `serve` process relays stored commands and cannot create or alter them. Commands never carry paths, scripts, credentials or private keys. Whoever holds the management key file and its passphrase can run the enabled actions on every managed host.
 
 The optional read API runs separately and requires a trusted reader certificate. Neither HTTPS listener accepts reports. Reachable TCP ports can be detected even when TLS authentication fails.
 

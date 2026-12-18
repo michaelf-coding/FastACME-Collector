@@ -22,6 +22,7 @@ internal static class ManagementTests
         Points();
         Arguments();
         Store(Path.Combine(data, "store"));
+        Offline(Path.Combine(data, "offline"));
         await Udp(Path.Combine(data, "udp"));
         await Cli(Path.Combine(data, "cli"));
         Console.WriteLine("Management key, command queue, version 2 reply and known-answer tests passed.");
@@ -45,6 +46,59 @@ internal static class ManagementTests
         Reject<CryptographicException>(() => P256.Import(large), "invalid point import");
     }
 
+    // Commands signed on another machine with a copy of the management key file.
+    private static void Offline(string data)
+    {
+        var store = new CollectorStore(data);
+        store.Initialize(0);
+        Reject<CollectorException>(() => store.ExportCommand("AAAAAAAAAAAAAAAAAAAAAA", "renew", "renewal-a"),
+            "export without a management key");
+        store.CreateManagementKey(Passphrase);
+        string keyPem = File.ReadAllText(Path.Combine(data, "management", "management.key"));
+        string id = store.IssueKey().Split('.')[2];
+        using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var replyKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        var now = DateTimeOffset.UtcNow;
+        Check(Submit(store, signer, new(2, "report", id, now, Nonce(), "2.6.1", Point(replyKey), 0, ["renew"], null, [],
+            null, [new("a.example", now.AddDays(40), "ECDSA P-256", "http-01", "renewal-a")])) != null, "offline client");
+
+        // The private key leaves the collector. The public key stays for verification.
+        File.Delete(Path.Combine(data, "management", "management.key"));
+        Check(store.SignsOffline && !store.HasManagementKey &&
+            store.Status().Contains("public key only"), "offline signing state");
+        Reject<CollectorException>(() => store.CreateManagementKey(Passphrase), "no new key while the public key is pinned");
+        Reject<CollectorException>(() => store.QueueCommand(id, "renew", "renewal-a", Passphrase), "no local signing");
+
+        string request = store.ExportCommand(id, "renew", "renewal-a", force: true, lifetime: TimeSpan.FromHours(4));
+        Check(CollectorStore.DescribeRequest(request).Contains("\"renewalId\":\"renewal-a\""), "request description");
+        Check(CollectorStore.SignOffline(keyPem, Passphrase, null).StartsWith("Management key: fam1." +
+            Base64Url.EncodeToString(File.ReadAllBytes(Path.Combine(data, "management", "management.pub"))) +
+            Environment.NewLine, StringComparison.Ordinal), "offline key text");
+        Reject<CollectorException>(() => CollectorStore.SignOffline(keyPem, "wrong passphrase", request), "offline passphrase");
+        string signature = CollectorStore.SignOffline(keyPem, Passphrase, request);
+
+        using (var other = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+            Reject<CollectorException>(() => store.ImportSignature(request, Base64Url.EncodeToString(
+                ReportCommand.Sign(other, CommandRequest.Parse(request).Bytes))), "signature from another key");
+        var tampered = CommandRequest.Parse(request) is var parsed ? JsonSerializer.Serialize(parsed with
+        {
+            Payload = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(
+                Encoding.UTF8.GetString(parsed.Bytes).Replace("renewal-a", "renewal-b")))
+        }, JsonSerializerOptions.Web) : "";
+        Reject<CollectorException>(() => store.ImportSignature(tampered, signature), "modified command");
+
+        var queued = store.ImportSignature(request, signature);
+        var reply = Body(Submit(store, signer, new(2, "poll", id, now.AddSeconds(1), Nonce(), "2.6.1", Point(replyKey),
+            0, ["renew"])));
+        var delivered = reply.Commands.Single();
+        Check(queued.Sequence == 1 && queued.ExpiresAt - queued.IssuedAt == TimeSpan.FromHours(4) &&
+            Decode(Base64Url.DecodeFromChars(delivered.Payload)) is { Force: true, RenewalId: "renewal-a" } &&
+            ReportCommand.Verify(File.ReadAllBytes(Path.Combine(data, "management", "management.pub")),
+                Base64Url.DecodeFromChars(delivered.Payload), Base64Url.DecodeFromChars(delivered.Signature)),
+            "imported command delivered");
+        Reject<CollectorException>(() => store.ImportSignature(request, signature), "imported command used once");
+    }
+
     private static void Arguments()
     {
         string id = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(16));
@@ -59,6 +113,12 @@ internal static class ManagementTests
         Check(Options.Parse(["command", "list"]) is { Action: "list", Id: null }, "list arguments");
         Check(Options.Parse(["command", "install-certificate", id, "r", "--cert", "chain.pem"]).Certificate != null,
             "certificate argument");
+        Check(Options.Parse(["command", "renew", id, "r", "--export", "request.json"]).Export != null &&
+            Options.Parse(["sign-command", "--key", "management.key", "--in", "request.json", "--out", "s.txt"]) is
+                { Key: not null, Input: not null, Output: not null } &&
+            Options.Parse(["sign-command", "--key", "management.key"]).Input == null &&
+            Options.Parse(["import-signature", "--in", "request.json", "--signature", "s.txt"]) is
+                { Input: not null, Signature: not null }, "offline signing arguments");
         foreach (string[] invalid in new string[][]
         {
             ["command"], ["command", "unknown", id, "r"], ["command", "renew", id], ["command", "renew", "bad", "r"],
@@ -67,7 +127,12 @@ internal static class ManagementTests
             ["command", "renew", id, "r", "--cert", "chain.pem"], ["command", "cancel", id, "0"],
             ["command", "cancel", id, "x"], ["command", "list", id], ["command", "list", "--ttl", "3"],
             ["command", "renew", id, "r", "--ttl", "0"], ["command", "renew", id, "r", "--ttl", "721"],
-            ["show"], ["csr", id], ["status", "--force"], ["manage-key", "extra"], ["status", id]
+            ["show"], ["csr", id], ["status", "--force"], ["manage-key", "extra"], ["status", id],
+            ["command", "list", "--export", "x"], ["command", "cancel", id, "1", "--export", "x"], ["sign-command"],
+            ["sign-command", "--key", "-"], ["sign-command", "--key", "k", "--data", "d"],
+            ["sign-command", "--key", "k", "--signature", "s"], ["import-signature", "--in", "r"],
+            ["import-signature", "--signature", "s"], ["status", "--in", "r"], ["status", "--out", "o"],
+            ["manage-key", "--key", "k"]
         })
             Reject<CollectorException>(() => Options.Parse(invalid), "arguments " + string.Join(' ', invalid));
     }
@@ -249,6 +314,10 @@ internal static class ManagementTests
         Check(Submit(store, signer, Request(last: 40)) != null &&
             store.QueueCommand(id, "renew", "renewal-a", Passphrase).Sequence == 41, "sequence after queue loss");
         for (int i = 0; i < 15; ++i) store.QueueCommand(id, "renew", "renewal-b", Passphrase);
+        Reject<CollectorException>(() => store.QueueCommand(id, "renew", "renewal-a", Passphrase,
+            lifetime: TimeSpan.FromDays(30) + TimeSpan.FromSeconds(1)), "command lifetime above 30 days");
+        Reject<CollectorException>(() => store.QueueCommand(id, "renew", "renewal-a", Passphrase,
+            lifetime: TimeSpan.Zero), "empty command lifetime");
         Reject<CollectorException>(() => store.QueueCommand(id, "renew", "renewal-b", Passphrase), "open command limit");
         var ordered = Body(Submit(store, signer, Request(last: 40))).Commands
             .Select(c => Decode(Base64Url.DecodeFromChars(c.Payload)).Sequence).ToArray();
@@ -261,9 +330,29 @@ internal static class ManagementTests
         using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         string csr = new CertificateRequest("CN=a.example", hostKey, HashAlgorithmName.SHA256).CreateSigningRequestPem();
         Check(Submit(store, signer, Request(last: 56, requests: [new("renewal-a", csr)])) != null &&
-            store.PendingRequest(id, "renewal-a") == csr.Trim() &&
+            store.PendingRequest(id, "renewal-a") is { Pem: var pending, Summary: var summary } &&
+            pending == csr.Trim() && summary.Contains("Names: a.example") && summary.Contains("Subject: CN=a.example") &&
+            summary.Contains(Convert.ToHexString(SHA256.HashData(hostKey.ExportSubjectPublicKeyInfo()))) &&
             store.Describe(id).Contains("signing request pending"), "pending signing request");
         Reject<CollectorException>(() => store.PendingRequest(id, "renewal-b"), "no signing request");
+        string NamedRequest(params string[] names)
+        {
+            var request = new CertificateRequest("CN=b.example", otherKey, HashAlgorithmName.SHA256);
+            var san = new SubjectAlternativeNameBuilder();
+            foreach (var name in names) san.AddDnsName(name);
+            request.CertificateExtensions.Add(san.Build());
+            return request.CreateSigningRequestPem();
+        }
+        Check(Submit(store, signer, Request(last: 56, requests: [new("renewal-a", csr),
+            new("renewal-b", NamedRequest("b.example", "other.example"))])) != null, "request with a foreign name");
+        Reject<CollectorException>(() => store.PendingRequest(id, "renewal-b"), "signing request with a foreign name");
+        Reject<CollectorException>(() => store.QueueCommand(id, "installCertificate", "renewal-b", Passphrase,
+            certificateChain: Issue(NamedRequest("b.example", "other.example"), clock.UtcNow, 90, out _)),
+            "install for a request with a foreign name");
+        Check(Submit(store, signer, Request(last: 56, requests: [new("renewal-a", csr),
+            new("renewal-b", NamedRequest("B.example"))])) != null &&
+            store.PendingRequest(id, "renewal-b").Summary.Contains("Names: B.example" + Environment.NewLine),
+            "request with matching names in another case");
         string chain = Issue(csr, clock.UtcNow, days: 90, out string leaf);
         string foreign = Issue(new CertificateRequest("CN=a.example", otherKey, HashAlgorithmName.SHA256)
             .CreateSigningRequestPem(), clock.UtcNow, days: 90, out _);
@@ -273,6 +362,15 @@ internal static class ManagementTests
                 certificateChain: pem), "certificate chain: " + name);
         Reject<CollectorException>(() => store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase,
             certificateChain: string.Concat(Enumerable.Repeat(leaf, 9))), "chain length");
+        Reject<CollectorException>(() => store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase,
+            certificateChain: Issue(csr, clock.UtcNow, days: 90, out _, intermediates: 4)), "six certificates");
+        var ordered3 = Certificates(Issue(csr, clock.UtcNow, days: 90, out _, intermediates: 1));
+        Reject<CollectorException>(() => store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase,
+            certificateChain: ordered3[0] + ordered3[2] + ordered3[1]), "chain in the wrong order");
+        Reject<CollectorException>(() => store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase,
+            certificateChain: Issue(csr, clock.UtcNow, days: 90, out _, extraName: "c.example")), "leaf with an extra name");
+        Reject<CollectorException>(() => store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase,
+            certificateChain: leaf + Certificates(Issue(csr, clock.UtcNow, days: 90, out _))[1]), "leaf from another issuer");
         var install = store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase, certificateChain: chain);
         var installed = Decode(Base64Url.DecodeFromChars(Body(Submit(store, signer,
             Request(last: 56, requests: [new("renewal-a", csr)]))).Commands.Single().Payload));
@@ -283,7 +381,7 @@ internal static class ManagementTests
                 install.Detail!.Contains(parsed.GetCertHashString(HashAlgorithmName.SHA256)), "certificate payload");
 
         // A reply never exceeds its size limit. Later commands wait for the next request.
-        string wide = string.Concat(Enumerable.Repeat(leaf, 8));
+        string wide = Issue(csr, clock.UtcNow, days: 90, out _, intermediates: 3);
         Check(wide.Length > 3_000, "chain size for the limit test");
         for (int i = 0; i < 15; ++i)
             store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase, certificateChain: wide);
@@ -333,7 +431,7 @@ internal static class ManagementTests
         using var hostKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var cancel = new CancellationTokenSource();
         var listener = ReportListener.RunAsync(endpoint, store.Settings().ServerPkcs8, store.GetKey, store.Accept,
-            cancel.Token, store.AcceptManaged);
+            cancel.Token, store.AcceptManaged, limits: ListenerTests.Relaxed);
         try
         {
             if (listener.IsCompleted) await listener;
@@ -358,7 +456,7 @@ internal static class ManagementTests
             var renew = store.QueueCommand(id, "renew", "renewal-a", Passphrase);
             string chain = Issue(csr, now, days: 90, out string leaf);
             var install = store.QueueCommand(id, "installCertificate", "renewal-a", Passphrase,
-                certificateChain: chain + string.Concat(Enumerable.Repeat(leaf, 6)));
+                certificateChain: Issue(csr, now, days: 90, out _, intermediates: 3));
             using var second = new Exchange(pairing, signing);
             var poll = second.Pack(Request(second.ReplyKey));
             var reply = await second.Send(client, poll);
@@ -396,7 +494,7 @@ internal static class ManagementTests
         // Without a version 2 handler the listener stays silent for version 2 frames.
         using var legacyCancel = new CancellationTokenSource();
         var legacy = ReportListener.RunAsync(endpoint, store.Settings().ServerPkcs8, store.GetKey, store.Accept,
-            legacyCancel.Token);
+            legacyCancel.Token, limits: ListenerTests.Relaxed);
         try
         {
             if (legacy.IsCompleted) await legacy;
@@ -496,6 +594,18 @@ internal static class ManagementTests
             key.ImportPkcs8PrivateKey(Convert.FromBase64String(v[name].GetString()!), out _);
             return key;
         }
+
+        string[] Strings(string name) => v[name].EnumerateArray().Select(e => e.GetString()!).ToArray();
+        Check(Strings("textAccept").All(t => Protocol.IsValid(t, 200)) &&
+            !Strings("textReject").Any(t => Protocol.IsValid(t, 200)), "text rule vectors");
+        Check(Strings("websiteAccept").All(Protocol.IsWebsite) && !Strings("websiteReject").Any(Protocol.IsWebsite),
+            "website rule vectors");
+        Check(!Protocol.IsValid("a\ud800b", 200) && Protocol.Printable("a\u202eb\nc") == "a?b?c",
+            "ill-formed text and printable output");
+        foreach (var time in v["commandTimes"].EnumerateArray())
+            Check(Protocol.ValidCommandTimes(time.GetProperty("issuedAt").GetDateTimeOffset(),
+                time.GetProperty("expiresAt").GetDateTimeOffset(), time.GetProperty("now").GetDateTimeOffset()) ==
+                time.GetProperty("valid").GetBoolean(), "command time vector " + time.GetProperty("expiresAt"));
 
         byte[] secret = Hex("sharedSecret"), id = Hex("clientId");
         using var collector = Key("collectorKey");
@@ -618,6 +728,13 @@ internal static class ManagementTests
         v["managementFingerprint"] = Convert.ToHexString(SHA256.HashData(management));
         v["commandPayload"] = Encoding.UTF8.GetString(payload);
         v["commandSignature"] = Convert.ToHexString(commandSignature);
+        // Rule vectors are maintained by hand and carried over unchanged.
+        using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("vectors.json")!)
+        {
+            var current = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(stream)!;
+            foreach (var name in new[] { "textAccept", "textReject", "websiteAccept", "websiteReject", "commandTimes" })
+                v[name] = current[name];
+        }
         Console.WriteLine(JsonSerializer.Serialize(v, new JsonSerializerOptions
         {
             WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
@@ -702,18 +819,56 @@ internal static class ManagementTests
         }
     }
 
-    // Leaf for the public key of a signing request, followed by its issuer.
-    private static string Issue(string csr, DateTimeOffset notBefore, int days, out string leaf)
+    // Leaf for the public key of a signing request, followed by its intermediates and the root.
+    // Intermediates use RSA keys, which makes the chain larger.
+    private static string Issue(string csr, DateTimeOffset notBefore, int days, out string leaf,
+        int intermediates = 0, string? extraName = null)
     {
-        using var caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var caRequest = new CertificateRequest("CN=Test issuing CA", caKey, HashAlgorithmName.SHA256);
-        caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
-        using var ca = caRequest.CreateSelfSigned(notBefore.AddDays(-1), notBefore.AddDays(days + 1));
-        var request = CertificateRequest.LoadSigningRequestPem(csr, HashAlgorithmName.SHA256);
-        using var certificate = request.Create(ca, notBefore, notBefore.AddDays(days), RandomNumberGenerator.GetBytes(12));
-        leaf = certificate.ExportCertificatePem() + "\n";
-        return leaf + ca.ExportCertificatePem() + "\n";
+        var authorities = new List<(X509Certificate2 Certificate, X509SignatureGenerator Signer, IDisposable Key)>();
+        try
+        {
+            var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var rootRequest = new CertificateRequest("CN=Test root CA", rootKey, HashAlgorithmName.SHA256);
+            rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            authorities.Add((rootRequest.CreateSelfSigned(notBefore.AddDays(-1), notBefore.AddDays(days + 1)),
+                X509SignatureGenerator.CreateForECDsa(rootKey), rootKey));
+            for (int i = 0; i < intermediates; ++i)
+            {
+                var key = RSA.Create(2048);
+                var request = new CertificateRequest($"CN=Test intermediate CA {i + 1}", key, HashAlgorithmName.SHA256,
+                    RSASignaturePadding.Pkcs1);
+                request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+                var issuer = authorities[^1];
+                authorities.Add((request.Create(issuer.Certificate.SubjectName, issuer.Signer, notBefore.AddDays(-1),
+                    notBefore.AddDays(days + 1), RandomNumberGenerator.GetBytes(12)),
+                    X509SignatureGenerator.CreateForRSA(key, RSASignaturePadding.Pkcs1), key));
+            }
+            var leafRequest = CertificateRequest.LoadSigningRequestPem(csr, HashAlgorithmName.SHA256);
+            if (extraName != null)
+            {
+                var names = new SubjectAlternativeNameBuilder();
+                names.AddDnsName(extraName);
+                leafRequest.CertificateExtensions.Add(names.Build());
+            }
+            using var certificate = leafRequest.Create(authorities[^1].Certificate.SubjectName, authorities[^1].Signer,
+                notBefore, notBefore.AddDays(days), RandomNumberGenerator.GetBytes(12));
+            leaf = certificate.ExportCertificatePem() + "\n";
+            return leaf + string.Concat(Enumerable.Reverse(authorities)
+                .Select(a => a.Certificate.ExportCertificatePem() + "\n"));
+        }
+        finally
+        {
+            foreach (var authority in authorities)
+            {
+                authority.Certificate.Dispose();
+                authority.Key.Dispose();
+            }
+        }
     }
+
+    private static string[] Certificates(string pem) =>
+        pem.Split("-----END CERTIFICATE-----\n", StringSplitOptions.RemoveEmptyEntries)
+            .Select(part => part.TrimStart('\n') + "-----END CERTIFICATE-----\n").ToArray();
 
     private static byte[] OffCurve(ECDiffieHellman key)
     {

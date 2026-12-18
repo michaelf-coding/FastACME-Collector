@@ -7,12 +7,21 @@ using FastACME.Reporting;
 
 namespace FastACME.Collector;
 
+// Per-client admission limits. Transfers: transfers in progress per client. Envelopes: complete
+// envelopes per client that are decrypted per refill period. History: finished transfer IDs per
+// client whose fragments are dropped.
+internal sealed record ListenerLimits(int Transfers, int Envelopes, TimeSpan RefillPeriod, int History)
+{
+    public static readonly ListenerLimits Default = new(2, 6, TimeSpan.FromMinutes(1), 32);
+}
+
 internal static class ReportListener
 {
     // acceptManaged handles version 2 requests. Without it, version 2 frames are dropped.
     public static async Task RunAsync(IPEndPoint endpoint, byte[] serverPkcs8, Func<string, byte[]?> getKey,
         Func<string, byte[], byte[], byte[], bool> accept, CancellationToken cancellationToken,
-        Func<string, byte[], byte[], byte[], Reply?>? acceptManaged = null, Action<string>? log = null)
+        Func<string, byte[], byte[], byte[], Reply?>? acceptManaged = null, Action<string>? log = null,
+        ListenerLimits? limits = null)
     {
         using var server = ECDiffieHellman.Create();
         server.ImportPkcs8PrivateKey(serverPkcs8, out int consumed);
@@ -26,7 +35,7 @@ internal static class ReportListener
             ? IPAddress.Any : IPAddress.IPv6Any, 0);
         // One additional byte lets platforms truncating UDP reject oversized frames too.
         byte[] bytes = new byte[ReportFrame.Prefix + ReportFrame.Chunk + ReportFrame.Mac + 1];
-        var receiver = new Receiver(server, getKey, accept, acceptManaged);
+        var receiver = new Receiver(server, getKey, accept, acceptManaged, limits);
         int failures = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -57,23 +66,63 @@ internal static class ReportListener
         }
     }
 
-    private sealed class Transfer(byte[] header, EndPoint peer, int length)
+    private sealed class Transfer(byte[] header, EndPoint peer, int length, long deadline)
     {
         public readonly byte[] Header = header;
         public readonly EndPoint Peer = peer;
-        public readonly long Deadline = Environment.TickCount64 + 5000;
+        public readonly long Deadline = deadline;
         public readonly byte[] Body = new byte[length];
         public readonly bool[] Received = new bool[(length + ReportFrame.Chunk - 1) / ReportFrame.Chunk];
         public int Count;
+        public UInt128 Id => BinaryPrimitives.ReadUInt128BigEndian(Header.AsSpan(20, 16));
+    }
+
+    // Admission state of one enrolled client: transfers in progress, recently finished
+    // transfer IDs and the envelope budget.
+    private sealed class ClientState(int capacity, long now)
+    {
+        public readonly List<Transfer> Transfers = new(2);
+        private readonly Queue<UInt128> recent = new();
+        private readonly HashSet<UInt128> recentSet = new();
+        private double tokens = capacity;
+        private long refilled = now;
+
+        public bool Finished(UInt128 id) => recentSet.Contains(id);
+
+        public void Finish(Transfer transfer, int history)
+        {
+            Transfers.Remove(transfer);
+            if (!recentSet.Add(transfer.Id))
+                return;
+            recent.Enqueue(transfer.Id);
+            while (recent.Count > history)
+                recentSet.Remove(recent.Dequeue());
+        }
+
+        public bool TakeToken(ListenerLimits limits, long now)
+        {
+            tokens = Math.Min(limits.Envelopes,
+                tokens + (now - refilled) * limits.Envelopes / limits.RefillPeriod.TotalMilliseconds);
+            refilled = now;
+            if (tokens < 1)
+                return false;
+            tokens -= 1;
+            return true;
+        }
     }
 
     internal sealed class Receiver(ECDiffieHellman server, Func<string, byte[]?> getKey,
         Func<string, byte[], byte[], byte[], bool> accept,
-        Func<string, byte[], byte[], byte[], Reply?>? acceptManaged = null)
+        Func<string, byte[], byte[], byte[], Reply?>? acceptManaged = null, ListenerLimits? limits = null,
+        Func<long>? clock = null)
     {
-        // Entries are allocated only after the full frame MAC passes. One transfer per
-        // enrolled identity, with an additional global cap on in-flight memory.
-        private readonly Dictionary<string, Transfer> pending = new();
+        // Client state is allocated only after the full frame MAC passes. Each enrolled client may
+        // have a bounded number of transfers in progress, with a global cap on in-flight memory.
+        private const int MaxTransfers = 64;
+        private readonly ListenerLimits limits = limits ?? ListenerLimits.Default;
+        private readonly Func<long> clock = clock ?? (() => Environment.TickCount64);
+        private readonly Dictionary<string, ClientState> clients = new();
+        private int inFlight;
         private long lastWarning = -60_000;
         private long nextSweep;
 
@@ -84,17 +133,27 @@ internal static class ReportListener
             Console.Error.WriteLine("Unable to read or persist report state. Check storage permissions and free space.");
         }
 
+        // Moves transfers that passed their deadline into the finished history.
+        private void Sweep(long now)
+        {
+            foreach (var state in clients.Values)
+                foreach (var transfer in state.Transfers.Where(t => t.Deadline <= now).ToList())
+                {
+                    state.Finish(transfer, limits.History);
+                    --inFlight;
+                }
+        }
+
         internal byte[][]? Process(ReadOnlySpan<byte> bytes, EndPoint peer)
         {
             const int prefix = ReportFrame.Prefix;
             const int mac = ReportFrame.Mac;
             const int chunk = ReportFrame.Chunk;
-            var now = Environment.TickCount64;
+            var now = clock();
             if (now >= nextSweep)
             {
                 nextSweep = now + 1000;
-                foreach (var pair in pending)
-                    if (pair.Value.Deadline <= now) pending.Remove(pair.Key);
+                Sweep(now);
             }
             int version = ReportFrame.Version(bytes);
             if (bytes.Length <= prefix + mac || bytes.Length > prefix + chunk + mac ||
@@ -118,17 +177,35 @@ internal static class ReportListener
                 CryptographicOperations.ZeroMemory(admission);
                 if (!CryptographicOperations.FixedTimeEquals(digest, bytes[^mac..])) return null;
                 var header = bytes[..ReportFrame.Header];
-                if (!pending.TryGetValue(id, out var transfer) || !header.SequenceEqual(transfer.Header) ||
-                    transfer.Deadline <= now)
+                var transferId = BinaryPrimitives.ReadUInt128BigEndian(header[20..36]);
+                if (!clients.TryGetValue(id, out var state))
+                    clients[id] = state = new ClientState(limits.Envelopes, now);
+                if (state.Finished(transferId)) return null;
+                var transfer = state.Transfers.FirstOrDefault(t => t.Id == transferId);
+                if (transfer != null && (!header.SequenceEqual(transfer.Header) || transfer.Deadline <= now))
                 {
-                    if (transfer == null && pending.Count >= 64) return null;
-                    transfer = pending[id] = new Transfer(header.ToArray(), peer, length);
+                    if (transfer.Deadline <= now)
+                    {
+                        state.Finish(transfer, limits.History);
+                        --inFlight;
+                    }
+                    return null;
+                }
+                if (transfer == null)
+                {
+                    // A new transfer never replaces one in progress.
+                    if (state.Transfers.Count >= limits.Transfers || inFlight >= MaxTransfers) return null;
+                    transfer = new Transfer(header.ToArray(), peer, length, now + 5000);
+                    state.Transfers.Add(transfer);
+                    ++inFlight;
                 }
                 if (!transfer.Peer.Equals(peer) || transfer.Received[index]) return null;
                 part.CopyTo(transfer.Body.AsSpan(offset));
                 transfer.Received[index] = true;
                 if (++transfer.Count < transfer.Received.Length) return null;
-                pending.Remove(id);
+                state.Finish(transfer, limits.History);
+                --inFlight;
+                if (!state.TakeToken(limits, now)) return null;
                 var envelope = transfer.Body;
                 if (!P256.OnCurve(envelope.AsSpan(0, 65))) return null;
                 using var ephemeral = P256.Import(envelope.AsSpan(0, 65));

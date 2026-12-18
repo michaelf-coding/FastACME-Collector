@@ -42,6 +42,7 @@ internal static class ReadApi
             listen.Use(next => connection =>
                 connection.RemoteEndPoint is IPEndPoint peer && PrivateAddress(peer.Address)
                     ? next(connection) : Task.CompletedTask);
+            listen.Use(CollectorServer.PerAddressLimit());
             listen.UseHttps(new TlsHandshakeCallbackOptions
             {
                 OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions

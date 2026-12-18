@@ -67,6 +67,10 @@ try
     Check(!Submit(store, signer, id, report with { ReportedAt = now.AddMinutes(-6) }), "old timestamp");
     Check(!Submit(store, signer, id, report with { Certificates = [null!] }), "null row");
     Check(!Submit(store, signer, id, report with { Certificates = [example with { Website = new string('a', 254) }] }), "website limit");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { Website = "exa\u200Bmple.org" }] }), "website format character");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { Website = "example.org/path" }] }), "website host name");
+    Check(!Submit(store, signer, id, report with { Certificates = [example with { ChallengeType = "dns-01\u2028" }] }), "line separator");
+    Check(!Submit(store, signer, id, report with { FastAcmeVersion = "2.6.1\u202E" }), "version format character");
     Check(!Submit(store, signer, id, report with { Certificates = Enumerable.Repeat(example, 4097).ToArray() }), "row limit");
     Check(!Submit(store, signer, id, report with { Nonce = null! }), "null nonce");
     Check(!Submit(store, signer, id, report with { ClientId = null! }), "null id");
@@ -128,7 +132,9 @@ try
           ordered[rowThree..].Contains("class=\"expiry valid\""), "inclusive calendar month in leap year");
     await CheckDashboard(store, data.FullName, remote: false);
     await CheckDashboard(store, data.FullName, remote: true);
+    await HttpLimitTests.Run(store, data.FullName);
     await ApiTests.Run(store, data);
+    ListenerTests.Run(data.CreateSubdirectory("listener").FullName);
     await UdpTests.Run(data.CreateSubdirectory("udp").FullName);
     await ManagementTests.Run(data.CreateSubdirectory("management").FullName);
     await TlsTests.Run(data.CreateSubdirectory("tls").FullName);
@@ -318,7 +324,9 @@ static async Task CheckDashboard(CollectorStore store, string directory, bool re
     Check((await client.PostAsync("/v1/report", null)).StatusCode == HttpStatusCode.NotFound, "dashboard does not take reports");
     if (remote)
     {
-        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.Unauthorized, "authentication required on loopback");
+        using (var denied = await client.GetAsync("/"))
+            Check(denied.StatusCode == HttpStatusCode.Unauthorized && denied.Headers.ConnectionClose == true,
+                "authentication required on loopback and connection closed");
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
             Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
     }
