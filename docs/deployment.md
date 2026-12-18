@@ -49,6 +49,12 @@ Expand-Archive -LiteralPath $archive -DestinationPath .\collector-1.2.0
 
 [Collector 1.1.1](https://github.com/michaelf-coding/FastACME-Collector/releases/tag/v1.1.1) attests only `SHA256SUMS.txt`. For that release, verify the checksum file with `gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.1.1`. Then check the archive's SHA-256 digest against the exact filename in that list. Use the matching release's instructions for older versions.
 
+## Linux prerequisites
+
+The self-contained archive includes .NET 10. It still uses system libraries such as ICU and OpenSSL. Check the dependency list for your [Debian](https://learn.microsoft.com/en-us/dotnet/core/install/linux-debian#dependencies) or [Ubuntu](https://learn.microsoft.com/en-us/dotnet/core/install/linux-ubuntu-install) release, especially on a minimal server image.
+
+For a new installation, run `./FastACME.Collector --version` in the extracted directory before configuring a service. If startup reports that it cannot find ICU, install the ICU runtime package for that distribution and retry. Debian 12 uses `libicu72` and Debian 13 uses `libicu76`. For upgrades, follow the [backup and migration steps](#upgrade-to-the-separated-folder-layout) first.
+
 ## Build from source
 
 Skip this step for release archives. With the .NET 10 SDK, publish from the repository root into a fresh directory. The Linux x64 build includes both systemd units. For Windows x64, replace `linux-x64` with `win-x64`.
