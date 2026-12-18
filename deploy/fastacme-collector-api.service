@@ -16,6 +16,8 @@ WorkingDirectory=/var/lib/fastacme-collector
 ExecStart=/opt/fastacme-collector/FastACME.Collector api --data /var/lib/fastacme-collector --readers /etc/fastacme-collector/readers --listen 127.0.0.1 --port 49743
 ReadOnlyPaths=/var/lib/fastacme-collector /etc/fastacme-collector/readers
 InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json
+# Hidden when present at start. Only the command line signs management commands.
+InaccessiblePaths=-/var/lib/fastacme-collector/state/management.key
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 PrivateTmp=yes

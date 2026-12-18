@@ -9,16 +9,22 @@ using System.Text.Json;
 
 namespace FastACME.Collector;
 
-internal sealed class CollectorStore(string data, TimeProvider? clock = null)
+internal sealed partial class CollectorStore(string data, TimeProvider? clock = null)
 {
     private sealed record Identity(int Port, byte[] ServerPkcs8);
     private sealed record Access(byte[] Secret, DateTimeOffset? PendingUntil);
+
+    // Watermark is the timestamp of the latest accepted poll. Managed is present once a
+    // client has sent a version 2 request.
     private sealed record Client(string Id, Access Access, byte[]? PublicKey, Report? Snapshot,
-        DateTimeOffset? ReceivedAt, string[] Nonces);
+        DateTimeOffset? ReceivedAt, string[] Nonces, DateTimeOffset? Watermark = null, Managed? Managed = null);
 
     private readonly StateFiles files = new(data);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly object cacheLock = new();
+
+    // Receives one line per accepted or rejected request and per command event.
+    public Action<string>? Log { get; set; }
     private Dictionary<string, Access> keys = new();
     private long nextRefresh;
     private const string IdentityFile = "identity.json";
@@ -106,6 +112,7 @@ internal sealed class CollectorStore(string data, TimeProvider? clock = null)
         if (!files.Exists(name))
             throw new CollectorException("Unknown client ID.");
         files.Delete(name);
+        files.Delete(QueueName(id));
         lock (cacheLock) keys.Remove(id);
     }
 
@@ -114,6 +121,8 @@ internal sealed class CollectorStore(string data, TimeProvider? clock = null)
         var text = new StringBuilder().AppendLine($"UDP port: {ReadIdentity().Port}");
         using var certificate = LoadCertificate();
         text.AppendLine($"Dashboard certificate SHA256: {certificate.GetCertHashString(HashAlgorithmName.SHA256)}");
+        if (HasManagementKey)
+            text.AppendLine(ManagementKey().Split(Environment.NewLine)[1]);
         foreach (var name in files.ClientFiles().Order(StringComparer.Ordinal))
         {
             if (ReadClient(name) is not { } client)
@@ -123,7 +132,9 @@ internal sealed class CollectorStore(string data, TimeProvider? clock = null)
             }
             var status = client.Access.PendingUntil is { } until
                 ? (until <= time.GetUtcNow() ? "expired" : $"pending until {until:O}")
-                : $"paired, {client.Snapshot!.Certificates.Length} certificates, last updated {client.ReceivedAt:O}";
+                : $"paired, {client.Snapshot!.Certificates.Length} certificates, last updated {client.ReceivedAt:O}" +
+                  (client.Managed is { Capabilities.Length: > 0 } managed
+                      ? $", managed ({string.Join(", ", managed.Capabilities)})" : "");
             text.AppendLine($"{client.Id}  {status}");
         }
         return text.ToString();
@@ -180,20 +191,17 @@ internal sealed class CollectorStore(string data, TimeProvider? clock = null)
     // authorization under the process-shared lock before publishing a snapshot.
     public bool Accept(string id, byte[] publicKey, byte[] signature, byte[] body)
     {
-        if (body.Length > Protocol.MaxBodyBytes || publicKey.Length != 91 || signature.Length != 64 ||
-            Protocol.Decode(id, 16) == null || !Protocol.Verify(publicKey, signature, body) ||
-            Protocol.Parse(id, body) is not { } report)
-            return false;
+        if (!Signed(id, publicKey, signature, body))
+            return Rejected(id, "invalid signature");
+        if (Protocol.Parse(id, body) is not { } report)
+            return Rejected(id, "invalid report");
 
         using var guard = files.Lock();
         var now = time.GetUtcNow();
         var client = ReadClient(FileName(id));
-        if (client == null || client.Access.PendingUntil <= now ||
-            (client.PublicKey != null && !client.PublicKey.AsSpan().SequenceEqual(publicKey)) ||
-            (report.ReportedAt - now).Duration() > Protocol.ClockSkew ||
-            report.ReportedAt <= client.Snapshot?.ReportedAt || client.Nonces.Contains(report.Nonce))
-            return false;
-        Save(client with
+        if (Refusal(client, publicKey, report.ReportedAt, report.Nonce, now) is { } reason)
+            return Rejected(id, reason);
+        Save(client! with
         {
             Access = client.Access with { PendingUntil = null },
             PublicKey = publicKey,
@@ -201,7 +209,33 @@ internal sealed class CollectorStore(string data, TimeProvider? clock = null)
             ReceivedAt = now,
             Nonces = client.Nonces.Append(report.Nonce).TakeLast(64).ToArray()
         });
+        Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.");
         return true;
+    }
+
+    private static bool Signed(string id, byte[] publicKey, byte[] signature, byte[] body) =>
+        body.Length <= Protocol.MaxBodyBytes && publicKey.Length == 91 && signature.Length == 64 &&
+        Protocol.Decode(id, 16) != null && Protocol.Verify(publicKey, signature, body);
+
+    // Returns the reason a signed request is refused, or null when it is acceptable.
+    private static string? Refusal(Client? client, byte[] publicKey, DateTimeOffset reportedAt, string nonce,
+        DateTimeOffset now)
+    {
+        if (client == null) return "unknown client";
+        if (client.Access.PendingUntil <= now) return "pairing key expired";
+        if (client.PublicKey != null && !client.PublicKey.AsSpan().SequenceEqual(publicKey))
+            return "signing key mismatch";
+        if ((reportedAt - now).Duration() > Protocol.ClockSkew) return "clock difference above five minutes";
+        if (reportedAt <= client.Snapshot?.ReportedAt || reportedAt <= client.Watermark)
+            return "timestamp not newer than the last accepted request";
+        return client.Nonces.Contains(nonce) ? "repeated nonce" : null;
+    }
+
+    // Callers hold a valid client secret. The reason never reaches the sender.
+    private bool Rejected(string id, string reason)
+    {
+        Log?.Invoke($"Request rejected from {id}: {reason}.");
+        return false;
     }
 
     public IReadOnlyList<DashboardRow> Rows()

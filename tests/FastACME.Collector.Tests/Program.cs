@@ -7,6 +7,12 @@ using System.Text;
 using System.Text.Json;
 using FastACME.Collector;
 
+if (args is ["--vectors"])
+{
+    ManagementTests.WriteVectors();
+    return;
+}
+
 var data = Directory.CreateTempSubdirectory("FastACME-Collector-tests-");
 try
 {
@@ -119,6 +125,7 @@ try
     await CheckDashboard(store, data.FullName, remote: true);
     await ApiTests.Run(store, data);
     await UdpTests.Run(data.CreateSubdirectory("udp").FullName);
+    await ManagementTests.Run(data.CreateSubdirectory("management").FullName);
     await CheckProcesses(data.CreateSubdirectory("processes").FullName);
     Console.WriteLine("Collector storage, report validation and HTTPS dashboard tests passed.");
 }

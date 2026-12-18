@@ -8,7 +8,7 @@ using FastACME.Reporting;
 
 internal static class UdpTests
 {
-    private sealed record Request(byte[][] Fragments, byte[] ExpectedAck);
+    internal sealed record Request(byte[][] Fragments, byte[] ExpectedAck);
 
     public static async Task Run(string data)
     {
@@ -82,7 +82,7 @@ internal static class UdpTests
         }
     }
 
-    private static Request Pack(string[] pairing, ECDsa signing, Report report,
+    internal static Request Pack(string[] pairing, ECDsa signing, Report report,
         bool alterPayload = false, bool alterSignature = false)
     {
         using var server = ECDiffieHellman.Create();
@@ -104,7 +104,7 @@ internal static class UdpTests
         return new(parts, cipher.Acknowledge(header));
     }
 
-    private static async Task<byte[]> Send(UdpClient client, Request request)
+    internal static async Task<byte[]> Send(UdpClient client, Request request)
     {
         foreach (var part in request.Fragments) await client.SendAsync(part);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));

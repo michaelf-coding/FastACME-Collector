@@ -6,6 +6,9 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../../docs/protocol-vectors.json" LogicalName="vectors.json" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../../src/FastACME.Collector/FastACME.Collector.csproj" />
   </ItemGroup>
 </Project>

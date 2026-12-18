@@ -15,6 +15,8 @@ RuntimeDirectoryMode=0700
 Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/run/fastacme-collector
 WorkingDirectory=/var/lib/fastacme-collector
 ExecStart=/opt/fastacme-collector/FastACME.Collector serve --data /var/lib/fastacme-collector --web-listen 127.0.0.1 --web-port 9443
+# Hidden when present at start. Only the command line signs management commands.
+InaccessiblePaths=-/var/lib/fastacme-collector/state/management.key
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 PrivateTmp=yes

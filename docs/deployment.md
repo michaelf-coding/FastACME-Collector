@@ -37,7 +37,7 @@ sudo systemctl enable --now fastacme-collector.service
 sudo systemctl status fastacme-collector.service
 ```
 
-Use an unprivileged UDP port. The unit drops Linux capabilities. For administration, replace `status` below with `key` or `revoke CLIENT_ID` as needed.
+Use an unprivileged UDP port. The unit drops Linux capabilities. `serve` writes accepted and rejected requests to standard error, which the journal keeps. Read them with `journalctl -u fastacme-collector.service`. For administration, replace `status` below with `key` or `revoke CLIENT_ID` as needed.
 
 ```sh
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --data /var/lib/fastacme-collector
@@ -53,6 +53,6 @@ For direct access over a VPN, also set `--web-listen` to the private interface I
 
 ## State and recovery
 
-Without `--data`, state lives under `FastACME-Collector/state` in the account's local application data directory. With `--data PATH`, it lives under `PATH/state`. Keep it on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Files include the reporting private key, TLS identity, derived client secrets, signing public keys, replay state and latest snapshots.
+Without `--data`, state lives under `FastACME-Collector/state` in the account's local application data directory. With `--data PATH`, it lives under `PATH/state`. Keep it on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Files include the reporting private key, TLS identity, derived client secrets, signing public keys, replay state and latest snapshots. With [host management](management.md) they also include the passphrase-encrypted management key and the signed command queues.
 
-Stop both processes before making a consistent, encrypted backup. Restore the whole directory with the original account permissions. A restored backup can bring back revoked clients and older replay state. Review `status` and repeat any affected revocations before reopening access. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery.
+Stop both processes before making a consistent, encrypted backup. Restore the whole directory with the original account permissions. A restored backup can bring back revoked clients and older replay state. Review `status` and repeat any affected revocations before reopening access. Review `command list` as well and cancel restored commands that should not run. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery.
