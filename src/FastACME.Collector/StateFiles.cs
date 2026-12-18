@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text.RegularExpressions;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
@@ -9,7 +11,7 @@ namespace FastACME.Collector;
 // the TLS identity and command queues. Separate folders hold the management key, client
 // secrets and the published certificate rows, so that each process unit can be given access
 // to only the folders it needs.
-internal sealed class StateFiles(string data, string name = StateFiles.State)
+internal sealed partial class StateFiles(string data, string name = StateFiles.State)
 {
     public const string State = "state";
     public const string Management = "management";
@@ -18,8 +20,13 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
 
     private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    // Temporary files of a write in progress. A file older than the grace period was left by a
+    // process that stopped between creating and renaming it.
+    private const string TemporaryPrefix = ".tmp-";
+    private static readonly TimeSpan TemporaryGrace = TimeSpan.FromMinutes(10);
     private readonly string folder = Path.Combine(data, name);
     private bool ownerVerified;
+    private bool swept;
 
     public string FolderPath => folder;
 
@@ -99,7 +106,35 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         }
         // Only an administrator can change the owner of an existing folder. Check it once per process.
         ownerVerified = true;
+        if (!swept)
+        {
+            swept = true;
+            RemoveAbandoned();
+        }
     }
+
+    // Removes temporary files that an interrupted write left behind. Earlier versions named them
+    // with Path.GetRandomFileName, which no file of the collector resembles.
+    private void RemoveAbandoned()
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - TemporaryGrace;
+            foreach (var file in new DirectoryInfo(folder).EnumerateFiles())
+            {
+                if ((file.Name.StartsWith(TemporaryPrefix, StringComparison.Ordinal) || LegacyTemporary().IsMatch(file.Name)) &&
+                    file.LastWriteTimeUtc < cutoff && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    file.Delete();
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // A later process retries. Leftover files are private to the collector account.
+        }
+    }
+
+    [GeneratedRegex("^[a-z0-5]{8}\\.[a-z0-5]{3}$")]
+    private static partial Regex LegacyTemporary();
 
     private string Label => name switch
     {
@@ -161,7 +196,8 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
             throw new CollectorException("The staged identity must be a private file in the state directory.");
         try
         {
-            File.Move(path, Path.Combine(folder, active), overwrite: true);
+            MoveReplacing(path, Path.Combine(folder, active));
+            SyncFolder();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -202,9 +238,11 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         return bytes;
     }
 
+    // Writes through a flushed temporary file and a rename, then syncs the folder so that the
+    // rename survives a power failure.
     public void Write(string name, byte[] bytes)
     {
-        string temporary = Path.Combine(folder, Path.GetRandomFileName());
+        string temporary = Path.Combine(folder, TemporaryPrefix + Path.GetRandomFileName());
         try
         {
             using (var stream = OpenPrivate(temporary, FileMode.CreateNew))
@@ -212,11 +250,51 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temporary, Path.Combine(folder, name), overwrite: true);
+            MoveReplacing(temporary, Path.Combine(folder, name));
+            SyncFolder();
         }
         finally
         {
             File.Delete(temporary);
         }
     }
+
+    // On Windows, replacing a file fails while another process has it open, even with delete
+    // sharing. Readers hold files only briefly, so a short retry succeeds.
+    private static void MoveReplacing(string source, string target)
+    {
+        for (int attempt = 1; ; ++attempt)
+        {
+            try
+            {
+                File.Move(source, target, overwrite: true);
+                return;
+            }
+            catch (Exception e) when (OperatingSystem.IsWindows() && attempt < 50 &&
+                e is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(20);
+            }
+        }
+    }
+
+    private void SyncFolder()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // NTFS journals the rename. There is no directory handle to flush.
+        int handle = Open(folder, 0);
+        if (handle < 0)
+            return;
+        try { _ = Fsync(handle); }
+        finally { _ = Close(handle); }
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int Open(string path, int flags);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int Fsync(int handle);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int Close(int handle);
 }

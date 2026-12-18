@@ -10,14 +10,45 @@ using FastACME.Collector;
 if (args is ["--vectors"])
 {
     ManagementTests.WriteVectors();
-    return;
+    return 0;
+}
+
+// --filter TEXT runs the sections whose name contains TEXT. --fuzz N sets the fuzzing iterations.
+int iterations = 2000;
+for (int i = 0; i < args.Length; ++i)
+{
+    if (args[i] == "--filter" && i + 1 < args.Length) Test.Filter = args[++i];
+    else if (args[i] == "--fuzz" && i + 1 < args.Length && int.TryParse(args[i + 1], out iterations)) ++i;
+    else
+    {
+        Console.Error.WriteLine("Usage: [--filter TEXT] [--fuzz N] | --vectors");
+        return 2;
+    }
 }
 
 var data = Directory.CreateTempSubdirectory("FastACME-Collector-tests-");
 try
 {
-    CheckUnits();
-    CheckUpgrade(data.CreateSubdirectory("upgrade").FullName);
+    await Test.Section("systemd units", CheckUnits);
+    await Test.Section("upgrade from earlier layouts", () => CheckUpgrade(data.CreateSubdirectory("upgrade").FullName));
+    await Test.Section("storage, validation, dashboard and API", () => CheckStorage(data));
+    await Test.Section("state files", () => FileTests.Run(data.CreateSubdirectory("files").FullName));
+    await Test.Section("listener admission", () => ListenerTests.Run(data.CreateSubdirectory("listener").FullName));
+    await Test.Section("UDP exchange", () => UdpTests.Run(data.CreateSubdirectory("udp").FullName));
+    await Test.Section("management", () => ManagementTests.Run(data.CreateSubdirectory("management").FullName));
+    await Test.Section("TLS identity", () => TlsTests.Run(data.CreateSubdirectory("tls").FullName));
+    await Test.Section("processes", () => CheckProcesses(data.CreateSubdirectory("processes").FullName));
+    await Test.Section("RFC 9180 known answers", CipherTests.Run);
+    await Test.Section("fuzzing", () => FuzzTests.Run(data.CreateSubdirectory("fuzz").FullName, iterations));
+}
+finally
+{
+    data.Delete(recursive: true);
+}
+return Test.Summary();
+
+static async Task CheckStorage(DirectoryInfo data)
+{
     var clock = new TestClock();
     var store = new CollectorStore(data.FullName, clock);
     var port = store.Initialize(0);
@@ -113,7 +144,20 @@ try
         "<key>", "<challenge>", "<version>", "<client>")], now);
     foreach (var field in new[] { "site", "key", "challenge", "version", "client" })
         Check(html.Contains($"&lt;{field}&gt;") && !html.Contains($"<{field}>"), "dashboard escaped " + field);
-    Check(html.Contains("2h 5m ago") && html.Contains("Expired"), "dashboard expiry and age");
+    Check(html.Contains("2h 5m ago") && html.Contains("Expired") && !html.Contains("class=\"age stale\""),
+        "dashboard expiry and age");
+    var quiet = Dashboard.Render([
+        new DashboardRow("old.example", now.AddDays(40), now.AddHours(-75), "RSA 2048", "dns-01", "2.6.0", "a", "Web server"),
+        new DashboardRow("new.example", now.AddDays(40), now.AddMinutes(-7), "RSA 2048", "dns-01", "2.6.0", "b")], now);
+    Check(quiet.Contains("3d 3h ago") && quiet.Contains("7m ago") &&
+        System.Text.RegularExpressions.Regex.Matches(quiet, "class=\"age stale\"").Count == 1 &&
+        quiet.Contains("1 host has not reported for more than 2 days"), "stale rows marked in days");
+    Check(!Dashboard.Render([new DashboardRow("old.example", now.AddDays(40), now.AddHours(-75),
+        "RSA 2048", "dns-01", "2.6.0", "a")], now, staleHours: 96).Contains("class=\"age stale\""),
+        "configurable stale threshold");
+    Check(quiet.Contains("<bdi class=label>Web server</bdi><code>a</code>"), "client label shown");
+    Check(Dashboard.Age(TimeSpan.FromMinutes(59)) == "59m ago" && Dashboard.Age(TimeSpan.FromHours(47.5)) == "47h 30m ago" &&
+        Dashboard.Age(TimeSpan.FromDays(90)) == "90d 0h ago", "age format");
     var cutoff = new DateTimeOffset(2028, 1, 31, 10, 0, 0, TimeSpan.Zero);
     DashboardRow Site(string host, DateTimeOffset expiry) =>
         new(host, expiry, cutoff, "RSA 2048", "dns-01", "2.5.0", "client");
@@ -130,20 +174,43 @@ try
     Check(ordered[rowOne..rowTwo].Contains("class=\"expiry expired\"") &&
           ordered[rowTwo..rowThree].Contains("class=\"expiry soon\"") &&
           ordered[rowThree..].Contains("class=\"expiry valid\""), "inclusive calendar month in leap year");
+
+    // Labels, offsets and row order.
+    var labelled = store.IssueKey("Edge \u05D0 proxy").Split('.')[2];
+    Reject(() => store.IssueKey(new string('x', 65)), "label length");
+    Reject(() => store.SetLabel(labelled, "bad\u202Elabel"), "label format character");
+    using (var labeller = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+    {
+        var offset = new DateTimeOffset(clock.UtcNow.UtcDateTime.AddDays(30), TimeSpan.Zero).ToOffset(TimeSpan.FromHours(2));
+        Check(Submit(store, labeller, labelled, new Report(labelled, clock.UtcNow, Nonce(), "2.7.0", [
+            new CertificateRow("b.example", offset, "RSA 2048", "http-01"),
+            new CertificateRow("A.example", offset, "RSA 2048", "http-01"),
+            new CertificateRow("a.example", offset.AddDays(1), "RSA 2048", "http-01")])), "labelled client report");
+        var rows = store.PublishedRows();
+        Check(rows.All(r => r.ExpiresAt.Offset == TimeSpan.Zero && r.LastUpdated.Offset == TimeSpan.Zero) &&
+            rows.Select(r => r.Website).SequenceEqual(["A.example", "a.example", "b.example"]) &&
+            rows.All(r => r.ClientLabel == "Edge \u05D0 proxy") && store.Rows().SequenceEqual(rows),
+            "API rows in UTC, in a stable order and labelled");
+        store.SetLabel(labelled, null);
+        Check(store.PublishedRows().All(r => r.ClientLabel == null) && store.Rows().All(r => r.ClientLabel == null),
+            "label cleared");
+        Check(Options.Parse(["label", labelled, "Mail"]) is { Command: "label", Arguments: ["Mail"] } &&
+            Options.Parse(["label", labelled, "--clear"]) is { Clear: true, Arguments: [] } &&
+            Options.Parse(["key", "--label", "Mail"]).Label == "Mail" &&
+            Options.Parse(["serve", "--stale-after", "72"]).StaleHours == 72 &&
+            Options.Parse(["rotate-reporting-key", "--retire", "--force"]) is { Retire: true, Force: true },
+            "new command-line options");
+        Reject(() => Options.Parse(["label", labelled, "Mail", "--clear"]), "label and clear");
+        Reject(() => Options.Parse(["rotate-reporting-key", "--force"]), "force without retire");
+        Reject(() => Options.Parse(["status", "--stale-after", "72"]), "stale threshold outside serve");
+        Reject(() => Options.Parse(["serve", "--stale-after", "0"]), "stale threshold range");
+        store.Revoke(labelled);
+    }
+
     await CheckDashboard(store, data.FullName, remote: false);
     await CheckDashboard(store, data.FullName, remote: true);
     await HttpLimitTests.Run(store, data.FullName);
     await ApiTests.Run(store, data);
-    ListenerTests.Run(data.CreateSubdirectory("listener").FullName);
-    await UdpTests.Run(data.CreateSubdirectory("udp").FullName);
-    await ManagementTests.Run(data.CreateSubdirectory("management").FullName);
-    await TlsTests.Run(data.CreateSubdirectory("tls").FullName);
-    await CheckProcesses(data.CreateSubdirectory("processes").FullName);
-    Console.WriteLine("Collector storage, report validation and HTTPS dashboard tests passed.");
-}
-finally
-{
-    data.Delete(recursive: true);
 }
 
 static void CheckUnits()
@@ -252,7 +319,7 @@ static void CheckUpgrade(string directory)
         var names = document.RootElement.EnumerateArray().SelectMany(row => row.EnumerateObject())
             .Select(property => property.Name).ToHashSet();
         Check(names.SetEquals(["Website", "ExpiresAt", "LastUpdated", "CertificateType", "ChallengeType",
-            "FastAcmeVersion", "ClientId"]), "published rows hold no secret fields");
+            "FastAcmeVersion", "ClientId", "ClientLabel"]), "published rows hold no secret fields");
     }
     store.Revoke(id);
     Check(!File.Exists(Path.Combine(directory, "rows", $"client-{Convert.ToHexString(client)}.json")) &&
@@ -298,7 +365,6 @@ static async Task CheckProcesses(string directory)
     Check(racing.Count(value => value) == 1, "atomic first key binding");
     await Task.WhenAll(ids.Select(id => Execute("revoke", id)));
     Check(ids.All(id => new CollectorStore(directory).GetKey(id) == null), "simultaneous revocation");
-    Console.WriteLine("Cross-process issuance, binding and revocation tests passed.");
 }
 
 static string Nonce() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(16));
@@ -346,17 +412,9 @@ static async Task CheckDashboard(CollectorStore store, string directory, bool re
     await app.StopAsync();
 }
 
-static void Check(bool passed, string name)
-{
-    if (!passed) throw new Exception($"Check failed: {name}");
-}
+static void Check(bool passed, string name) => Test.Check(passed, name);
 
-static void Reject(Action operation, string name)
-{
-    try { operation(); }
-    catch (CollectorException) { return; }
-    throw new Exception($"Expected rejection: {name}");
-}
+static void Reject(Action operation, string name) => Test.Reject(operation, name);
 
 internal sealed class TestClock : TimeProvider
 {

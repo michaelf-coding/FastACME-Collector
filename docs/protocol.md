@@ -40,7 +40,7 @@ A request is one encrypted envelope, split into datagrams.
 | --- | --- | --- |
 | 0 | 4 | Marker: `FAC1` or `FAC2` |
 | 4 | 16 | Client ID |
-| 20 | 16 | Transfer ID, random per request |
+| 20 | 16 | Transfer ID, unique per request. See [transfer ID](#transfer-id). |
 | 36 | 4 | Envelope length in bytes |
 | 40 | 2 | Fragment index, from 0 |
 | 42 | 1 to 1,100 | Envelope bytes at offset `index * 1100` |
@@ -50,9 +50,19 @@ The first 40 bytes are the header. They are identical in every datagram of a req
 
 The HMAC key is `HKDF(ikm = shared secret, salt = empty, info = "FastACME/v<v>/fragment", 32 bytes)`.
 
-The collector checks the HMAC before it allocates reassembly state. It keeps at most 2 transfers in progress per client and 64 in total. A fragment that would start a third transfer for a client is dropped and does not replace a transfer in progress. The collector discards a transfer that is incomplete after 5 seconds.
+The collector checks the HMAC before it allocates reassembly state. It keeps at most 2 transfers in progress per client, and at most 512 transfers and 64 MiB of reassembly memory in total. A fragment that would start a third transfer for a client is dropped and does not replace a transfer in progress. The collector discards a transfer that is incomplete after 5 seconds.
 
-Per client, the collector remembers the last 32 transfer IDs that completed or expired and drops later fragments with those IDs. It decrypts at most 6 complete envelopes per client per minute, refilled continuously, and silently drops the rest. These limits admit the reporter's retry schedule: a version 1 report makes at most 4 attempts, 2.5 seconds apart, and a version 2 exchange makes at most 2 attempts, 5 seconds apart. Each attempt uses a new transfer ID.
+Per client, the collector remembers the last 32 untimed transfer IDs that completed or expired, and every timed transfer ID until its transfer time leaves the window. It drops later fragments with those IDs. It decrypts at most 6 complete envelopes per client per minute, refilled continuously, and silently drops the rest. These limits admit the reporter's retry schedule: a version 1 report makes at most 4 attempts, 2.5 seconds apart, and a version 2 exchange makes at most 2 attempts, 5 seconds apart. Each attempt uses a new transfer ID.
+
+The collector authenticates and reassembles fragments as they arrive and queues complete envelopes, at most 64, for decryption, storage and the answer. Envelopes are answered in arrival order. When the queue is full, the collector drops further envelopes and logs it.
+
+### Transfer ID
+
+A reporter sets the first 8 bytes of the transfer ID to the Unix time in seconds at which it sends the request, as a signed big-endian integer, and fills the remaining 8 bytes at random. Such a transfer ID is **timed**. Reporters without this feature use 16 random bytes, which fall within the window below with negligible probability.
+
+The collector treats a transfer ID as timed when its first 8 bytes are within 5 minutes of the collector clock. After the collector has accepted a request with a timed transfer ID from a client, it requires timed transfer IDs from that client. It then drops, before reassembly, every fragment of that client whose transfer time is more than 5 minutes from its clock, and every fragment of a timed transfer that already finished. A recorded request therefore cannot be decrypted again, and a stale one costs only the fragment HMAC.
+
+The requirement is stored with the client. A host that changes back to a reporter without timed transfer IDs must be paired again.
 
 ### Envelope
 
@@ -89,11 +99,29 @@ signature = ECDSA over the body bytes
 }
 ```
 
-The collector parses a version 1 body strictly. An unknown or duplicate property rejects the report. `nonce` is 16 random bytes in base64url.
+A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId` and `challengeProfile` reject the report. Collector versions after 1.2.0 ignore other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
 
 ### Version 1 acknowledgement
 
 The collector answers an accepted version 1 report with one 18-byte datagram: `ok` sealed with AES-128-GCM and the header as associated data. The 16-byte key and 12-byte nonce are the first 28 bytes of the HPKE secret export with context `FastACME/v1/ack`.
+
+### Version 1 status
+
+Collector versions after 1.2.0 also send a status datagram in two cases: after a refused report that passed [acceptance rule 1](#acceptance-rules-at-the-collector), and before the acknowledgement of an accepted report that used the previous [reporting key](#reporting-key-rotation).
+
+```
+status datagram = AES-128-GCM(key, nonce, plaintext = status body, aad = header)
+key, nonce      = first 16 and next 12 bytes of the HPKE secret export with context "FastACME/v1/status", 28 bytes
+```
+
+The status body is UTF-8 JSON of at most 512 bytes:
+
+```json
+{"status":"rejected","reason":"stale"}
+{"status":"ok","reportingKey":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE..."}
+```
+
+`status` is `rejected` with a [reason code](#reason-codes), or `ok` with `reportingKey`, the base64url SPKI of the current collector reporting key. A reporter ignores properties it does not know. A status datagram never equals the acknowledgement, so a reporter that does not know status datagrams ignores it and waits for the acknowledgement as before.
 
 ## Version 2
 
@@ -146,7 +174,7 @@ A `poll` is rejected until the client has sent one `report`. The first request o
 
 ### Reply
 
-The collector answers every accepted version 2 request, and only an accepted one, with a reply. A request that fails any acceptance rule receives no reply.
+The collector answers every accepted version 2 request with a reply. A request that passed [acceptance rule 1](#acceptance-rules-at-the-collector) but was refused receives a reply with status `rejected`, if its body contains a valid `replyKey`. Any other request receives no reply.
 
 ```
 reply envelope = point || ciphertext || tag
@@ -174,7 +202,13 @@ A reply envelope is at most 65,536 bytes. The reporter waits 5 seconds for all f
 { "status": "ok", "commands": [ { "payload": "<base64url>", "signature": "<base64url>" } ] }
 ```
 
-`status` is `ok`. `commands` holds the open commands of that client in ascending sequence order. Commands that do not fit the size limit follow in a later reply.
+`status` is `ok` or `rejected`. For `ok`, `commands` holds the open commands of that client in ascending sequence order. Commands that do not fit the size limit follow in a later reply. For `rejected`, `commands` is empty and `reason` holds a [reason code](#reason-codes):
+
+```json
+{ "status": "rejected", "commands": [], "reason": "clock" }
+```
+
+An `ok` reply to a request that used the previous [reporting key](#reporting-key-rotation) also carries `reportingKey`, the base64url SPKI of the current collector reporting key. A reporter that predates these properties treats a `rejected` reply as no reply and ignores `reportingKey`.
 
 ### Command
 
@@ -241,9 +275,9 @@ A host result replaces `cancelled`, `expired` and `lost`, because a command may 
 
 ## Acceptance rules at the collector
 
-The collector accepts a request only if all of these hold. It records nothing and sends nothing otherwise. For a request that passed rule 1, it writes the reason to its log.
+The collector accepts a request only if all of these hold. Otherwise it changes no state. For a request that passed rule 1, it writes the reason to its log and answers with the reason code: a [status datagram](#version-1-status) for version 1 and a [`rejected` reply](#reply-body) for version 2. A request that fails rule 1 receives nothing, so only a holder of the client's shared secret learns a reason.
 
-1. Every fragment has a valid HMAC for a known client ID, and the envelope decrypts.
+1. Every fragment has a valid HMAC for a known client ID, its transfer ID passes the [transfer ID](#transfer-id) checks, and the envelope decrypts with the current or the previous reporting key.
 2. The signature verifies, and the signing key equals the key bound to the client ID, if one is bound.
 3. The body is valid for its version, and `clientId` equals the client ID in the header.
 4. `reportedAt` is within 5 minutes of the collector clock.
@@ -251,11 +285,37 @@ The collector accepts a request only if all of these hold. It records nothing an
 6. `nonce` is not among the last 64 accepted nonces.
 7. For a pending client, the pairing key has not expired.
 
+A version 2 `poll` from a client that has not sent a `report` yet is also refused.
+
+### Reason codes
+
+| Code | Meaning |
+| --- | --- |
+| `signature` | The signature does not verify, or the signing key differs from the bound key (rule 2). |
+| `invalid` | The body is not valid for its version (rule 3). |
+| `clock` | `reportedAt` differs from the collector clock by more than 5 minutes (rule 4). |
+| `stale` | `reportedAt` is not later than the last accepted request (rule 5). A reporter whose clock moved backward is refused until its clock passes that time. |
+| `duplicate` | The nonce was used before (rule 6). |
+| `expired` | The pairing key expired before the first report (rule 7). |
+| `no-report` | A `poll` arrived before the first `report`. |
+
+A reporter may log the code. It does not retry `signature`, `invalid` or `expired` without a change.
+
+## Reporting key rotation
+
+`rotate-reporting-key` creates a new collector reporting key and keeps the previous one. During the rotation, the collector decrypts requests with either key, and new pairing keys contain the new key. For each client, it records which key decrypted the latest accepted request.
+
+When an accepted request used the previous key, the answer announces the new key: `reportingKey` in a version 1 [status datagram](#version-1-status) or in a version 2 [reply body](#reply-body). The announcement is authenticated by the request context, which requires the client's shared secret. A reporter that supports rotation replaces its pinned collector key with the announced key after it has verified the answer, and uses it from the next request.
+
+`rotate-reporting-key --retire` deletes the previous key. It refuses while a paired client, or a pending client whose pairing key contains the previous key, has not used the new key, unless `--force` is given. A client that has not moved must be paired again. Rotation does not change shared secrets. After a suspected disclosure of collector state, pair every client again.
+
 ## Limits
 
 | Item | Limit |
 | --- | --- |
 | Request body | 1 MiB, 4,096 certificate rows |
+| Transfers in progress | 2 per client, 512 and 64 MiB of reassembly memory in total |
+| Complete envelopes waiting for storage | 64 |
 | Reply envelope | 65,536 bytes |
 | Open commands per client | 16 |
 | `commandResults` per request | 64 |
@@ -273,6 +333,8 @@ Every text field in a request body, such as `website`, `certificateType`, `chall
 
 ## Test vectors
 
-[`protocol-vectors.json`](protocol-vectors.json) holds fixed keys in PKCS#8 form and every derived value in hexadecimal: fragment keys, envelopes, datagrams, the version 1 acknowledgement, the version 2 reply and one signed command. ECDSA signatures are randomized, so the file fixes the signatures and tests verify them. `textAccept`, `textReject`, `websiteAccept` and `websiteReject` list values for the text rules, and `commandTimes` lists command times with the expected outcome of host rules 4 and 5.
+[`protocol-vectors.json`](protocol-vectors.json) holds fixed keys in PKCS#8 form and every derived value in hexadecimal: fragment keys, envelopes, datagrams, the version 1 acknowledgement and status datagram, the version 2 reply and one signed command. ECDSA signatures are randomized, so the file fixes the signatures and tests verify them. `textAccept`, `textReject`, `websiteAccept` and `websiteReject` list values for the text rules, and `commandTimes` lists command times with the expected outcome of host rules 4 and 5.
+
+The collector's tests also check the HPKE implementation against the RFC 9180 appendix A.3.2 vectors for DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM in `mode_psk`.
 
 `dotnet run --project tests/FastACME.Collector.Tests -- --vectors` prints a new file with fresh keys.

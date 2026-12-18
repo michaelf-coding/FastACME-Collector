@@ -8,8 +8,8 @@ using System.Text.Json.Serialization;
 
 namespace FastACME.Collector;
 
-public sealed record DashboardRow(string Website, DateTimeOffset ExpiresAt, DateTimeOffset LastUpdated,
-    string CertificateType, string ChallengeType, string FastAcmeVersion, string ClientId);
+internal sealed record DashboardRow(string Website, DateTimeOffset ExpiresAt, DateTimeOffset LastUpdated,
+    string CertificateType, string ChallengeType, string FastAcmeVersion, string ClientId, string? ClientLabel = null);
 
 internal sealed record Report(string ClientId, DateTimeOffset ReportedAt, string Nonce,
     string FastAcmeVersion, CertificateRow[] Certificates);
@@ -34,10 +34,26 @@ internal sealed record Command(int V, string ClientId, ulong Sequence, DateTimeO
 
 internal sealed record SignedCommand(string Payload, string Signature);
 
-internal sealed record ReplyBody(string Status, SignedCommand[] Commands);
+// Reply body of version 2. Reason is set when the request was refused. ReportingKey announces the
+// current collector reporting key to a client that used the previous one.
+internal sealed record ReplyBody(string Status, SignedCommand[] Commands, string? Reason = null,
+    string? ReportingKey = null);
 
 // Accepted version 2 request: the reporter's reply key and the cleartext reply body.
 internal sealed record Reply(byte[] ReplyKey, byte[] Body);
+
+// Body of the version 1 status datagram.
+internal sealed record StatusBody(string Status, string? Reason = null, string? ReportingKey = null);
+
+// A request whose envelope decrypted. Timed is true when the transfer ID carried a transfer time
+// within the accepted window. ReportingKey is the fingerprint of the collector key that decrypted it.
+internal sealed record SignedRequest(string ClientId, int Version, byte[] PublicKey, byte[] Signature,
+    byte[] Body, bool Timed = false, string? ReportingKey = null);
+
+// What the listener sends for a request. Version 1: Status is the cleartext of an optional status
+// datagram and Accepted selects the acknowledgement. Version 2: Status is the reply body, sent to
+// ReplyKey. A null outcome sends nothing.
+internal sealed record Outcome(bool Accepted, byte[]? Status, byte[]? ReplyKey = null);
 
 internal static class Protocol
 {
@@ -48,6 +64,10 @@ internal static class Protocol
     public static readonly TimeSpan MaxCommandLifetime = TimeSpan.FromDays(30);
     public static readonly string[] Actions = ["renew", "setChallengeProfile", "requestCsr", "installCertificate"];
     public static readonly string[] Outcomes = ["applied", "failed", "rejected"];
+
+    // Reason codes of a refused request. They are sent only to a sender that holds the client secret.
+    public const string Signature = "signature", Invalid = "invalid", Clock = "clock", Stale = "stale",
+        Duplicate = "duplicate", Expired = "expired", NoReport = "no-report";
 
     // The capability a host must enable locally before it accepts an action.
     public static string Capability(string action) => action switch
@@ -64,8 +84,9 @@ internal static class Protocol
         Converters = { new TimestampConverter() }
     };
 
-    // Version 2 extension rule: properties unknown to this collector are ignored.
-    private static readonly JsonSerializerOptions ManagedWire = new(Wire)
+    // Extension rule of both versions: properties unknown to this collector are ignored.
+    // Duplicate properties, missing required properties and wrong types still fail.
+    private static readonly JsonSerializerOptions Lenient = new(Wire)
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip
     };
@@ -110,7 +131,7 @@ internal static class Protocol
     {
         try
         {
-            var report = JsonSerializer.Deserialize<Report>(body, Wire);
+            var report = JsonSerializer.Deserialize<Report>(body, Lenient);
             // Version 1 rows never carry management fields.
             return report != null && ValidReport(id, report) &&
                 report.Certificates.All(c => c.RenewalId == null && c.ChallengeProfile == null) ? report : null;
@@ -125,10 +146,28 @@ internal static class Protocol
     {
         try
         {
-            var report = JsonSerializer.Deserialize<ManagedReport>(body, ManagedWire);
+            var report = JsonSerializer.Deserialize<ManagedReport>(body, Lenient);
             return report != null && ValidManaged(id, report) ? report : null;
         }
         catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // The reply key of a version 2 body that failed validation, so that the refusal can be answered.
+    public static byte[]? ReplyKey(ReadOnlySpan<byte> body)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(body, new JsonReaderOptions { MaxDepth = 5 });
+            using var document = JsonDocument.ParseValue(ref reader);
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("replyKey", out var value) &&
+                value.ValueKind == JsonValueKind.String && Decode(value.GetString(), 65) is { } key &&
+                FastACME.Reporting.P256.OnCurve(key) ? key : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
         {
             return null;
         }

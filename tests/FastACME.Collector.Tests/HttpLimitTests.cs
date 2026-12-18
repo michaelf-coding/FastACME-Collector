@@ -90,11 +90,7 @@ internal static class HttpLimitTests
         using (var response = await client.GetAsync("/"))
             Check(response.IsSuccessStatusCode, "connections released");
         await app.StopAsync();
-        Console.WriteLine("Dashboard protocol, header and connection limit tests passed.");
     }
 
-    private static void Check(bool passed, string name)
-    {
-        if (!passed) throw new Exception($"HTTP limit check failed: {name}");
-    }
+    private static void Check(bool passed, string name) => Test.Check(passed, name);
 }

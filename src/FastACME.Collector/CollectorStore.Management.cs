@@ -465,44 +465,39 @@ internal sealed partial class CollectorStore
         values.Length == 0 ? "none" : string.Join(", ", values.Select(Protocol.Printable));
 
     // Accepts a version 2 request. The reply carries the open commands of that client.
-    public Reply? AcceptManaged(string id, byte[] publicKey, byte[] signature, byte[] body)
+    // Version 2 entry point without transfer details, for callers that already decrypted a request.
+    public Reply? AcceptManaged(string id, byte[] publicKey, byte[] signature, byte[] body) =>
+        AcceptManaged(new SignedRequest(id, 2, publicKey, signature, body)) is { Accepted: true } outcome
+            ? new(outcome.ReplyKey!, outcome.Status!) : null;
+
+    private Outcome? AcceptManaged(SignedRequest request)
     {
-        if (!Signed(id, publicKey, signature, body))
-        {
-            Rejected(id, "invalid signature");
-            return null;
-        }
-        if (Protocol.ParseManaged(id, body) is not { } report)
-        {
-            Rejected(id, "invalid request");
-            return null;
-        }
+        string id = request.ClientId;
+        if (!Signed(id, request.PublicKey, request.Signature, request.Body))
+            return Refused(request, Protocol.Signature, "invalid signature");
+        if (Protocol.ParseManaged(id, request.Body) is not { } report)
+            return Refused(request, Protocol.Invalid, "invalid request");
 
         using var guard = files.Lock();
         var now = time.GetUtcNow();
         var client = ReadClient(FileName(id));
-        string? reason = Refusal(client, publicKey, report.ReportedAt, report.Nonce, now);
-        if (reason == null && report.Certificates == null && client!.Snapshot == null)
-            reason = "poll before the first report";
-        if (reason != null)
-        {
-            Rejected(id, reason);
-            return null;
-        }
+        var refusal = Refusal(client, request.PublicKey, report.ReportedAt, report.Nonce, now);
+        if (refusal == null && report.Certificates == null && client!.Snapshot == null)
+            refusal = (Protocol.NoReport, "poll before the first report");
+        if (refusal is { } refused)
+            return Refused(request, refused.Code, refused.Text);
 
         var queue = ReadQueue(id);
         var commands = Settle(id, queue.CloseExpired(now).Commands, report, now, out var deliver);
         if (!commands.SequenceEqual(queue.Commands))
             WriteQueue(id, queue with { Commands = commands });
-        Save(client! with
+        Save(Accepted(client!, request) with
         {
-            Access = client.Access with { PendingUntil = null },
-            PublicKey = publicKey,
-            Snapshot = report.Certificates == null ? client.Snapshot : new(report.ClientId, report.ReportedAt,
+            Snapshot = report.Certificates == null ? client!.Snapshot : new(report.ClientId, report.ReportedAt,
                 report.Nonce, report.FastAcmeVersion, report.Certificates),
-            ReceivedAt = report.Certificates == null ? client.ReceivedAt : now,
+            ReceivedAt = report.Certificates == null ? client!.ReceivedAt : now,
             Watermark = report.ReportedAt,
-            Nonces = client.Nonces.Append(report.Nonce).TakeLast(64).ToArray(),
+            Nonces = client!.Nonces.Append(report.Nonce).TakeLast(64).ToArray(),
             Managed = new(now, report.LastSequence, report.Capabilities ?? [], report.ChallengeProfiles ?? [],
                 report.PendingRequests ?? [])
         });
@@ -513,8 +508,10 @@ internal sealed partial class CollectorStore
         }
         foreach (var command in deliver)
             Log?.Invoke($"Command {command.Sequence} ({command.Action}) sent to {id}.", id);
-        return new(Protocol.Decode(report.ReplyKey, 65)!, Protocol.Encode(new ReplyBody("ok", deliver.Select(c =>
-            new SignedCommand(Base64Url.EncodeToString(c.Payload), Base64Url.EncodeToString(c.Signature))).ToArray())));
+        return new(true, Protocol.Encode(new ReplyBody("ok", deliver.Select(c =>
+                new SignedCommand(Base64Url.EncodeToString(c.Payload), Base64Url.EncodeToString(c.Signature))).ToArray(),
+                ReportingKey: NewReportingKey(request))),
+            Protocol.Decode(report.ReplyKey, 65)!);
     }
 
     // Records results, closes commands that can no longer run and selects the commands to send.
@@ -527,7 +524,8 @@ internal sealed partial class CollectorStore
 
         var updated = new List<QueuedCommand>(commands.Length);
         deliver = [];
-        int size = Protocol.Encode(new ReplyBody("ok", [])).Length;
+        // Leaves room for a reporting key announcement of 122 base64url characters.
+        int size = Protocol.Encode(new ReplyBody("ok", [], ReportingKey: new string('A', 122))).Length;
         bool full = false;
         foreach (var command in commands.OrderBy(c => c.Sequence))
         {

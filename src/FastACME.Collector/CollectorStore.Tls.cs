@@ -79,11 +79,12 @@ internal sealed partial class CollectorStore
     // Leaf certificate with its private key first, then the intermediates sent to clients.
     public X509Certificate2Collection LoadIdentity() => LoadIdentity(files.Read(CertificateFile));
 
+    // On Windows, the leaf is bound to a named key that is created once per certificate.
     private X509Certificate2Collection LoadIdentity(byte[] pfx)
     {
         files.Check();
-        var loaded = X509CertificateLoader.LoadPkcs12Collection(pfx, null,
-            OperatingSystem.IsWindows() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet);
+        var loaded = X509CertificateLoader.LoadPkcs12Collection(pfx, null, OperatingSystem.IsWindows()
+            ? X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable : X509KeyStorageFlags.EphemeralKeySet);
         var ordered = new X509Certificate2Collection();
         foreach (var certificate in loaded.Where(c => c.HasPrivateKey).Take(1)) ordered.Add(certificate);
         if (ordered.Count != 1)
@@ -93,7 +94,86 @@ internal sealed partial class CollectorStore
         }
         foreach (var certificate in loaded)
             if (!ReferenceEquals(certificate, ordered[0])) ordered.Add(certificate);
+        if (OperatingSystem.IsWindows())
+        {
+            var ephemeral = ordered[0];
+            try
+            {
+                ordered[0] = WindowsKeys.Persist(ephemeral);
+            }
+            catch
+            {
+                foreach (var certificate in ordered) certificate.Dispose();
+                throw;
+            }
+            ephemeral.Dispose();
+        }
         return ordered;
+    }
+
+    private const string WindowsKeysFile = "tls-keys.json";
+    private static readonly TimeSpan KeyRetention = TimeSpan.FromDays(1);
+
+    // Callers hold the state lock. Records the key names of the active and staged identities and of
+    // candidates, and deletes named keys that no identity has used for a day. Running processes
+    // switch to a new identity within a second, so a day leaves ample time.
+    private void TrackWindowsKeys(params byte[]?[] candidates)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        try
+        {
+            var record = files.Exists(WindowsKeysFile)
+                ? JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset?>>(files.Read(WindowsKeysFile)) ?? []
+                : new Dictionary<string, DateTimeOffset?>();
+            var keep = new HashSet<string>();
+            foreach (var pfx in new[] { files.Read(CertificateFile),
+                files.Exists(NextCertificateFile) ? files.Read(NextCertificateFile) : null })
+                if (KeyName(pfx) is { } name) keep.Add(name);
+            foreach (var pfx in candidates)
+                if (KeyName(pfx) is { } name) record.TryAdd(name, null);
+            foreach (var name in keep)
+                record[name] = null;
+            var now = time.GetUtcNow();
+            foreach (var name in record.Keys.Where(name => !keep.Contains(name)).ToList())
+            {
+                if (record[name] is not { } superseded)
+                    record[name] = now;
+                else if (now - superseded > KeyRetention)
+                {
+                    WindowsKeys.Delete(name);
+                    record.Remove(name);
+                }
+            }
+            files.Write(WindowsKeysFile, JsonSerializer.SerializeToUtf8Bytes(record));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Bookkeeping only. The next certificate change retries.
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static string? KeyName(byte[]? pfx)
+    {
+        if (pfx == null)
+            return null;
+        try
+        {
+            var loaded = X509CertificateLoader.LoadPkcs12Collection(pfx, null, X509KeyStorageFlags.EphemeralKeySet);
+            try
+            {
+                return loaded.FirstOrDefault(c => c.HasPrivateKey) is { } leaf ? WindowsKeys.Name(leaf) : null;
+            }
+            finally
+            {
+                foreach (var certificate in loaded) certificate.Dispose();
+            }
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
     }
 
     // Public certificates of the active identity, or of the staged one.
@@ -163,6 +243,7 @@ internal sealed partial class CollectorStore
     {
         ReadIdentity();
         using var guard = files.Lock();
+        TrackWindowsKeys();
         if (names == null)
         {
             using var current = LoadCertificate();
@@ -170,6 +251,7 @@ internal sealed partial class CollectorStore
         }
         files.Write(stage ? NextCertificateFile : CertificateFile, SelfSigned(time.GetUtcNow(), days, names));
         if (!stage) files.Delete(NextCertificateFile);
+        TrackWindowsKeys();
         return CertificateStatus();
     }
 
@@ -179,6 +261,7 @@ internal sealed partial class CollectorStore
         using var guard = files.Lock();
         if (!files.Exists(NextCertificateFile))
             throw new CollectorException("No staged certificate. Use --stage first.");
+        TrackWindowsKeys();
         byte[] staged = files.Read(NextCertificateFile);
         string status;
         try
@@ -192,6 +275,7 @@ internal sealed partial class CollectorStore
             throw new CollectorException("The staged certificate or private key could not be read.");
         }
         files.Replace(NextCertificateFile, CertificateFile);
+        TrackWindowsKeys();
         return status;
     }
 
@@ -257,6 +341,7 @@ internal sealed partial class CollectorStore
         bool pending = pfx == null && keyPem == null;
         if (pending && !files.Exists(PendingKeyFile))
             throw new CollectorException("Provide --key or --pfx, or create a signing request with new-csr first.");
+        TrackWindowsKeys();
 
         var candidate = new X509Certificate2Collection();
         try
@@ -297,6 +382,7 @@ internal sealed partial class CollectorStore
             files.Write(stage ? NextCertificateFile : CertificateFile, identity);
             if (!stage) files.Delete(NextCertificateFile);
             if (pending) files.Delete(PendingKeyFile);
+            TrackWindowsKeys();
             return CertificateStatus() + (warning == null ? "" : warning + Environment.NewLine);
         }
         finally
@@ -307,8 +393,7 @@ internal sealed partial class CollectorStore
 
     private static X509Certificate2Collection LoadPkcs12(byte[] pfx, Func<string>? passphrase)
     {
-        var flags = X509KeyStorageFlags.Exportable |
-            (OperatingSystem.IsWindows() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet);
+        var flags = X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet;
         try
         {
             return X509CertificateLoader.LoadPkcs12Collection(pfx, null, flags);
@@ -415,8 +500,10 @@ internal sealed partial class CollectorStore
     }
 
     // Imports have just passed validation. Staged identities must pass it again at activation.
+    // Callers hold the state lock.
     private string? CheckIdentity(byte[] pfx, DateTimeOffset? revalidateAt = null)
     {
+        TrackWindowsKeys(pfx);
         var identity = LoadIdentity(pfx);
         try
         {

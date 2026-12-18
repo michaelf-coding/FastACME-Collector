@@ -132,6 +132,9 @@ internal static class ReadApi
 internal sealed class ReaderTrust(string directory)
 {
     private readonly ConcurrentDictionary<string, DateTime> verifiedOwners = new();
+    // Certificate bytes of each reader file, keyed on modification time and size. Ownership and
+    // permissions are still checked on every call.
+    private readonly ConcurrentDictionary<string, (DateTime Modified, long Length, byte[]? Certificate)> parsed = new();
 
     public bool Available => Directory.Exists(directory) &&
         !File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint);
@@ -153,24 +156,52 @@ internal sealed class ReaderTrust(string directory)
                     eku.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.2")))
                 return false;
 
+            var present = new HashSet<string>();
+            bool found = false;
             foreach (string path in Directory.EnumerateFiles(directory, "*.crt"))
             {
+                present.Add(path);
                 var file = new FileInfo(path);
-                if (file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length > 32_768 ||
+                if (found || file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length > 32_768 ||
                     !FolderTrust.Trusted(file, verifiedOwners))
                     continue;
-                var pem = File.ReadAllText(path).AsSpan().Trim();
-                if (PemEncoding.TryFind(pem, out var block) && pem[block.Location].Length == pem.Length &&
-                    pem[block.Label].SequenceEqual("CERTIFICATE") &&
-                    Convert.FromBase64String(pem[block.Base64Data].ToString()).AsSpan()
-                        .SequenceEqual(certificate.RawDataMemory.Span))
-                    return true;
+                if (!parsed.TryGetValue(path, out var entry) || entry.Modified != file.LastWriteTimeUtc ||
+                    entry.Length != file.Length)
+                {
+                    entry = (file.LastWriteTimeUtc, file.Length, Parse(File.ReadAllText(path)));
+                    file.Refresh();
+                    // A file replaced while it was read, or changed so recently that a second change
+                    // could keep its time stamp, is parsed again on the next call.
+                    parsed[path] = entry.Modified == file.LastWriteTimeUtc && entry.Length == file.Length &&
+                        now - entry.Modified > TimeSpan.FromSeconds(2) ? entry : (default, -1, entry.Certificate);
+                }
+                found = entry.Certificate != null && entry.Certificate.AsSpan().SequenceEqual(certificate.RawDataMemory.Span);
             }
+            foreach (var path in parsed.Keys.Where(path => !present.Contains(path)))
+                parsed.TryRemove(path, out _);
+            return found;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or FormatException)
         {
             // Fail closed while trust files are absent or being replaced.
         }
         return false;
+    }
+
+    // DER bytes of a file that holds exactly one PEM certificate, otherwise null.
+    private static byte[]? Parse(string text)
+    {
+        var pem = text.AsSpan().Trim();
+        if (!PemEncoding.TryFind(pem, out var block) || pem[block.Location].Length != pem.Length ||
+            !pem[block.Label].SequenceEqual("CERTIFICATE"))
+            return null;
+        try
+        {
+            return Convert.FromBase64String(pem[block.Base64Data].ToString());
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
     }
 }
