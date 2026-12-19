@@ -1,6 +1,6 @@
 # Dashboard access mode and TLS certificate
 
-The dashboard and the [read API](api.md) share one TLS identity in the state directory. The commands on this page change the dashboard access mode and replace that identity. Run them under the collector account with the same `--data` directory as `serve`. A running `serve` or `api` process applies every change within one second. No restart is needed.
+The dashboard and the [read API](api.md) share one TLS identity in the state directory. The commands on this page change the dashboard access mode and replace that identity. Run them under the collector account with the same `--data` directory as `serve`. No restart is needed. On new connections, each listener checks for a replacement TLS certificate at most once per second.
 
 These commands do not affect reporters. The reporting key and all pairings stay as they are.
 
@@ -104,6 +104,6 @@ sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector import-cer
 
 ## Recovery
 
-`renew-cert` replaces any installed certificate with a new self-signed one, including an expired or misconfigured certificate from a certificate authority. If the identity file is damaged while a process is running, that process keeps the previous certificate and logs the failure.
+`renew-cert` replaces any installed certificate with a new self-signed one, including an expired or misconfigured certificate from a certificate authority. If a reload fails, the running process keeps the previous certificate and logs the failure. It retries a temporary file access failure on the next check. Replace a damaged identity file before trying again.
 
 The TLS identity is stored without a password in the state directory and relies on that directory's permissions. Include it in the encrypted backup described in [state and recovery](deployment.md#state-and-recovery).

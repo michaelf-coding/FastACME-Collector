@@ -1,6 +1,6 @@
 # Manage FastACME hosts
 
-FastACME 2.6 supports signed renewal requests. The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities and are unavailable with FastACME 2.6.
+FastACME 2.8.0 supports one remote action, `renew`, after local opt-in. Queue signed requests from the Collector command line. The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities and are unavailable with FastACME 2.8.0.
 
 Management is off by default on every host. A host that has not enabled it behaves exactly as before, and the collector cannot change that remotely.
 
@@ -26,11 +26,11 @@ sudo systemctl try-restart fastacme-collector-api.service
 
 The output shows the management key string, which starts with `fam1.`, and its SHA-256 fingerprint. Running `manage-key` again asks for the passphrase and prints the same values, derived from the decrypted key. The key cannot be replaced, because hosts have pinned it.
 
-The key is stored in its own `management` folder next to the state folder. Only command-line commands use it. Both units hide that folder if it exists at startup. `init` creates it, and any command-line command creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
+The key is stored in its own `management` folder next to the state folder. Only command-line commands use it. Both units hide that folder if it exists at startup. `init` creates it, and `status` creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
 
 ## Enable management on a host
 
-On the managed host, follow the FastACME reporter guide to enable management. Enter the management key string, compare the fingerprint with the collector's output, and select the capabilities to allow. The host then sends version 2 requests and polls for commands.
+On the managed host, run `wacs --collector manage` as administrator or root. See the [FastACME reporter guide](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md). Enter the management key string, compare the fingerprint with the collector's output, and select the capabilities to allow. The host then sends version 2 requests and polls for commands.
 
 `status` and `show CLIENT_ID` report the last version 2 contact. A later version 1 report leaves the previously advertised capabilities unconfirmed. The host may have disabled management or temporarily fallen back to reporting only. The host checks local consent before acting.
 
@@ -52,17 +52,17 @@ Each signing command prompts for the management passphrase. With redirected inpu
 ./FastACME.Collector command cancel CLIENT_ID SEQUENCE
 ```
 
-- `renew` renews only when the certificate is due. `--force` requests renewal now. The installed reporter enforces attempt limits per renewal ID. FastACME 2.6.0 limits forced renewal to one attempt per 24 hours. Reporters implementing the [additional limits](protocol.md) also allow at most one attempt every 10 minutes and six in 24 hours, including forced attempts. Check the command result for `rate-limited` before retrying.
+- `renew` renews only when the certificate is due. `--force` requests renewal now. The installed reporter enforces attempt limits per renewal ID. FastACME 2.6.0 limits forced renewal to one attempt per 24 hours. FastACME 2.8.0 also allows [at most one attempt every 10 minutes and six in 24 hours](protocol.md#host-rules), including forced attempts. Check the command result for `rate-limited` before retrying.
 - For reporters advertising `challenge-profile`, use `command set-profile CLIENT_ID RENEWAL_ID PROFILE` to select a reported profile. Profiles and credentials stay on the host.
 - A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720. Hosts reject commands with a lifetime above 30 days.
-- The collector refuses a command for a capability, renewal or profile the host has not reported.
+- The collector requires a confirmed capability and a renewal ID from a [compatible certificate row](deployment.md#check-the-migration). A profile change also requires a reported profile name.
 - A client can have 16 open commands. Expired commands leave the open list and release capacity even while the host is offline.
 
 `show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. Cancelling stops delivery only. A command that already left the collector stays valid on the host until it expires or the host accepts a command with a higher sequence, and the host's result then replaces the cancelled status. Use a short `--ttl` for commands that may need to be withdrawn.
 
 ## Sign commands on another machine
 
-The management key can stay off the collector host. Create it with `manage-key` as usual, copy `management/management.key` from the data directory to the signing machine together with the collector binary, and confirm there that `sign-command --key management.key` shows the same key string. Then delete `management.key` from the collector. The collector keeps `management.pub` to verify signatures, and `status` reports that commands are signed offline.
+`sign-command` works without a collector data directory. It uses only the supplied files and passphrase. The management key can stay off the collector host. Create it with `manage-key` as usual, copy `management/management.key` from the data directory to the signing machine together with the collector binary, and confirm there that `sign-command --key management.key` shows the same key string. Then delete `management.key` from the collector. The collector keeps `management.pub` to verify signatures, and `status` reports that commands are signed offline.
 
 1. On the collector, add `--export FILE` to a `command` action. It runs the same checks as signing, writes the unsigned command to `FILE` and queues nothing.
 
@@ -86,7 +86,7 @@ The management key can stay off the collector host. Create it with `manage-key` 
 
 ## Install a certificate from another CA
 
-This procedure requires the `certificate` capability. FastACME 2.6 does not advertise it. The private key is created on the host and never leaves it.
+This procedure requires the `certificate` capability. FastACME 2.8.0 does not advertise it. The private key is created on the host and never leaves it.
 
 1. Ask the host for a signing request. Wait until `show` reports `signing request pending`.
 

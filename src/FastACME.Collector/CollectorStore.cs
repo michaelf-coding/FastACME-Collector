@@ -25,6 +25,10 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     {
         // Accepted timestamps strictly increase, even when local receipt times coincide.
         public bool LastContactWasV2() => Managed != null && Watermark >= Snapshot?.ReportedAt;
+
+        // Retain older snapshots intact, but only use current website names for publication and commands.
+        public IEnumerable<CertificateRow> CompatibleCertificates() =>
+            Snapshot?.Certificates.Where(c => Protocol.IsWebsite(c.Website)) ?? [];
     }
 
     private readonly StateFiles files = new(data);
@@ -74,6 +78,12 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private Identity ReadIdentity()
     {
         files.Check();
+        return ReadIdentityFile();
+    }
+
+    // Callers that change the reporting identity or issue a key check the folder, then lock before reading.
+    private Identity ReadIdentityFile()
+    {
         if (!files.Exists(IdentityFile))
             throw new CollectorException("Run init first.");
         var identity = JsonSerializer.Deserialize<Identity>(files.Read(IdentityFile), JsonSerializerOptions.Strict);
@@ -99,9 +109,10 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     {
         if (label != null && !Protocol.IsValid(label, MaxLabel))
             throw new CollectorException($"Use a label of at most {MaxLabel} printable characters.");
-        using var ecdh = ECDiffieHellman.Create();
-        ecdh.ImportPkcs8PrivateKey(ReadIdentity().ServerPkcs8, out _);
+        files.Check();
         using var guard = files.Lock();
+        using var ecdh = ECDiffieHellman.Create();
+        ecdh.ImportPkcs8PrivateKey(ReadIdentityFile().ServerPkcs8, out _);
         var now = time.GetUtcNow();
         foreach (var client in Clients())
             if (client.Access.PendingUntil <= now)
@@ -135,12 +146,14 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         ReadIdentity();
         using var guard = files.Lock();
         string name = FileName(id);
-        if (!clients.Exists(name))
+        string queue = QueueName(id);
+        // A previous attempt may have removed access before a row or queue deletion failed.
+        if (!clients.Exists(name) && !published.Exists(name) && !files.Exists(queue))
             throw new CollectorException("Unknown client ID.");
         clients.Delete(name);
-        published.Delete(name);
-        files.Delete(QueueName(id));
         lock (cacheLock) keys.Remove(id);
+        published.Delete(name);
+        files.Delete(queue);
     }
 
     public string Status()
@@ -167,6 +180,12 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             var status = client.Access.PendingUntil is { } until
                 ? (until <= time.GetUtcNow() ? "expired" : $"pending until {until:O}")
                 : $"paired, {client.Snapshot!.Certificates.Length} certificates, last updated {client.ReceivedAt:O}";
+            if (client.Snapshot is { } snapshot)
+            {
+                int hidden = snapshot.Certificates.Length - client.CompatibleCertificates().Count();
+                if (hidden > 0)
+                    status += $", {hidden} hidden due to legacy website names (run show {client.Id})";
+            }
             if (client.Label != null)
                 status = $"\"{Protocol.Printable(client.Label)}\", {status}";
             if (keyring.Count > 1 && client.ReportingKey != current)
@@ -248,15 +267,17 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     }
 
     // Reporting keys, current first. Reloaded at most once per second when the identity files change.
-    public ReportingKeys ReportingKeys()
+    public ReportingKeys ReportingKeys() => ReportingKeys(refresh: false);
+
+    private ReportingKeys ReportingKeys(bool refresh)
     {
         lock (keyLock)
         {
-            if (reportingKeys != null && Stopwatch.GetTimestamp() < nextKeyCheck)
+            if (!refresh && reportingKeys != null && Stopwatch.GetTimestamp() < nextKeyCheck)
                 return reportingKeys;
             nextKeyCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
             var stamps = (files.Stamp(IdentityFile), files.Stamp(PreviousIdentityFile));
-            if (reportingKeys != null && stamps == reportingStamps)
+            if (!refresh && reportingKeys != null && stamps == reportingStamps)
                 return reportingKeys;
             var list = new List<(ECDiffieHellman, string)> { Key(ReadIdentity().ServerPkcs8) };
             if (ReadPrevious() is { } previous)
@@ -297,8 +318,9 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     // Starts a reporting key rotation. Both keys decrypt requests until the previous key is retired.
     public string RotateReportingKey()
     {
-        var identity = ReadIdentity();
+        files.Check();
         using var guard = files.Lock();
+        var identity = ReadIdentityFile();
         if (files.Exists(PreviousIdentityFile))
             throw new CollectorException("The previous reporting key is still accepted. Move the remaining " +
                 "clients, then run rotate-reporting-key --retire before the next rotation.");
@@ -317,11 +339,13 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     // Ends a rotation. Clients that have not used the current key since the rotation can no longer report.
     public string RetireReportingKey(bool force)
     {
-        ReadIdentity();
+        files.Check();
         using var guard = files.Lock();
-        if (!files.Exists(PreviousIdentityFile))
+        // A different process may have rotated since the last listener refresh.
+        var active = ReportingKeys(refresh: true).Keys;
+        if (active.Count < 2)
             throw new CollectorException("No reporting key rotation is in progress.");
-        string current = ReportingKeys().Keys[0].Fingerprint;
+        string current = active[0].Fingerprint;
         var now = time.GetUtcNow();
         var waiting = Clients().Where(c => c.ReportingKey != current && !(c.Access.PendingUntil <= now))
             .Select(c => c.Id).Order(StringComparer.Ordinal).ToList();
@@ -429,7 +453,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     {
         if (client.Snapshot is not { } snapshot || client.ReceivedAt is not { } updated)
             yield break;
-        foreach (var cert in snapshot.Certificates)
+        foreach (var cert in client.CompatibleCertificates())
             yield return new(cert.Website, cert.ExpiresAt.ToUniversalTime(), updated.ToUniversalTime(),
                 cert.CertificateType, cert.ChallengeType, snapshot.FastAcmeVersion, client.Id, client.Label);
     }
@@ -568,7 +592,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             if (client.Access.PendingUntil != null)
                 return client is { PublicKey: null, Snapshot: null, ReceivedAt: null } ? client : null;
             return client is { PublicKey.Length: 91, Snapshot: not null, ReceivedAt: not null } &&
-                Protocol.ValidReport(client.Id, client.Snapshot) ? client : null;
+                Protocol.ValidStoredReport(client.Id, client.Snapshot) ? client : null;
         }
         catch (JsonException)
         {

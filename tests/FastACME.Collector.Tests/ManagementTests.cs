@@ -69,24 +69,38 @@ internal static class ManagementTests
         Reject<CollectorException>(() => store.QueueCommand(id, "renew", "renewal-a", Passphrase), "no local signing");
 
         string request = store.ExportCommand(id, "renew", "renewal-a", force: true, lifetime: TimeSpan.FromHours(4));
+        using var exported = JsonDocument.Parse(request);
+        Check(exported.RootElement.EnumerateObject().Select(p => p.Name).SequenceEqual(["format", "clientId", "payload"]),
+            "command exported with a single payload");
         Check(CollectorStore.DescribeRequest(request).Contains("\"renewalId\":\"renewal-a\""), "request description");
         Check(CollectorStore.SignOffline(keyPem, Passphrase, null).StartsWith("Management key: fam1." +
             Base64Url.EncodeToString(File.ReadAllBytes(Path.Combine(data, "management", "management.pub"))) +
             Environment.NewLine, StringComparison.Ordinal), "offline key text");
         Reject<CollectorException>(() => CollectorStore.SignOffline(keyPem, "wrong passphrase", request), "offline passphrase");
         string signature = CollectorStore.SignOffline(keyPem, Passphrase, request);
+        foreach (var field in new[] { "", ",\"payload\":null", ",\"payload\":\"\"", ",\"payload\":\" \"" })
+        {
+            string invalid = $$"""{"format":"{{CommandRequest.Version}}","clientId":"{{id}}"{{field}}}""";
+            Reject<CollectorException>(() => CollectorStore.DescribeRequest(invalid), "invalid command description " + field);
+            Reject<CollectorException>(() => CollectorStore.SignOffline(keyPem, Passphrase, invalid), "invalid signing input " + field);
+            Reject<CollectorException>(() => store.ImportSignature(invalid, signature), "invalid import input " + field);
+        }
 
+        var parsed = CommandRequest.Parse(request);
         using (var other = ECDsa.Create(ECCurve.NamedCurves.nistP256))
             Reject<CollectorException>(() => store.ImportSignature(request, Base64Url.EncodeToString(
-                ReportCommand.Sign(other, CommandRequest.Parse(request).Bytes))), "signature from another key");
-        var tampered = CommandRequest.Parse(request) is var parsed ? JsonSerializer.Serialize(parsed with
+                ReportCommand.Sign(other, parsed.Bytes))), "signature from another key");
+        var tampered = JsonSerializer.Serialize(parsed with
         {
             Payload = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(
                 Encoding.UTF8.GetString(parsed.Bytes).Replace("renewal-a", "renewal-b")))
-        }, JsonSerializerOptions.Web) : "";
+        }, JsonSerializerOptions.Web);
         Reject<CollectorException>(() => store.ImportSignature(tampered, signature), "modified command");
 
-        var queued = store.ImportSignature(request, signature);
+        var legacy = JsonSerializer.Serialize(new { parsed.Format, parsed.ClientId, parsed.Payload, parsed.Bytes },
+            JsonSerializerOptions.Web);
+        Check(CommandRequest.Parse(legacy) == parsed, "earlier export with duplicate bytes");
+        var queued = store.ImportSignature(legacy, signature);
         var reply = Body(Submit(store, signer, new(2, "poll", id, now.AddSeconds(1), Nonce(), "2.6.1", Point(replyKey),
             0, ["renew"])));
         var delivered = reply.Commands.Single();
@@ -114,8 +128,8 @@ internal static class ManagementTests
             "certificate argument");
         Check(Options.Parse(["command", "renew", id, "r", "--export", "request.json"]).Export != null &&
             Options.Parse(["sign-command", "--key", "management.key", "--in", "request.json", "--out", "s.txt"]) is
-                { Key: not null, Input: not null, Output: not null } &&
-            Options.Parse(["sign-command", "--key", "management.key"]).Input == null &&
+                { Key: not null, Input: not null, Output: not null, Data: null } &&
+            Options.Parse(["sign-command", "--key", "management.key"]) is { Input: null, Data: null } &&
             Options.Parse(["import-signature", "--in", "request.json", "--signature", "s.txt"]) is
                 { Input: not null, Signature: not null }, "offline signing arguments");
         foreach (string[] invalid in new string[][]
@@ -507,6 +521,7 @@ internal static class ManagementTests
 
     private static async Task Cli(string directory)
     {
+        string localData = Path.Combine(directory, "local");
         async Task<(int Code, string Output, string Error)> Execute(string? input, params string[] args)
         {
             var info = new ProcessStartInfo("dotnet")
@@ -516,8 +531,19 @@ internal static class ManagementTests
             };
             info.ArgumentList.Add(typeof(CollectorStore).Assembly.Location);
             foreach (var arg in args) info.ArgumentList.Add(arg);
-            info.ArgumentList.Add("--data");
-            info.ArgumentList.Add(directory);
+            if (args[0] == "sign-command")
+            {
+                // On Linux this controls the default data path. Refuse to run a signing
+                // test with any resolved path, including the account default on Windows.
+                if (Options.Parse(args).Data != null)
+                    throw new InvalidOperationException("Offline signing resolved a data directory.");
+                info.Environment["XDG_DATA_HOME"] = localData;
+            }
+            else
+            {
+                info.ArgumentList.Add("--data");
+                info.ArgumentList.Add(directory);
+            }
             using var process = Process.Start(info)!;
             if (input != null) await process.StandardInput.WriteLineAsync(input);
             process.StandardInput.Close();
@@ -544,6 +570,26 @@ internal static class ManagementTests
         Check(Submit(store, signer, new(2, "report", id, now, Nonce(), "2.6.0", Point(replyKey), 0,
             ["renew", "certificate"], null, [], [new("renewal-a", csr)],
             [new("a.example", now.AddDays(40), "ECDSA P-256", "http-01", "renewal-a")])) != null, "child client");
+
+        string keyFile = Path.Combine(directory, "management", "management.key");
+        var offline = await Execute(Passphrase, "sign-command", "--key", keyFile);
+        Check(offline.Code == 0 && offline.Output == created.Output && !Directory.Exists(localData),
+            "offline key display without a data directory");
+        var legacy = new StateFiles(Path.Combine(localData, "FastACME-Collector"));
+        legacy.Create();
+        legacy.Write("management.key", "legacy"u8.ToArray());
+        string request = store.ExportCommand(id, "renew", "renewal-a");
+        string requestFile = Path.Combine(directory, "request.json");
+        string signatureFile = Path.Combine(directory, "signature.txt");
+        File.WriteAllText(requestFile, request);
+        var signed = await Execute(Passphrase, "sign-command", "--key", keyFile, "--in", requestFile, "--out", signatureFile);
+        Check(signed.Code == 0 && signed.Error.Contains("renewal-a") &&
+            ReportCommand.Verify(File.ReadAllBytes(Path.Combine(directory, "management", "management.pub")),
+                CommandRequest.Parse(request).Bytes, Base64Url.DecodeFromChars(File.ReadAllText(signatureFile).Trim())),
+            "offline command signed from a file");
+        Check(legacy.Read("management.key").AsSpan().SequenceEqual("legacy"u8) &&
+            Directory.GetFileSystemEntries(Path.Combine(localData, "FastACME-Collector")).Length == 1,
+            "offline signing leaves the legacy collector untouched");
 
         Check((await Execute("wrong passphrase", "command", "renew", id, "renewal-a")).Code == 1, "child wrong passphrase");
         var queued = await Execute(Passphrase, "command", "renew", id, "renewal-a", "--force", "--ttl", "2");

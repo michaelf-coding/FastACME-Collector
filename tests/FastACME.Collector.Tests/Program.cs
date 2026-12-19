@@ -7,6 +7,14 @@ using System.Text;
 using System.Text.Json;
 using FastACME.Collector;
 
+// Only the test executable accepts this option. Execute the real CLI entry point in the child.
+if (OperatingSystem.IsWindows() && args is ["--fixture-cli", .., "--data", var directory] &&
+    Path.GetRelativePath(Path.GetTempPath(), directory).StartsWith("FastACME-Collector-tests-", StringComparison.Ordinal))
+{
+    using var keys = new FixtureKeys();
+    return await FastACME.Collector.Program.Main(args[1..]);
+}
+
 if (args is ["--vectors"])
 {
     ManagementTests.WriteVectors();
@@ -29,13 +37,18 @@ for (int i = 0; i < args.Length; ++i)
 var data = Directory.CreateTempSubdirectory("FastACME-Collector-tests-");
 try
 {
+    using var keys = OperatingSystem.IsWindows() ? new FixtureKeys() : null;
     await Test.Section("systemd units", CheckUnits);
     await Test.Section("upgrade from earlier layouts", () => CheckUpgrade(data.CreateSubdirectory("upgrade").FullName));
     await Test.Section("storage, validation, dashboard and API", () => CheckStorage(data));
     await Test.Section("state files", () => FileTests.Run(data.CreateSubdirectory("files").FullName));
+    await Test.Section("state rotation", () => FileTests.Rotation(data.CreateSubdirectory("rotation").FullName));
+    await Test.Section("state revocation", () => CheckRevocation(data.CreateSubdirectory("revoke").FullName));
     await Test.Section("listener admission", () => ListenerTests.Run(data.CreateSubdirectory("listener").FullName));
     await Test.Section("UDP exchange", () => UdpTests.Run(data.CreateSubdirectory("udp").FullName));
     await Test.Section("management", () => ManagementTests.Run(data.CreateSubdirectory("management").FullName));
+    if (OperatingSystem.IsWindows())
+        await Test.Section("TLS identity key lifecycle", () => TlsTests.WindowsKeyFiles(data.CreateSubdirectory("keys").FullName));
     await Test.Section("TLS identity", () => TlsTests.Run(data.CreateSubdirectory("tls").FullName));
     await Test.Section("processes", () => CheckProcesses(data.CreateSubdirectory("processes").FullName));
     await Test.Section("RFC 9180 known answers", CipherTests.Run);
@@ -324,6 +337,107 @@ static void CheckUpgrade(string directory)
     store.Revoke(id);
     Check(!File.Exists(Path.Combine(directory, "rows", $"client-{Convert.ToHexString(client)}.json")) &&
         store.PublishedRows().Count == 0, "revocation removes published rows");
+
+    // Collector 1.1.1 accepted free text in the website field, including for managed clients.
+    string fileName = $"client-{Convert.ToHexString(client)}.json";
+    var legacyRows = new[]
+    {
+        next.Certificates[0] with { Website = "bücher.example", RenewalId = "legacy" },
+        next.Certificates[1] with { RenewalId = "current" },
+        next.Certificates[0] with { Website = "example.org/path", RenewalId = "legacy" }
+    };
+    var state = new
+    {
+        Id = id,
+        Access = new { Secret = secret, PendingUntil = (DateTimeOffset?)null },
+        PublicKey = signer.ExportSubjectPublicKeyInfo(),
+        Snapshot = new
+        {
+            ClientId = id, ReportedAt = received, Nonce = nonce,
+            FastAcmeVersion = "2.6.0", Certificates = legacyRows
+        },
+        ReceivedAt = received,
+        Nonces = new[] { nonce },
+        Watermark = received,
+        Managed = new Managed(received, 0, ["renew"], [], [])
+    };
+    var legacy = JsonSerializer.SerializeToUtf8Bytes(state);
+    files.Write(fileName, legacy);
+    var upgraded = new CollectorStore(directory, clock);
+    upgraded.Upgrade(moveManagementKey: true);
+    upgraded.PublishAll();
+    var clients = new StateFiles(directory, StateFiles.Clients);
+    Check(clients.Read(fileName).SequenceEqual(legacy) && upgraded.GetKey(id)?.SequenceEqual(secret) == true,
+        "Collector 1.1.1 pairing and original snapshot preserved");
+    Check(upgraded.Rows().SequenceEqual(expected.Skip(1)) && upgraded.PublishedRows().SequenceEqual(expected.Skip(1)),
+        "only compatible websites shown after upgrade");
+    upgraded.SetLabel(id, "Upgraded");
+    var description = new CollectorStore(directory, clock).Describe(id);
+    Check(description.Contains("bücher.example") && description.Contains("legacy website (hidden)"),
+        "legacy websites still available for inspection after a label change");
+    new StateFiles(directory, StateFiles.Management).Write("management.pub", signer.ExportSubjectPublicKeyInfo());
+    Reject(() => upgraded.ExportCommand(id, "renew", "legacy"), "hidden rows do not authorize new commands");
+    Check(upgraded.ExportCommand(id, "renew", "current").Length > 0, "compatible renewal still available");
+    var corrected = next with
+    {
+        Nonce = Nonce(),
+        Certificates = [next.Certificates[0] with { Website = "xn--bcher-kva.example" }]
+    };
+    Check(!Submit(upgraded, signer, id, corrected with { Nonce = nonce }) &&
+        !Submit(upgraded, signer, id, corrected with { ReportedAt = received }), "legacy replay checks retained");
+    var invalid = corrected with { Certificates = [corrected.Certificates[0] with { Website = "bücher.example" }] };
+    var managed = new ManagedReport(2, "report", id, clock.UtcNow, Nonce(), "2.6.0",
+        Base64Url.EncodeToString(FastACME.Reporting.ReportCipher.Point(server)), Certificates: legacyRows);
+    Check(!Submit(upgraded, signer, id, invalid) && Protocol.ParseManaged(id, Protocol.Encode(managed)) == null,
+        "legacy website still rejected in both wire versions");
+    var poll = Protocol.Encode(managed with { Kind = "poll", ReportedAt = clock.UtcNow.AddSeconds(-1), Certificates = null });
+    Check(upgraded.AcceptManaged(id, signer.ExportSubjectPublicKeyInfo(), signer.SignData(poll, HashAlgorithmName.SHA256),
+        poll) != null && upgraded.Describe(id).Contains("bücher.example"), "poll preserves legacy snapshot");
+    Check(Submit(upgraded, signer, id, corrected) && upgraded.Rows().Single().Website == "xn--bcher-kva.example" &&
+        upgraded.PublishedRows().SequenceEqual(upgraded.Rows()), "corrected report replaces the legacy snapshot");
+    foreach (string website in new[] { " ", "bad\nname", new string('a', 254) })
+    {
+        var malformed = state.Snapshot with { Certificates = [legacyRows[0] with { Website = website }] };
+        clients.Write(fileName, JsonSerializer.SerializeToUtf8Bytes(state with { Snapshot = malformed }));
+        Check(new CollectorStore(directory, clock).GetKey(id) == null, "saved website must meet the original limits");
+    }
+}
+
+static void CheckRevocation(string directory)
+{
+    var clock = new TestClock();
+    var store = new CollectorStore(directory, clock);
+    store.Initialize(51877);
+    using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    foreach (bool holdRow in new[] { true, false })
+    {
+        string id = store.IssueKey().Split('.')[2];
+        Check(Submit(store, signer, id, new Report(id, clock.UtcNow, Nonce(), "2.7.0",
+            [new CertificateRow("one.example", clock.UtcNow.AddDays(1), "RSA 2048", "dns-01")])),
+            "report before partial revoke");
+        string suffix = Convert.ToHexString(Base64Url.DecodeFromChars(id)) + ".json";
+        string row = Path.Combine(directory, "rows", "client-" + suffix);
+        string queue = Path.Combine(directory, "state", "commands-" + suffix);
+        if (!holdRow) File.WriteAllText(queue, """{"NextSequence":1,"Commands":[]}""");
+        Check(store.GetKey(id) != null, "cached access before partial revoke");
+        if (OperatingSystem.IsWindows())
+        {
+            using var held = File.OpenRead(holdRow ? row : queue);
+            Test.Reject<IOException>(() => store.Revoke(id), "revoke reports a locked " + (holdRow ? "row" : "queue"));
+            Check(store.GetKey(id) == null, "partial revoke immediately clears cached access");
+        }
+        else
+        {
+            // Unix permits unlinking an open file. Recreate the equivalent interrupted state.
+            File.Delete(Path.Combine(directory, "clients", "client-" + suffix));
+            if (!holdRow) File.Delete(row);
+        }
+        Check(File.Exists(holdRow ? row : queue), "interrupted revoke leaves work to retry");
+        store.Revoke(id);
+        Check(store.GetKey(id) == null && !File.Exists(row) && !File.Exists(queue) &&
+            new CollectorStore(directory, clock).GetKey(id) == null, "retry completes interrupted revocation");
+        Reject(() => store.Revoke(id), "fully removed client is unknown");
+    }
 }
 
 static async Task CheckProcesses(string directory)
@@ -335,7 +449,7 @@ static async Task CheckProcesses(string directory)
             CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
             UseShellExecute = false
         };
-        info.ArgumentList.Add(typeof(CollectorStore).Assembly.Location);
+        Test.Collector(info);
         foreach (var arg in args) info.ArgumentList.Add(arg);
         info.ArgumentList.Add("--data");
         info.ArgumentList.Add(directory);

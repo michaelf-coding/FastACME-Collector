@@ -52,7 +52,7 @@ The HMAC key is `HKDF(ikm = shared secret, salt = empty, info = "FastACME/v<v>/f
 
 The collector checks the HMAC before it allocates reassembly state. It keeps at most 2 transfers in progress per client, and at most 512 transfers and 64 MiB of reassembly memory in total. A fragment that would start a third transfer for a client is dropped and does not replace a transfer in progress. The collector discards a transfer that is incomplete after 5 seconds.
 
-Per client, the collector remembers the last 32 untimed transfer IDs that completed or expired, and every timed transfer ID until its transfer time leaves the window. It drops later fragments with those IDs. It decrypts at most 6 complete envelopes per client per minute, refilled continuously, and silently drops the rest. These limits admit the reporter's retry schedule: a version 1 report makes at most 4 attempts, 2.5 seconds apart, and a version 2 exchange makes at most 2 attempts, 5 seconds apart. Each attempt uses a new transfer ID.
+While running, the listener remembers the last 32 completed or expired untimed transfer IDs per client and up to 4,096 completed or expired timed IDs per client. It drops later fragments with IDs in that history. Timed IDs age out after their acceptance window. The listener has a budget of 6 envelopes per client for decryption. It refills continuously at 6 per minute and drops excess envelopes without a reply. A version 1 report makes at most 4 attempts, 2.5 seconds apart. A version 2 exchange makes at most 2 attempts, 5 seconds apart. Each attempt uses a new transfer ID.
 
 The collector authenticates and reassembles fragments as they arrive and queues complete envelopes, at most 64, for decryption, storage and the answer. Envelopes are answered in arrival order. When the queue is full, the collector drops further envelopes and logs it.
 
@@ -60,9 +60,9 @@ The collector authenticates and reassembles fragments as they arrive and queues 
 
 A reporter sets the first 8 bytes of the transfer ID to the Unix time in seconds at which it sends the request, as a signed big-endian integer, and fills the remaining 8 bytes at random. Such a transfer ID is **timed**. Reporters without this feature use 16 random bytes, which fall within the window below with negligible probability.
 
-The collector treats a transfer ID as timed when its first 8 bytes are within 5 minutes of the collector clock. After the collector has accepted a request with a timed transfer ID from a client, it requires timed transfer IDs from that client. It then drops, before reassembly, every fragment of that client whose transfer time is more than 5 minutes from its clock, and every fragment of a timed transfer that already finished. A recorded request therefore cannot be decrypted again, and a stale one costs only the fragment HMAC.
+The collector treats a transfer ID as timed when its first 8 bytes are within 5 minutes of the collector clock. After the collector has accepted a request with a timed transfer ID from a client, it requires timed transfer IDs from that client. Before reassembly, the listener drops fragments outside that window and fragments of finished transfers still in its in-memory history. The collector also checks stored timestamps and nonces before accepting a request.
 
-The requirement is stored with the client. A host that changes back to a reporter without timed transfer IDs must be paired again.
+The requirement is stored with the client. FastACME 2.8.0 uses timed IDs for reports and polls. A host that changes back to a reporter without timed IDs must [pair again](deployment.md#roll-back-a-reporting-host) if the collector retains that requirement.
 
 ### Envelope
 
@@ -91,7 +91,7 @@ signature = ECDSA over the body bytes
   "clientId": "lI_mA_YdwDa1xZbcCf484w",
   "reportedAt": "2027-01-15T12:00:00+00:00",
   "nonce": "lI_mA_YdwDa1xZbcCf484w",
-  "fastAcmeVersion": "2.6.1",
+  "fastAcmeVersion": "2.8.0",
   "certificates": [
     { "website": "example.org", "expiresAt": "2027-03-16T12:00:00+00:00",
       "certificateType": "ECDSA P-256", "challengeType": "http-01" }
@@ -99,7 +99,7 @@ signature = ECDSA over the body bytes
 }
 ```
 
-A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId` and `challengeProfile` reject the report. Collector versions after 1.2.0 ignore other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
+A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId` and `challengeProfile` reject the report. Collector 1.3.0 ignores other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
 
 ### Version 1 acknowledgement
 
@@ -107,7 +107,7 @@ The collector answers an accepted version 1 report with one 18-byte datagram: `o
 
 ### Version 1 status
 
-Collector versions after 1.2.0 also send a status datagram in two cases: after a refused report that passed [acceptance rule 1](#acceptance-rules-at-the-collector), and before the acknowledgement of an accepted report that used the previous [reporting key](#reporting-key-rotation).
+Collector 1.3.0 can send a status datagram with a [refusal reason](#reason-codes). It also sends one before the acknowledgement of an accepted report that used the previous [reporting key](#reporting-key-rotation).
 
 ```
 status datagram = AES-128-GCM(key, nonce, plaintext = status body, aad = header)
@@ -138,17 +138,15 @@ A reporter that receives no reply to 3 consecutive version 2 requests sends vers
   "clientId": "lI_mA_YdwDa1xZbcCf484w",
   "reportedAt": "2027-01-15T12:01:00+00:00",
   "nonce": "lI_mA_YdwDa1xZbcCf484w",
-  "fastAcmeVersion": "2.6.0",
+  "fastAcmeVersion": "2.8.0",
   "replyKey": "BCrk0pD8Lxvm...",
   "lastSequence": 6,
   "capabilities": ["renew"],
   "commandResults": [ { "sequence": 6, "status": "applied" } ],
-  "challengeProfiles": ["http"],
-  "pendingRequests": [ { "renewalId": "renewal-1", "csr": "-----BEGIN CERTIFICATE REQUEST-----..." } ],
   "certificates": [
     { "website": "example.org", "expiresAt": "2027-03-16T12:00:00+00:00",
       "certificateType": "ECDSA P-256", "challengeType": "http-01",
-      "renewalId": "renewal-1", "challengeProfile": "http" }
+      "renewalId": "renewal-1" }
   ]
 }
 ```
@@ -168,13 +166,13 @@ A reporter that receives no reply to 3 consecutive version 2 requests sends vers
 
 Extension rule: the collector ignores properties it does not know in a version 2 body. A reporter ignores properties it does not know in a reply body. Command payloads are the exception and are parsed strictly.
 
-A command result has `sequence`, `status` (`applied`, `failed` or `rejected`), an optional `reason` code of at most 40 characters and an optional `message` of at most 200 characters. A result never contains a secret. The host keeps a result in `commandResults` until it receives a reply to a request that carried it.
+A command result has `sequence`, `status` (`applied`, `failed` or `rejected`), an optional `reason` code of at most 40 characters and an optional `message` of at most 200 characters. A result never contains a secret. The host keeps a result in `commandResults` until it receives an `ok` reply to a request that carried it.
 
 A `poll` is rejected until the client has sent one `report`. The first request of a new pairing is therefore always a report.
 
 ### Reply
 
-The collector answers every accepted version 2 request with a reply. A request that passed [acceptance rule 1](#acceptance-rules-at-the-collector) but was refused receives a reply with status `rejected`, if its body contains a valid `replyKey`. Any other request receives no reply.
+The collector answers every accepted version 2 request with a reply. A request that passed [acceptance rule 1](#acceptance-rules-at-the-collector) but was refused can receive a reply with status `rejected` if its body contains a valid `replyKey`. Any other request receives no reply.
 
 ```
 reply envelope = point || ciphertext || tag
@@ -211,6 +209,8 @@ A reply envelope is at most 65,536 bytes. The reporter waits 5 seconds for all f
 An `ok` reply to a request that used the previous [reporting key](#reporting-key-rotation) also carries `reportingKey`, the base64url SPKI of the current collector reporting key. A reporter that predates these properties treats a `rejected` reply as no reply and ignores `reportingKey`.
 
 ### Command
+
+FastACME 2.8.0 supports only `renew` after local consent. The other protocol actions require a reporter that advertises the corresponding capability.
 
 The payload is UTF-8 JSON. The host verifies the signature over the payload bytes exactly as received and does not re-serialize them.
 
@@ -256,7 +256,7 @@ A host checks each command in this order and stops at the first failure:
 
 A command that fails rule 1, 2 or 3 is discarded without a result and without a change to `lastSequence`. A command that fails rule 4 or 5 sets `lastSequence` and produces a `rejected` result with reason `expired`. A command that fails rule 6 does the same with reason `capability`. A command that passes sets `lastSequence` before the action starts, so it runs at most once, and then produces `applied` or `failed`.
 
-The host enforces its own limits regardless of the commands it receives. The updated policy allows at most one renewal attempt every 10 minutes and six in 24 hours per renewal ID, including at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host serializes scheduled and requested renewals.
+The host enforces its own limits regardless of the commands it receives. FastACME 2.8.0 allows at most one renewal attempt every 10 minutes and six in 24 hours per renewal ID, including at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host serializes scheduled and requested renewals.
 
 These limits depend on the installed reporter. FastACME 2.6.0 enforces the daily forced renewal limit only. Updating Collector alone does not change a host's policy.
 
@@ -275,7 +275,7 @@ A host result replaces `cancelled`, `expired` and `lost`, because a command may 
 
 ## Acceptance rules at the collector
 
-The collector accepts a request only if all of these hold. Otherwise it changes no state. For a request that passed rule 1, it writes the reason to its log and answers with the reason code: a [status datagram](#version-1-status) for version 1 and a [`rejected` reply](#reply-body) for version 2. A request that fails rule 1 receives nothing, so only a holder of the client's shared secret learns a reason.
+The collector accepts a request only if all these checks pass. A refused request leaves the saved snapshot unchanged. Requests that fail rule 1 receive no reply. For a decrypted request from a known client, the collector can log the refusal and send an encrypted reason in a [status datagram](#version-1-status) for version 1 or a [`rejected` reply](#reply-body) for version 2. Version 2 requires a valid `replyKey`.
 
 1. Every fragment has a valid HMAC for a known client ID, its transfer ID passes the [transfer ID](#transfer-id) checks, and the envelope decrypts with the current or the previous reporting key.
 2. The signature verifies, and the signing key equals the key bound to the client ID, if one is bound.
@@ -299,7 +299,9 @@ A version 2 `poll` from a client that has not sent a `report` yet is also refuse
 | `expired` | The pairing key expired before the first report (rule 7). |
 | `no-report` | A `poll` arrived before the first `report`. |
 
-A reporter may log the code. It does not retry `signature`, `invalid` or `expired` without a change.
+FastACME 2.8.0 logs the reason from an authenticated refusal and ends the current exchange. A running paired reporter still retries on its normal failure schedule. A version 1 report retries after one hour. A managed report retries after the polling interval or one hour, whichever is sooner. Managed polls follow the polling schedule. A refusal does not count as a silent exchange or acknowledge pending command results.
+
+Correct the reported cause before retrying manually. Some requests, including expired pairing attempts and transfers outside the required time window, can be dropped without a reply.
 
 ## Reporting key rotation
 
@@ -307,7 +309,9 @@ A reporter may log the code. It does not retry `signature`, `invalid` or `expire
 
 When an accepted request used the previous key, the answer announces the new key: `reportingKey` in a version 1 [status datagram](#version-1-status) or in a version 2 [reply body](#reply-body). The announcement is authenticated by the request context, which requires the client's shared secret. A reporter that supports rotation replaces its pinned collector key with the announced key after it has verified the answer, and uses it from the next request.
 
-`rotate-reporting-key --retire` deletes the previous key. It refuses while a paired client, or a pending client whose pairing key contains the previous key, has not used the new key, unless `--force` is given. A client that has not moved must be paired again. Rotation does not change shared secrets. After a suspected disclosure of collector state, pair every client again.
+Before [retiring the old key](deployment.md#rotate-the-reporting-key), confirm that the collector has accepted a later report or poll using the new key for each client. The announcement alone leaves the previous-key marker in `status`.
+
+`rotate-reporting-key --retire` deletes the previous key. By default, retirement waits for paired clients to use the new key and for any pending pairings with the previous key to switch, expire or be revoked. `--force` overrides this check. A client that has not moved must be paired again. Rotation does not change shared secrets. After a suspected disclosure of collector state, pair every client again.
 
 ## Limits
 

@@ -23,31 +23,28 @@ internal static class TlsTests
         await Renewal(Path.Combine(directory, "renewal"));
         await Import(Path.Combine(directory, "import"));
         await Cli(Path.Combine(directory, "cli"));
-        WindowsKeyFiles(Path.Combine(directory, "keys"));
     }
 
     // On Windows, each certificate uses one named key that survives the process and is removed a
     // day after the certificate is replaced.
-    private static void WindowsKeyFiles(string directory)
+    public static void WindowsKeyFiles(string directory)
     {
-        if (!OperatingSystem.IsWindows())
-            return;
+        if (!OperatingSystem.IsWindows()) return;
+        using var keys = new FixtureKeys();
         var clock = new TestClock();
         var store = new CollectorStore(directory, clock);
         store.Initialize(0);
-        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "Microsoft", "Crypto", "Keys");
-        int Count() => Directory.Exists(folder) ? Directory.GetFiles(folder).Length : 0;
-        var first = store.LoadCertificate();
-        string name = WindowsKeys.Name(first);
-        using (var key = first.GetECDsaPrivateKey())
+        string name;
+        using (var first = store.LoadCertificate())
+        {
+            name = WindowsKeys.Name(first);
+            using var key = first.GetECDsaPrivateKey();
             Check(key is ECDsaCng { Key: { IsEphemeral: false } cng } && cng.KeyName == name, "named persisted key");
-        int before = Count();
-        // Certificates that are never disposed stand for processes that were stopped.
-        var held = Enumerable.Range(0, 3).Select(_ => store.LoadCertificate()).ToList();
-        Check(Count() == before, "loading again creates no key file");
-        foreach (var certificate in held) certificate.Dispose();
-        first.Dispose();
+            using var held = store.LoadCertificate();
+            using var another = store.LoadCertificate();
+            using var last = store.LoadCertificate();
+            Check(keys.Created == 1, "loading again creates no key file");
+        }
         Check(CngKey.Exists(name), "key kept after the certificate is disposed");
         store.RenewCertificate(30, null, stage: false);
         using (var renewed = store.LoadCertificate())
@@ -56,7 +53,24 @@ internal static class TlsTests
         store.RenewCertificate(30, null, stage: false);
         Check(!CngKey.Exists(name), "replaced key removed after a day");
         using (var current = store.LoadCertificate())
+        {
             Check(CngKey.Exists(WindowsKeys.Name(current)), "active key kept");
+            string temporary = "";
+            try
+            {
+                using var nested = new FixtureKeys();
+                using var reused = store.LoadCertificate();
+                var other = new CollectorStore(Path.Combine(directory, "other"));
+                other.Initialize(0);
+                using var created = other.LoadCertificate();
+                temporary = WindowsKeys.Name(created);
+                Check(nested.Created == 1 && CngKey.Exists(temporary), "nested fixture created its own key");
+                throw new OperationCanceledException();
+            }
+            catch (OperationCanceledException) { } // Simulate cancellation while the key is active.
+            Check(temporary.Length > 0 && !CngKey.Exists(temporary) && CngKey.Exists(WindowsKeys.Name(current)),
+                "failed fixture removes only its own key");
+        }
     }
 
     private static void Arguments(string directory)
@@ -268,6 +282,21 @@ internal static class TlsTests
         await Task.Delay(1100);
         Check((await Served(port)).Leaf == Print(third) && events.Count(line => line.Contains("reloaded")) == 3,
             "repaired identity file loads again");
+
+        store.RenewCertificate(60, ["replacement.example"], stage: false);
+        using var replacement = store.LoadCertificate();
+        var stamp = store.CertificateStamp();
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Task.Delay(1100);
+            Check((await Served(port)).Leaf == Print(third), "locked replacement leaves the previous certificate active");
+            await Task.Delay(1100);
+            Check((await Served(port)).Leaf == Print(third) && events.Count(line => line.Contains("reload failed")) == 2,
+                "repeated read failure logged once");
+        }
+        await Task.Delay(1100);
+        Check(store.CertificateStamp() == stamp && (await Served(port)).Leaf == Print(replacement),
+            "unlocked replacement loaded without a file change");
         await app.StopAsync();
     }
 
@@ -347,6 +376,32 @@ internal static class TlsTests
             new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 10_000));
         Refuse("encrypted key without a passphrase", chain, null, encrypted);
         Refuse("encrypted key with the wrong passphrase", chain, null, encrypted, () => "wrong");
+
+        // Simulate another process reporting while the operator is at the prompt. The
+        // candidate expires while the prompt is open, so the original identity must stay active.
+        string Prompt()
+        {
+            var listener = new CollectorStore(directory, clock);
+            string id = listener.IssueKey().Split('.')[2];
+            using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] body = Protocol.Encode(new Report(id, now, "AAAAAAAAAAAAAAAAAAAAAA", "2.6.1",
+                [new("reported.example", now.AddDays(30), "ECDSA P-256", "dns-01")]));
+            Check(listener.Accept(id, signer.ExportSubjectPublicKeyInfo(), signer.SignData(body, HashAlgorithmName.SHA256), body) &&
+                store.Rows().Any(row => row.ClientId == id), "report persisted while waiting for a passphrase");
+            clock.UtcNow = leaf.NotAfter.ToUniversalTime();
+            return "key passphrase";
+        }
+        Refuse("PEM expired at the prompt", chain, null, encrypted, Prompt);
+        Check(clock.UtcNow > now, "PEM passphrase requested");
+        clock.UtcNow = now;
+        using (var withKey = leaf.CopyWithPrivateKey(leafKey))
+        {
+            byte[] pfx = new X509Certificate2Collection { first, second, withKey }.Export(X509ContentType.Pfx, "key passphrase")!;
+            Reject(() => store.ImportCertificate(null, null, pfx, Prompt, false), "PFX expired at the prompt");
+            using var current = store.LoadCertificate();
+            Check(clock.UtcNow > now && Print(current) == Print(original), "PFX prompt leaves the certificate");
+            clock.UtcNow = now;
+        }
 
         // Leaf and intermediates in PEM with an unencrypted key.
         using var source = new CertificateSource(store);
@@ -445,7 +500,7 @@ internal static class TlsTests
                 CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 RedirectStandardInput = true, UseShellExecute = false
             };
-            info.ArgumentList.Add(typeof(CollectorStore).Assembly.Location);
+            Test.Collector(info);
             foreach (var arg in args) info.ArgumentList.Add(arg);
             info.ArgumentList.Add("--data");
             info.ArgumentList.Add(directory);
@@ -474,7 +529,11 @@ internal static class TlsTests
             "CLI staged renewal");
         string exported = (await Execute(null, "server-cert", "--staged")).Output;
         using (var staged = X509Certificate2.CreateFromPem(exported))
+        {
             Check(result.Output.Contains("Staged certificate SHA256: " + Print(staged)), "CLI staged export");
+            if (OperatingSystem.IsWindows())
+                Check(!CngKey.Exists(WindowsKeys.Name(staged)), "CLI child removes its staged fixture key");
+        }
         result = await Execute(null, "renew-cert", "--activate");
         Check(result.Code == 0 && !result.Output.Contains("Staged certificate") && result.Output.Contains("(59 days)"),
             "CLI activation");

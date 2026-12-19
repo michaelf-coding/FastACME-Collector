@@ -14,6 +14,9 @@ internal static class WindowsKeys
 {
     private const string Prefix = "FastACME-Collector-";
 
+    // Fixtures can take ownership at creation without claiming keys reopened by Persist.
+    internal static Func<CngAlgorithm, string, CngKeyCreationParameters, CngKey> CreateNamedKey { get; set; } = CngKey.Create;
+
     public static string Name(X509Certificate2 certificate) =>
         Prefix + certificate.GetCertHashString(HashAlgorithmName.SHA256);
 
@@ -113,7 +116,7 @@ internal static class WindowsKeys
             };
             // A key blob set as a property before finalization becomes the key material.
             parameters.Parameters.Add(new CngProperty(format, blob, CngPropertyOptions.None));
-            return CngKey.Create(algorithm, name, parameters);
+            return CreateNamedKey(algorithm, name, parameters);
         }
         finally
         {

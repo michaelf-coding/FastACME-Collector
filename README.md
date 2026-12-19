@@ -23,11 +23,11 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 If you already run Collector, [back up and migrate your data](#upgrade-an-existing-collector) before starting the new version.
 
-These examples target Collector 1.2.0. If it is not listed on the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases) yet, use the guide for your installed version.
+These examples target Collector 1.3.0. If it is not listed on the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases) yet, use the guide for your installed version.
 
 Download the Windows x64 ZIP or Linux x64 tarball and `SHA256SUMS.txt` from the same release. [Verify both files against the release tag](docs/deployment.md#verify-a-release) and check the archive's SHA-256 digest before extracting it into a new directory.
 
-Both archives include the .NET runtime. On minimal Linux installations, [check the native libraries](docs/deployment.md#linux-prerequisites) before starting Collector. The Linux archive includes [systemd units](docs/deployment.md#debian-and-ubuntu) for the collector and optional read API in `deploy/` beside the executable.
+Both archives include .NET and ASP.NET Core 10.0.16. On minimal Linux installations, [check the native libraries](docs/deployment.md#linux-prerequisites) before starting Collector. The Linux archive includes [systemd units](docs/deployment.md#debian-and-ubuntu) for the collector and optional read API in `deploy/` beside the executable.
 
 Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data.
 
@@ -49,7 +49,7 @@ Open [https://127.0.0.1:9443/](https://127.0.0.1:9443/) on the collector machine
 
 ### Pair a reporter
 
-Use [FastACME 2.6 or later](https://github.com/michaelf-coding/FastACME/releases/latest) on each reporting host. Keep both clocks within five minutes of each other. For `wacs` commands, use `.\wacs.exe` in elevated PowerShell or `sudo ./wacs` on Linux from the client directory.
+Use [FastACME 2.8.0](https://github.com/michaelf-coding/FastACME/releases) for timed transfer IDs, refusal reasons and automatic reporting key updates. Reporting and optional renewal requests are available from 2.6.0. Keep both clocks within five minutes of each other. For `wacs` commands, use `.\wacs.exe` in elevated PowerShell or `sudo ./wacs` on Linux from the client directory.
 
 1. **On the collector**, open a second terminal and run `./FastACME.Collector key`. Transfer the complete key privately to one host. Its first valid report must arrive within 15 minutes.
 2. **On the host**, run `wacs --collector setup`. Enter the collector's reachable IP address, UDP reporting port and key. **Setup sends a report immediately.** Choose the reporter service for daily updates or run `wacs --collector run` in the foreground.
@@ -61,13 +61,13 @@ To name a host on the dashboard, create its key with `key --label "Web server"` 
 
 ## Upgrade an existing collector
 
-Collector 1.2.0 moves data out of the single `state` folder used by earlier releases. Follow the [migration guide](docs/deployment.md#upgrade-to-the-separated-folder-layout) before running the new binary. **Even `status` moves files on the first run.**
+**Upgrade Collector to 1.3.0 first, then the reporting hosts to FastACME 2.8.0.** Keep existing pairings. Follow the [platform instructions](docs/deployment.md#upgrade-to-the-separated-folder-layout) before using the new binary.
 
-1. Stop `serve` and the optional `api` process. Back up the entire data directory before replacing the binaries. Keep the previous binaries with that backup for rollback.
-2. Install the new binaries. On Linux, save your unit files and drop-ins, then merge any local changes with the supplied units before restarting. As the collector account, run `./FastACME.Collector status` against the **existing data directory**. This moves client records into `clients` and management keys into `management`. The reporting and TLS identities, settings and command queues stay in `state`.
-3. Start `serve` to rebuild the API's `rows` folder from the latest reports, then start `api` if used. Verify the paired clients and dashboard certificate fingerprint with `status`.
+1. Review `command list` if you use management and pause the reporters. Stop `api` if used, then `serve`. Back up the complete Collector data directory and each host's reporter state with permissions intact. Keep the matching binaries and service settings.
+2. Install the verified Collector release. On Linux, update both installed units and preserve local overrides. Run `./FastACME.Collector status` as the collector account with the existing data directory. Collector 1.2.0 already uses the four folders. On older installations `status` moves files.
+3. Verify client IDs and the dashboard certificate fingerprint. Start `serve` to rebuild the published rows, then `api` if used. [Update each paired host](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md#upgrade-a-paired-host) without repeating `setup`. Confirm the next report under the same ID.
 
-Keep [folder ownership and permissions](docs/deployment.md#state-and-recovery) intact when restoring a backup. The supplied systemd units hide the `management` folder at startup. If the folder was created while services were running, [restart those units](docs/management.md#create-the-management-key).
+**Plan for rollback.** Collector 1.2.0 rejects client records rewritten by 1.3.0. Restore the matching pre-upgrade backup with the older binaries and settings. If you keep 1.3.0 after it has accepted a timed report or poll, returning that host to FastACME 2.7.1 or earlier requires [a fresh pairing](docs/deployment.md#roll-back-a-reporting-host).
 
 ## Read the dashboard
 
@@ -83,7 +83,7 @@ Each new report replaces that host's entire snapshot, so an empty report clears 
 
 ## Request a renewal
 
-FastACME 2.6 supports one management action, `renew`. Skip these steps for reporting only.
+FastACME 2.8.0 supports one management action, `renew`. Only the Collector command line can queue a request. Skip these steps for reporting only.
 
 1. **Get the management public key.** Run `./FastACME.Collector manage-key` on the collector. Choose a passphrase of at least 12 characters for a new key, or enter the existing passphrase to display the public key and fingerprint. If `status` shows only a public key, retrieve the fingerprint on the [signing machine](#sign-on-a-separate-machine).
 2. **On the paired host**, run `wacs --collector manage` with administrative privileges. Paste the `fam1.` public key, compare the fingerprint with the collector's output over a trusted channel and allow renewals. Run `wacs --collector once` to report that choice immediately.
@@ -126,7 +126,7 @@ The host receives the command in the reply to its next managed request. Use `./F
 
 By default, the host renews only when due. Adding `--force` can repeat installation steps and count toward the certificate authority's rate limits. The host limits attempts per renewal ID. Run `wacs --collector manage --off` on the host to return to reporting only.
 
-See [host management](docs/management.md) for recovery and commands that require other reporter capabilities. FastACME 2.6 cannot change challenge profiles or install an externally signed certificate through Collector.
+See [host management](docs/management.md) for recovery and commands that require other reporter capabilities. FastACME 2.8.0 cannot change challenge profiles or install an externally signed certificate through Collector.
 
 ## Dashboard access and TLS
 
@@ -143,7 +143,7 @@ The dashboard and optional read API share one TLS identity. You can [renew, stag
 
 The first accepted report binds the client ID to the host's signing key. Protect the single-use pairing key and keep it out of shell arguments and logs. Whoever uses it first can claim the client ID. An authorized reporter can misstate its own inventory.
 
-Collector checks signatures, timestamps and nonces before saving a snapshot and replying. A refused report from a paired host receives an encrypted reason code, and the collector logs the reason. A reporter that stamps its transfer IDs with the send time is protected against later replay of recorded datagrams. The reporting key can be [rotated](docs/deployment.md#rotate-the-reporting-key) without pairing hosts again. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
+Collector checks signatures, timestamps and nonces before saving a snapshot and replying. It can send [encrypted refusal reasons](docs/protocol.md#reason-codes). Some requests are dropped without a reply. FastACME 2.8.0 includes the send time in transfer IDs and can adopt a new [reporting key](docs/deployment.md#rotate-the-reporting-key) without pairing again. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
 
 The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
 
@@ -155,7 +155,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 
 | Document | Contents |
 | --- | --- |
-| [Release notes](docs/release-notes/1.2.0.md) | Changes in Collector 1.2.0 and upgrade instructions |
+| [Release notes](docs/release-notes/1.3.0.md) | Changes in Collector 1.3.0 and upgrade instructions |
 | [Deployment](docs/deployment.md) | Windows and Linux installation, large reports, logs, folder migration, key rotation, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |
