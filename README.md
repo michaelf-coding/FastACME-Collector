@@ -12,7 +12,7 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
-  <img alt="Dashboard showing eleven certificates in expiry order with the reporting client ID for each row. One certificate has expired and two expire within a month." src="docs/dashboard.png">
+  <img alt="Eleven certificates in expiry order with client labels and IDs. One has expired and two expire within a month. The dashboard flags the Portal report as over two days old." src="docs/dashboard.png">
 </picture>
 
 **Reporting only** is the default after pairing. You can track expiry dates on the dashboard or query the [read-only API](docs/api.md) with a trusted client certificate. Scheduled renewals stay on each host.
@@ -79,7 +79,7 @@ Rows appear in expiry order. Red marks expired certificates, amber marks certifi
 
 Each new report replaces that host's entire snapshot, so an empty report clears its rows. A snapshot can contain up to 4,096 rows and 1 MiB of JSON. If any field fails the [text and website checks](docs/protocol.md#text-fields), Collector rejects the whole report.
 
-<img alt="Dashboard on a phone-sized screen, showing each certificate as a card" src="docs/dashboard-mobile.png" width="320">
+<img alt="Two mobile dashboard cards. Portal last reported 2 days and 4 hours ago and its row is marked stale. Office reported 27 minutes ago." src="docs/dashboard-mobile.png" width="320">
 
 ## Request a renewal
 
