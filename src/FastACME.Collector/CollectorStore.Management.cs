@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using FastACME.Reporting;
 
 namespace FastACME.Collector;
@@ -20,6 +21,7 @@ internal sealed record CommandRequest(string Format, string ClientId, string Pay
 {
     public const string Version = "fastacme-command-request-1";
 
+    [JsonIgnore]
     public byte[] Bytes => Base64Url.DecodeFromChars(Payload);
 
     public static CommandRequest Parse(string json)
@@ -27,8 +29,8 @@ internal sealed record CommandRequest(string Format, string ClientId, string Pay
         try
         {
             var request = JsonSerializer.Deserialize<CommandRequest>(json, JsonSerializerOptions.Web);
-            if (request is { Format: Version } && Protocol.Decode(request.ClientId, 16) != null &&
-                request.Payload.Length <= 65_536 && Base64Url.IsValid(request.Payload))
+            if (request is { Format: Version, Payload.Length: > 0 and <= 65_536 } &&
+                Protocol.Decode(request.ClientId, 16) != null && Base64Url.IsValid(request.Payload, out int size) && size > 0)
                 return request;
         }
         catch (JsonException)
@@ -238,7 +240,7 @@ internal sealed partial class CollectorStore
         string capability = Protocol.Capability(action);
         if (!managed.Capabilities.Contains(capability))
             throw new CollectorException($"This client has not enabled the {capability} capability.");
-        if (!client.Snapshot!.Certificates.Any(c => c.RenewalId == renewalId))
+        if (!client.CompatibleCertificates().Any(c => c.RenewalId == renewalId))
             throw new CollectorException("Unknown renewal ID for this client.");
 
         string? detail = null;
@@ -329,7 +331,7 @@ internal sealed partial class CollectorStore
 
     // Websites of one renewal in the client's latest report.
     private static string[] Websites(Client client, string renewalId) =>
-        client.Snapshot?.Certificates.Where(c => c.RenewalId == renewalId).Select(c => c.Website).ToArray() ?? [];
+        client.CompatibleCertificates().Where(c => c.RenewalId == renewalId).Select(c => c.Website).ToArray();
 
     private static (byte[] PublicKey, string[] Names) CheckedRequest(string pem, string[] websites) =>
         CheckedRequest(pem, websites, out _);
@@ -421,6 +423,7 @@ internal sealed partial class CollectorStore
         foreach (var row in snapshot.Certificates)
         {
             text.Append($"  {Protocol.Printable(row.Website)}  expires {row.ExpiresAt:O}  {Protocol.Printable(row.ChallengeType)}");
+            if (!Protocol.IsWebsite(row.Website)) text.Append("  legacy website (hidden)");
             if (row.RenewalId != null) text.Append($"  renewal {Protocol.Printable(row.RenewalId)}");
             if (row.ChallengeProfile != null) text.Append($"  profile {Protocol.Printable(row.ChallengeProfile)}");
             if (client.Managed?.PendingRequests.Any(r => r.RenewalId == row.RenewalId) == true)

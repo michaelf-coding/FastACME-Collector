@@ -336,37 +336,28 @@ internal sealed partial class CollectorStore
     public string ImportCertificate(string? chainPem, string? keyPem, byte[]? pfx, Func<string>? passphrase, bool stage)
     {
         ReadIdentity();
-        using var guard = files.Lock();
-        var now = time.GetUtcNow();
         bool pending = pfx == null && keyPem == null;
-        if (pending && !files.Exists(PendingKeyFile))
-            throw new CollectorException("Provide --key or --pfx, or create a signing request with new-csr first.");
-        TrackWindowsKeys();
-
         var candidate = new X509Certificate2Collection();
-        try
+
+        void Load(string? key, Func<string>? prompt)
         {
             try
             {
                 if (pfx != null)
                 {
-                    var loaded = LoadPkcs12(pfx, passphrase);
+                    var loaded = LoadPkcs12(pfx, prompt);
                     candidate.AddRange(loaded);
                     var leaf = loaded.FirstOrDefault(c => c.HasPrivateKey) ??
                         throw new CollectorException("The PFX file has no private key.");
                     candidate.Remove(leaf);
                     candidate.Insert(0, leaf);
-                    Sort(candidate, now);
                 }
                 else
                 {
-                    var chain = new X509Certificate2Collection();
-                    chain.ImportFromPem(chainPem);
-                    candidate.AddRange(chain);
-                    if (chain.Count == 0)
+                    candidate.ImportFromPem(chainPem);
+                    if (candidate.Count == 0)
                         throw new CollectorException("The certificate file holds no PEM certificate.");
-                    string key = keyPem ?? Encoding.ASCII.GetString(files.Read(PendingKeyFile));
-                    var leaf = WithPrivateKey(chain[0], key, passphrase);
+                    var leaf = WithPrivateKey(candidate[0], key!, prompt);
                     candidate[0].Dispose();
                     candidate[0] = leaf;
                 }
@@ -375,7 +366,26 @@ internal sealed partial class CollectorStore
             {
                 throw new CollectorException("The certificate or private key could not be read, or they do not match.");
             }
+        }
 
+        try
+        {
+            // A passphrase prompt must never block reporting. Only the collector's own
+            // unencrypted pending key needs to be selected and consumed under the lock.
+            if (!pending)
+                Load(keyPem, passphrase);
+            using var guard = files.Lock();
+            if (pending)
+            {
+                if (!files.Exists(PendingKeyFile))
+                    throw new CollectorException("Provide --key or --pfx, or create a signing request with new-csr first.");
+                Load(Encoding.ASCII.GetString(files.Read(PendingKeyFile)), null);
+            }
+
+            TrackWindowsKeys();
+            var now = time.GetUtcNow();
+            if (pfx != null)
+                Sort(candidate, now);
             string? warning = Validate(candidate, now);
             byte[] identity = candidate.Export(X509ContentType.Pfx)!;
             CheckIdentity(identity);
@@ -576,7 +586,8 @@ internal sealed class CertificateSource : IDisposable
     private X509Certificate2Collection identity;
     private SslStreamCertificateContext context;
     private (DateTime Modified, long Length) stamp;
-    private (DateTime Modified, long Length)? failed;
+    private (DateTime Modified, long Length)? invalid;
+    private (DateTime Modified, long Length)? warned;
     private long nextCheck;
 
     public CertificateSource(CollectorStore store, Action<string>? log = null)
@@ -601,14 +612,16 @@ internal sealed class CertificateSource : IDisposable
             if (Stopwatch.GetTimestamp() < nextCheck)
                 return context;
             nextCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
-            var current = store.CertificateStamp();
-            if (current == stamp || current == failed)
-                return context;
+            var current = default((DateTime Modified, long Length));
             try
             {
+                current = store.CertificateStamp();
+                if (current == stamp || current == invalid)
+                    return context;
                 var loaded = store.LoadIdentity();
                 var replaced = identity;
-                (identity, context, stamp, failed) = (loaded, Context(loaded), current, null);
+                (identity, context, stamp) = (loaded, Context(loaded), current);
+                invalid = warned = null;
                 log?.Invoke($"TLS certificate reloaded. SHA256 {loaded[0].GetCertHashString(HashAlgorithmName.SHA256)}.");
                 // Handshakes in progress may still use the previous certificate.
                 _ = Task.Delay(TimeSpan.FromMinutes(1)).ContinueWith(_ =>
@@ -619,9 +632,15 @@ internal sealed class CertificateSource : IDisposable
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or
                 CollectorException)
             {
-                // A file that failed to load is not read again until it changes.
-                failed = current;
-                log?.Invoke($"TLS certificate reload failed ({e.GetType().Name}). The previous certificate stays active.");
+                // Retry transient file access failures on the next check. A malformed
+                // identity needs a file change. Warn once per version in either case.
+                if (e is CryptographicException or CollectorException)
+                    invalid = current;
+                if (current != warned)
+                {
+                    warned = current;
+                    log?.Invoke($"TLS certificate reload failed ({e.GetType().Name}). The previous certificate stays active.");
+                }
             }
             return context;
         }

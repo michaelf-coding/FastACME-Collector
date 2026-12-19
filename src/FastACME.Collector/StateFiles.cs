@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Text.RegularExpressions;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
@@ -11,7 +10,7 @@ namespace FastACME.Collector;
 // the TLS identity and command queues. Separate folders hold the management key, client
 // secrets and the published certificate rows, so that each process unit can be given access
 // to only the folders it needs.
-internal sealed partial class StateFiles(string data, string name = StateFiles.State)
+internal sealed class StateFiles(string data, string name = StateFiles.State)
 {
     public const string State = "state";
     public const string Management = "management";
@@ -113,8 +112,7 @@ internal sealed partial class StateFiles(string data, string name = StateFiles.S
         }
     }
 
-    // Removes temporary files that an interrupted write left behind. Earlier versions named them
-    // with Path.GetRandomFileName, which no file of the collector resembles.
+    // Older writes used unprefixed random names that cannot be distinguished from operator files.
     private void RemoveAbandoned()
     {
         try
@@ -122,7 +120,7 @@ internal sealed partial class StateFiles(string data, string name = StateFiles.S
             var cutoff = DateTime.UtcNow - TemporaryGrace;
             foreach (var file in new DirectoryInfo(folder).EnumerateFiles())
             {
-                if ((file.Name.StartsWith(TemporaryPrefix, StringComparison.Ordinal) || LegacyTemporary().IsMatch(file.Name)) &&
+                if (file.Name.StartsWith(TemporaryPrefix, StringComparison.Ordinal) &&
                     file.LastWriteTimeUtc < cutoff && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     file.Delete();
             }
@@ -132,9 +130,6 @@ internal sealed partial class StateFiles(string data, string name = StateFiles.S
             // A later process retries. Leftover files are private to the collector account.
         }
     }
-
-    [GeneratedRegex("^[a-z0-5]{8}\\.[a-z0-5]{3}$")]
-    private static partial Regex LegacyTemporary();
 
     private string Label => name switch
     {

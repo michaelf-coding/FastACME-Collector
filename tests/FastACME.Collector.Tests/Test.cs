@@ -12,6 +12,16 @@ internal static class Test
 
     public static string? Filter { get; set; }
 
+    public static void Collector(ProcessStartInfo info)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            info.ArgumentList.Add(typeof(Test).Assembly.Location);
+            info.ArgumentList.Add("--fixture-cli");
+        }
+        else info.ArgumentList.Add(typeof(CollectorStore).Assembly.Location);
+    }
+
     public static int FailureCount
     {
         get { lock (Gate) return Failures.Count; }

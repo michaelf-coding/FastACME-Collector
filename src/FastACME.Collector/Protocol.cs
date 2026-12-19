@@ -174,10 +174,19 @@ internal static class Protocol
     }
 
     internal static bool ValidReport(string id, Report report) =>
+        ValidReport(id, report, IsWebsite);
+
+    // Collector 1.1.1 and earlier stored nonblank website text without control characters.
+    // This compatibility rule applies only to the saved snapshot, never to an incoming report.
+    internal static bool ValidStoredReport(string id, Report report) =>
+        ValidReport(id, report, static text =>
+            !string.IsNullOrWhiteSpace(text) && text.Length <= 253 && !text.Any(char.IsControl));
+
+    private static bool ValidReport(string id, Report report, Func<string, bool> validWebsite) =>
         report.ClientId == id && report.ReportedAt.Offset == TimeSpan.Zero &&
         Decode(report.Nonce, 16) != null && IsValid(report.FastAcmeVersion, 48) &&
         report.Certificates is { Length: <= 4096 } && report.Certificates.All(c => c != null &&
-            IsWebsite(c.Website) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40) &&
+            validWebsite(c.Website) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40) &&
             (c.RenewalId == null || IsValid(c.RenewalId, 128)) &&
             (c.ChallengeProfile == null || IsValid(c.ChallengeProfile, 64)));
 

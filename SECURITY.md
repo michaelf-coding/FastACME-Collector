@@ -4,6 +4,8 @@
 
 | Version | Security fixes |
 | --- | --- |
+| 1.3.x | Yes |
+| 1.2.x | Yes |
 | 1.1.x | Yes |
 | Earlier versions | No. Upgrade to the latest release. |
 

@@ -90,7 +90,7 @@ internal static class ReadApi
             if (request.QueryString.HasValue)
             {
                 var values = request.Query["website"];
-                if (request.Query.Count != 1 || values.Count != 1 || !ValidWebsite(values[0]))
+                if (request.Query.Count != 1 || values.Count != 1 || !Protocol.IsWebsite(values[0]))
                 {
                     response.StatusCode = StatusCodes.Status400BadRequest;
                     return;
@@ -103,15 +103,6 @@ internal static class ReadApi
                 JsonSerializerOptions.Web, context.RequestAborted);
         });
         return app;
-    }
-
-    private static bool ValidWebsite(string? website)
-    {
-        if (string.IsNullOrWhiteSpace(website) || website.Length > 253 || website.Any(char.IsWhiteSpace))
-            return false;
-        if (website.StartsWith("*.", StringComparison.Ordinal))
-            website = website[2..];
-        return Uri.CheckHostName(website) != UriHostNameType.Unknown;
     }
 
     internal static bool PrivateAddress(IPAddress address)

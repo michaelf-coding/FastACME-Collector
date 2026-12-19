@@ -46,7 +46,7 @@ openssl x509 -in server.crt -noout -fingerprint -sha256
 
 On Windows, use `& $collector server-cert --data $data | Set-Content -Encoding ascii server.crt` with the [PowerShell variables](deployment.md#windows).
 
-The API loads a renewed or imported certificate within one second. Readers that trust the exported file need the new file before the change. Use a [staged replacement](certificates.md#staged-replacement) to distribute it first. With a certificate from a certificate authority, readers trust the authority's root instead, and the URL must use a name the certificate covers.
+On new connections the API checks for a replacement certificate at most once per second. Readers that trust the exported file need the new file before the change. Use a [staged replacement](certificates.md#staged-replacement) to distribute it first. With a certificate from a certificate authority, readers trust the authority's root instead, and the URL must use a name the certificate covers.
 
 Use curl with PEM support to retrieve all rows or every exact, case-insensitive match for one website.
 
@@ -67,7 +67,7 @@ curl --noproxy localhost --connect-to localhost:49743:10.8.0.5:49743 \
   https://localhost:49743/api/v1/certificates
 ```
 
-A successful GET returns a JSON array, sorted by website, then client ID and expiry, so repeated queries return rows in the same order. Times are in UTC. `lastUpdated` is the collector's receipt time. `clientId` identifies the reporting host, as shown by `status`, and `clientLabel` is the host label set with `key --label` or `label`, or `null`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
+A successful GET returns a JSON array, sorted by website, then client ID and expiry, so repeated queries return rows in the same order. Times are in UTC. `lastUpdated` is the collector's receipt time. `clientId` identifies the reporting host, as shown by `status`, and `clientLabel` is the host label set with `key --label` or `label`, or `null`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. The `website` filter uses the [same website rules as reports](protocol.md#text-fields). A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
 
 ```json
 [
@@ -77,7 +77,7 @@ A successful GET returns a JSON array, sorted by website, then client ID and exp
     "lastUpdated": "2027-02-15T08:30:00+00:00",
     "certificateType": "RSA 2048",
     "challengeType": "dns-01",
-    "fastAcmeVersion": "2.6.1",
+    "fastAcmeVersion": "2.8.0",
     "clientId": "Wq0r7v6P2m1QbJcV8hK3Ug",
     "clientLabel": "Web server"
   }

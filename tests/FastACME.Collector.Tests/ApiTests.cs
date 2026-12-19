@@ -84,6 +84,22 @@ internal static class ApiTests
         Check(selected.RootElement.EnumerateArray().Select(r => r.GetProperty("clientId").GetString()).ToHashSet()
             .SetEquals(["client", "second"]), "reporting client for each row");
         Check(await valid.GetStringAsync("?website=not-found.example") == "[]", "unknown site");
+        using var stream = typeof(ApiTests).Assembly.GetManifestResourceStream("vectors.json")!;
+        using var vectors = JsonDocument.Parse(stream);
+        string[] Websites(string name) => vectors.RootElement.GetProperty(name).Deserialize<string[]>()!;
+        var accepted = Websites("websiteAccept");
+        rows = [.. accepted.Select(name => row with { Website = name }), row with { Website = "www.example.org" }];
+        foreach (string website in accepted)
+        {
+            using var match = JsonDocument.Parse(await valid.GetStringAsync("?website=" + Uri.EscapeDataString(website)));
+            Check(match.RootElement.GetArrayLength() == 1 && match.RootElement[0].GetProperty("website").GetString() == website,
+                "exact website match " + website);
+        }
+        foreach (string website in Websites("websiteReject").Append("127.1"))
+        {
+            using var rejected = await valid.GetAsync("?website=" + Uri.EscapeDataString(website));
+            Check(rejected.StatusCode == HttpStatusCode.BadRequest, "invalid website " + website);
+        }
         foreach (var query in new[] { "?website=", "?website=x&website=y", "?website=%20", "?unexpected=x", "?website=x%2Fy", "?website=example.org&extra=x" })
             Check((await valid.GetAsync(query)).StatusCode == HttpStatusCode.BadRequest, "reject " + query);
         Check((await valid.GetAsync("/")).StatusCode == HttpStatusCode.NotFound, "no dashboard");

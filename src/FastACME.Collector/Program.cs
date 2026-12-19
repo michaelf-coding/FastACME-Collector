@@ -82,7 +82,21 @@ internal static class Program
         try
         {
             var options = Options.Parse(args);
-            var store = new CollectorStore(options.Data);
+            if (options.Command == "sign-command")
+            {
+                string keyPem = ReadFile(options.Key!);
+                string? requestJson = options.Input == null ? null : ReadFile(options.Input);
+                if (requestJson != null)
+                    Console.Error.Write(CollectorStore.DescribeRequest(requestJson));
+                string signed = CollectorStore.SignOffline(keyPem, Passphrase.Read("Management passphrase"), requestJson);
+                if (options.Output == null)
+                    Console.WriteLine(signed);
+                else
+                    WriteNew(options.Output, signed + Environment.NewLine);
+                return 0;
+            }
+
+            var store = new CollectorStore(options.Data!);
             if (options.Command is not ("init" or "serve" or "api"))
                 store.Upgrade(moveManagementKey: true);
             switch (options.Command)
@@ -148,17 +162,6 @@ internal static class Program
                             "Run sign-command --key FILE on the signing machine to show the key.");
                     Console.WriteLine(store.HasManagementKey ? store.ManagementKey(Passphrase.Read("Management passphrase"))
                         : store.CreateManagementKey(Passphrase.Read("New management passphrase", confirm: true)));
-                    break;
-                case "sign-command":
-                    string keyPem = ReadFile(options.Key!);
-                    string? requestJson = options.Input == null ? null : ReadFile(options.Input);
-                    if (requestJson != null)
-                        Console.Error.Write(CollectorStore.DescribeRequest(requestJson));
-                    string signed = CollectorStore.SignOffline(keyPem, Passphrase.Read("Management passphrase"), requestJson);
-                    if (options.Output == null)
-                        Console.WriteLine(signed);
-                    else
-                        WriteNew(options.Output, signed + Environment.NewLine);
                     break;
                 case "import-signature":
                     var imported = store.ImportSignature(ReadFile(options.Input!), ReadFile(options.Signature!));
@@ -352,7 +355,7 @@ internal static class Program
 
 internal sealed class CollectorException(string message) : Exception(message);
 
-internal sealed record Options(string Command, string Data, string? Id, IPAddress Listen, int Port,
+internal sealed record Options(string Command, string? Data, string? Id, IPAddress Listen, int Port,
     IPAddress WebListen, int WebPort, bool RemoteDashboard, string? Readers = null, string? Action = null,
     string[]? Values = null, bool Force = false, string? Certificate = null, int Hours = 48,
     int Days = CollectorStore.DefaultDays, string[]? Names = null, bool Stage = false, bool Activate = false,
@@ -547,7 +550,7 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
             if (!flags.Contains("--listen")) listen = IPAddress.Loopback;
             if (!flags.Contains("--port")) port = 49743;
         }
-        if (data is null)
+        if (data is null && command != "sign-command")
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
                 Environment.SpecialFolderOption.DoNotVerify);
@@ -558,7 +561,7 @@ internal sealed record Options(string Command, string Data, string? Id, IPAddres
         if (webListen.Equals(IPAddress.Any) || webListen.Equals(IPAddress.IPv6Any) ||
             (webListen.IsIPv4MappedToIPv6 && webListen.MapToIPv4().Equals(IPAddress.Any)))
             throw new CollectorException("Set --web-listen to a specific address.");
-        return new(command, LocalDirectory(data), id, listen, port, webListen, webPort,
+        return new(command, data == null ? null : LocalDirectory(data), id, listen, port, webListen, webPort,
             flags.Contains("--remote-dashboard"), readers, action, [.. values], flags.Contains("--force"),
             certificate, hours, days, names.Count == 0 ? null : [.. names], flags.Contains("--stage"),
             flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature,
