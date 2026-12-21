@@ -137,7 +137,7 @@ Write-Host '== Move a manual installation to the service'
 $account = 'fastacme-test'
 $serviceAccount = '*S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320'
 $secret = ConvertTo-SecureString -AsPlainText -Force -String "T$([Guid]::NewGuid().ToString('N'))!a"
-New-LocalUser -Name $account -Password $secret -Description 'Temporary account of the collector installer test' | Out-Null
+New-LocalUser -Name $account -Password $secret -Description 'Collector installer test account' | Out-Null
 Remove-Item -LiteralPath (Join-Path $data 'logs') -Recurse -Force
 icacls $data /reset /q | Out-Null
 foreach ($folder in 'state', 'clients', 'rows', 'management') {

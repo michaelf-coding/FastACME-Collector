@@ -101,8 +101,12 @@ jobs:
             $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
             $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
             $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-            $bitmap.Save("$PWD/out/screens/$name.png"); $graphics.Dispose(); $bitmap.Dispose()
+            $bitmap.Save("$PWD/out/screens/$name.png")
+            $bitmap.Save("$PWD/out/screens/$name.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg); $graphics.Dispose(); $bitmap.Dispose()
             Write-Host "shot $name $($bounds.Width)x$($bounds.Height)"
+            Write-Host "IMG-BEGIN $name"
+            Write-Host ([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/out/screens/$name.jpg"), 'InsertLineBreaks'))
+            Write-Host "IMG-END $name"
           }
           Get-Process explorer -ErrorAction SilentlyContinue | Format-Table Id, SessionId
           Write-Host "session $((Get-Process -Id $PID).SessionId)"
@@ -123,7 +127,7 @@ jobs:
           }
           $tray = "$env:ProgramFiles\FastACME-Collector\FastACME.Collector.Tray.exe"
           if (-not (Get-Process -Name 'FastACME.Collector.Tray' -ErrorAction SilentlyContinue)) { Start-Process $tray; Start-Sleep 4 }
-          $h = [W]::FindWindowW('FastACMECollectorTray', $null)
+          $h = [W]::FindWindowW('FastACMECollectorTray', [NullString]::Value)
           Write-Host "tray window $h"
           [W]::PostMessageW($h, 0x8001, [UIntPtr][uint32]((400 -shl 16) -bor 500), [IntPtr]0x7B) | Out-Null
           Start-Sleep 3; Shot 'tray-menu'
