@@ -49,7 +49,7 @@ internal static class AlertMail
     private const int MaxItems = 200;
 
     public static MimeMessage Build(AlertSettings settings, string to, IReadOnlyList<AlertEvent> events,
-        bool digest = false)
+        bool digest = false, bool personal = false)
     {
         var items = events.Take(MaxItems).ToList();
         string Summary(AlertEvent e) => settings.HideWebsites ? e.Hidden : e.Summary;
@@ -81,22 +81,48 @@ internal static class AlertMail
             text.AppendLine($"{events.Count - items.Count} more alerts are not shown. Check the dashboard.");
             html.Append($"<p>{events.Count - items.Count} more alerts are not shown. Check the dashboard.</p>");
         }
-        AppendFooter(settings, text, html);
+        AppendFooter(settings, text, html, personal ? "To change which alerts you receive, open My profile in the dashboard."
+            : ManagedByAdministrator);
         html.Append("</body></html>");
         return Message(settings, to, subject, text.ToString(), html.ToString());
     }
 
-    public static MimeMessage Confirmation(AlertSettings settings, string to, string code)
+    // Tells a user about security changes to the account.
+    public static MimeMessage Account(AlertSettings settings, string to, string account, IReadOnlyList<AlertEvent> events)
     {
-        string body = $"This address was added to the email alerts of {Product}. To start receiving alerts, " +
-            $"give this confirmation code to the collector administrator:\n\n    {code}\n\n" +
-            "The code is valid for 24 hours. If you did not expect this email, ignore it. No alerts are sent " +
+        string intro = $"Your dashboard account {account} was changed:";
+        const string advice = "If you do not recognize a change, change your password and tell the collector administrator.";
+        var text = new StringBuilder(intro).AppendLine().AppendLine();
+        var html = new StringBuilder("<!DOCTYPE html><html><body style=\"font-family:sans-serif;font-size:14px;" +
+            $"line-height:1.5;color:#1b2430\"><p>{Encode(intro)}</p>");
+        foreach (var item in events)
+        {
+            text.AppendLine($"- {item.Summary}").AppendLine($"  {item.Detail}");
+            html.Append($"<p style=\"margin:0 0 10px\"><b>{Encode(item.Summary)}</b><br>{Encode(item.Detail)}</p>");
+        }
+        text.AppendLine().AppendLine(advice).AppendLine();
+        html.Append($"<p>{Encode(advice)}</p>");
+        AppendFooter(settings, text, html, "These messages go to the confirmed address of the account.");
+        html.Append("</body></html>");
+        return Message(settings, to, $"[{Product}] " + (events.Count == 1 ? events[0].Summary : "Changes to your account"),
+            text.ToString(), html.ToString());
+    }
+
+    // With an account name, the code is for the person who entered the address in the profile.
+    public static MimeMessage Confirmation(AlertSettings settings, string to, string code, string? account = null)
+    {
+        string body = (account == null
+                ? $"This address was added to the email alerts of {Product}. To start receiving alerts, " +
+                  "give this confirmation code to the collector administrator:"
+                : $"This address was entered for the dashboard account {account} of {Product}. To confirm it, " +
+                  "enter this code in My profile:") +
+            $"\n\n    {code}\n\nThe code is valid for 24 hours. If you did not expect this email, ignore it. No alerts are sent " +
             "until the address is confirmed.";
         var text = new StringBuilder(body).AppendLine().AppendLine();
         var html = new StringBuilder("<!DOCTYPE html><html><body style=\"font-family:sans-serif;font-size:14px\">")
             .Append($"<p>{Encode(body.Split("\n\n")[0])}</p><p style=\"font-size:20px;font-family:monospace\">" +
                 $"<b>{Encode(code)}</b></p><p>{Encode(body.Split("\n\n")[2])}</p>");
-        AppendFooter(settings, text, html);
+        AppendFooter(settings, text, html, account == null ? ManagedByAdministrator : null);
         html.Append("</body></html>");
         return Message(settings, to, $"[{Product}] Confirm your email address", text.ToString(), html.ToString());
     }
@@ -108,23 +134,26 @@ internal static class AlertMail
         var text = new StringBuilder(body).AppendLine().AppendLine();
         var html = new StringBuilder($"<!DOCTYPE html><html><body style=\"font-family:sans-serif;font-size:14px\">" +
             $"<p>{Encode(body)}</p>");
-        AppendFooter(settings, text, html);
+        AppendFooter(settings, text, html, ManagedByAdministrator);
         html.Append("</body></html>");
         return Message(settings, to, $"[{Product}] Test message", text.ToString(), html.ToString());
     }
 
-    private static void AppendFooter(AlertSettings settings, StringBuilder text, StringBuilder html)
+    private const string ManagedByAdministrator =
+        "To change which alerts this address receives, ask the collector administrator.";
+
+    private static void AppendFooter(AlertSettings settings, StringBuilder text, StringBuilder html, string? note)
     {
-        const string manage = "To change which alerts this address receives, ask the collector administrator.";
+        string sender = $"Sent by {Product}." + (note == null ? "" : " " + note);
         text.AppendLine("--");
         if (settings.DashboardUrl is { } url)
             text.AppendLine($"Dashboard: {url}");
-        text.AppendLine($"Sent by {Product}. {manage}");
+        text.AppendLine(sender);
         html.Append("<hr style=\"border:0;border-top:1px solid #dde3ec;margin-top:20px\">" +
             "<p style=\"color:#5b6676;font-size:12px\">");
         if (settings.DashboardUrl is { } link)
             html.Append($"<a href=\"{Encode(link)}\">Open the dashboard</a><br>");
-        html.Append($"Sent by {Product}. {Encode(manage)}</p>");
+        html.Append($"{Encode(sender)}</p>");
     }
 
     private static MimeMessage Message(AlertSettings settings, string to, string subject, string text, string html)

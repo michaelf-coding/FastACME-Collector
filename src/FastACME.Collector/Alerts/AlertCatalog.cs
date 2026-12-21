@@ -1,8 +1,13 @@
+using System.Text.Json.Serialization;
+
 namespace FastACME.Collector.Alerts;
 
+[JsonConverter(typeof(JsonStringEnumConverter<Delivery>))]
 internal enum Delivery { Off, Instant, Digest }
 
-internal sealed record AlertType(string Id, string Group, string Title, Delivery Default, bool Failure);
+// AdministratorsOnly marks alerts that name other recipients.
+internal sealed record AlertType(string Id, string Group, string Title, Delivery Default, bool Failure,
+    bool AdministratorsOnly = false);
 
 // Every alert a recipient can choose. Identifiers are stored in alerts.json and accepted by the
 // command line, so they never change once released.
@@ -26,10 +31,18 @@ internal static class AlertCatalog
         new("reports-refused", "Hosts", "Reports refused", Delivery.Instant, true),
         new("collector-certificate", "Collector", "Collector certificate expiring", Delivery.Instant, false),
         new("update-available", "Collector", "Collector update available", Delivery.Digest, false),
-        new("delivery-failed", "Collector", "Alert email could not be delivered", Delivery.Instant, true),
+        new("delivery-failed", "Collector", "Alert email could not be delivered", Delivery.Instant, true, true),
     ];
 
     public static AlertType? Find(string id) => Types.FirstOrDefault(t => t.Id == id);
+
+    // The alerts that a dashboard user can choose.
+    public static IEnumerable<AlertType> For(Account account) =>
+        Types.Where(t => account.Administrator || !t.AdministratorsOnly);
+
+    // Leaves out alerts that are off, unknown or not available to the user.
+    public static Dictionary<string, Delivery> For(Account account, Dictionary<string, Delivery> events) =>
+        For(account).Where(t => events.GetValueOrDefault(t.Id) != Delivery.Off).ToDictionary(t => t.Id, t => events[t.Id]);
 
     public static Dictionary<string, Delivery> Defaults() =>
         Types.Where(t => t.Default != Delivery.Off).ToDictionary(t => t.Id, t => t.Default);
