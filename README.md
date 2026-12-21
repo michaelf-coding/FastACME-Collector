@@ -174,6 +174,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | [Email alerts](docs/alerts.md) | Mail relay, recipients and the alerts they receive |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |
 | [Read-only API](docs/api.md) | Reader certificates and queries |
+| [Update manifest](docs/update-manifest.md) | Signed release manifest, release keys and the steps to publish a release |
 | [Protocol](docs/protocol.md) | Wire format of protocol versions 1 and 2, with [test vectors](docs/protocol-vectors.json) |
 
 ## Build and test
@@ -187,7 +188,7 @@ dotnet run --project tests/FastACME.Collector.Tests -c Release
 
 The tests use temporary state, generated keys and loopback sockets. Each section reports its result and the run continues after a failed check. Add `-- --filter TEXT` to run the sections whose name contains `TEXT`, or `-- --fuzz N` to change the number of fuzzing iterations from 2,000. The [global.json](global.json) file selects a .NET 10 SDK. To publish a self-contained build, see [deployment](docs/deployment.md).
 
-The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the project version. The publishing job uses the `release` environment and waits for any required approvals.
+The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the project version. The publishing job uses the `release` environment and waits for any required approvals. It leaves a stable release as a draft until its [update manifest](docs/update-manifest.md#publish-a-release) is signed.
 
 ## License
 

@@ -29,9 +29,20 @@ jobs:
       - name: Build and run local integration tests
         run: dotnet run --project tests/FastACME.Collector.Tests -c Release
 
-  # ReportCipher.cs implements the shared protocol and is kept identical in the FastACME repository.
+  release-scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the update manifest script
+        run: python3 -m unittest discover -s .github/scripts
+
+  # These files implement formats that both programs share and are kept identical in the FastACME repository.
   cipher-sync:
-    name: shared cipher matches FastACME
+    name: shared files match FastACME
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -44,7 +55,14 @@ jobs:
           ref: main
           path: fastacme
           persist-credentials: false
-          sparse-checkout: src/main.lib/Collector/ReportCipher.cs
+          sparse-checkout: |
+            src/main.lib/Collector/ReportCipher.cs
+            src/main.lib/Updates/UpdateManifest.cs
+            .github/scripts/
           sparse-checkout-cone-mode: false
       - name: Compare ReportCipher.cs
         run: diff -u fastacme/src/main.lib/Collector/ReportCipher.cs src/FastACME.Collector/ReportCipher.cs
+      - name: Compare UpdateManifest.cs
+        run: diff -u fastacme/src/main.lib/Updates/UpdateManifest.cs src/FastACME.Collector/Updates/UpdateManifest.cs
+      - name: Compare the update manifest script
+        run: diff -ru fastacme/.github/scripts .github/scripts
