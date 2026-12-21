@@ -99,7 +99,7 @@ signature = ECDSA over the body bytes
 }
 ```
 
-A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId`, `challengeProfile` and `lastRenewal` reject the report. Collector 1.3.0 ignores other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
+A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId` and `challengeProfile` reject the report. A row may carry [`lastRenewal`](#last-renewal). Collector 1.3.0 ignores other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
 
 ### Version 1 acknowledgement
 
@@ -172,7 +172,7 @@ A `poll` is rejected until the client has sent one `report`. The first request o
 
 ### Last renewal
 
-A version 2 row can describe the latest renewal attempt the host made for the row's renewal:
+A row of either version can describe the latest renewal attempt the host made for the row's renewal:
 
 ```json
 "lastRenewal": { "at": "2027-01-15T03:12:00+00:00", "status": "failed", "failures": 3 }
@@ -184,7 +184,7 @@ A version 2 row can describe the latest renewal attempt the host made for the ro
 | `status` | `succeeded` or `failed`. |
 | `failures` | Consecutive failed attempts that end with the latest one: 0 for `succeeded`, 1 through 10,000 for `failed`. |
 
-The property is optional and carries no error text, so it never exposes host details beyond the result. Collector 1.3.0 and earlier ignore it under the extension rule. Later collectors use it for [email alerts](alerts.md) about failed scheduled renewals.
+The property is optional and carries no error text, so it never exposes host details beyond the result. Later collectors use it for [email alerts](alerts.md) about failed scheduled renewals. Collector 1.3.0 ignores it under the extension rule. Earlier collectors drop a version 1 report that carries it without an answer, so a reporter that receives no answer to a version 1 report with `lastRenewal` sends the report again without it and leaves it out for 7 days if that report is acknowledged.
 
 ### Reply
 

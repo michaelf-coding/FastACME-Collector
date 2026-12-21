@@ -139,10 +139,9 @@ internal static class Protocol
         try
         {
             var report = JsonSerializer.Deserialize<Report>(body, Lenient);
-            // Version 1 rows never carry management fields.
+            // Version 1 rows never carry management fields. They may carry lastRenewal.
             return report != null && ValidReport(id, report) &&
-                report.Certificates.All(c => c.RenewalId == null && c.ChallengeProfile == null && c.LastRenewal == null)
-                ? report : null;
+                report.Certificates.All(c => c.RenewalId == null && c.ChallengeProfile == null) ? report : null;
         }
         catch (JsonException)
         {

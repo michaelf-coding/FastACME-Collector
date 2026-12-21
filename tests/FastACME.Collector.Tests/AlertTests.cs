@@ -72,8 +72,10 @@ internal static class AlertTests
         string v1 = Body("", 1).Replace(",\"renewalId\":\"r1\"", "");
         Check(Protocol.Parse(id, Encoding.UTF8.GetBytes(v1)) != null &&
             Protocol.Parse(id, Encoding.UTF8.GetBytes(v1.Replace("}]}",
-                ",\"lastRenewal\":{\"at\":\"2027-01-15T11:00:00Z\",\"status\":\"succeeded\",\"failures\":0}}]}"))) == null,
-            "version 1 rows carry no last renewal");
+                ",\"lastRenewal\":{\"at\":\"2027-01-15T11:00:00Z\",\"status\":\"succeeded\",\"failures\":0}}]}")))
+                ?.Certificates[0].LastRenewal?.Status == "succeeded" &&
+            Protocol.Parse(id, Encoding.UTF8.GetBytes(v1.Replace("}]}", ",\"renewalId\":\"r1\"}]}"))) == null,
+            "version 1 rows accept a last renewal");
         var row = new CertificateRow("example.org", DateTimeOffset.UnixEpoch, "RSA", "http-01");
         Check(!JsonSerializer.Serialize(row).Contains("LastRenewal"), "stored rows omit an absent last renewal");
     }
