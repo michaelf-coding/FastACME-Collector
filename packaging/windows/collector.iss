@@ -164,8 +164,10 @@ var
   Netsh: String;
 begin
   Netsh := System32('netsh.exe');
-  RunTool(Netsh, 'advfirewall firewall delete rule name="{#FirewallRule}"');
-  if WizardIsTaskSelected('firewall') then
+  if not WizardIsTaskSelected('firewall') then
+    RunTool(Netsh, 'advfirewall firewall delete rule name="{#FirewallRule}"')
+  // An existing rule is kept, so that a remote address restriction survives an upgrade.
+  else if RunTool(Netsh, 'advfirewall firewall show rule name="{#FirewallRule}"') <> 0 then
     Require(RunTool(Netsh, 'advfirewall firewall add rule name="{#FirewallRule}" dir=in action=allow ' +
       'protocol=UDP profile=domain,private program="' + Collector + '"'), 'add the firewall rule');
 end;
@@ -178,6 +180,10 @@ begin
   Data := DataDirectory('');
   Sc := System32('sc.exe');
 
+  // Data from a manual installation can belong to another account. Access comes first, so that
+  // existing keys are found and kept.
+  if DirExists(AddBackslash(Data) + 'state') then
+    RunTool(Collector, 'service-access --data "' + Data + '"');
   if not FileExists(AddBackslash(Data) + 'state\identity.json') then
     Require(RunTool(Collector, 'init --data "' + Data + '"'), 'create the collector keys');
 

@@ -1,6 +1,6 @@
 # Deploy FastACME Collector
 
-For a fresh installation, [verify the release](#verify-a-release) and follow the [Windows](#windows) or [Debian and Ubuntu](#debian-and-ubuntu) instructions. For an existing installation, read the [upgrade steps](#upgrade-to-the-separated-folder-layout) before running 1.3.0. When upgrading from a version before 1.2.0, even `status` can move existing files.
+For a fresh installation, [verify the release](#verify-a-release) and use the [Windows installer](#windows-installer) or the [Debian package](#debian-package). Both are available from Collector 1.4.0 and set up a service that starts with the system. The [Windows](#windows) and [Debian and Ubuntu](#debian-and-ubuntu) sections describe a manual installation from an archive. For an existing installation, read the [upgrade steps](#upgrade-to-the-separated-folder-layout) before running 1.3.0. When upgrading from a version before 1.2.0, even `status` can move existing files.
 
 ## Verify a release
 
@@ -45,6 +45,10 @@ After the ZIP reports `OK`, extract it into a new directory.
 Expand-Archive -LiteralPath $archive -DestinationPath .\collector-1.3.0
 ```
 
+### Installer and package
+
+From Collector 1.4.0, `SHA256SUMS.txt` also lists the Windows installer and the Debian package, and both have an attestation. Verify them with the commands above and the source tag of their release, such as `refs/tags/v1.4.0`. In the PowerShell block, set `$archive` to `FastACME-Collector.v1.4.0.win-x64-setup.exe`. In the Linux command, replace the tarball name with `fastacme-collector_1.4.0_amd64.deb`.
+
 ### Earlier releases
 
 [Collector 1.2.0](https://github.com/michaelf-coding/FastACME-Collector/blob/v1.2.0/docs/deployment.md#verify-a-release) uses its own tag and archive names. Its Linux package includes both units and predates the optional receive buffer setting.
@@ -52,6 +56,8 @@ Expand-Archive -LiteralPath $archive -DestinationPath .\collector-1.3.0
 [Collector 1.1.1](https://github.com/michaelf-coding/FastACME-Collector/releases/tag/v1.1.1) attests only `SHA256SUMS.txt`. For that release, verify the checksum file with `gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.1.1`. Then check the archive's SHA-256 digest against the exact filename in that list. Use the matching release's instructions for older versions.
 
 ## Linux prerequisites
+
+The [Debian package](#debian-package) declares its system libraries and apt installs them. This section applies to the archive.
 
 The self-contained archive includes .NET 10. It still uses system libraries such as ICU and OpenSSL. Check the dependency list for your [Debian](https://learn.microsoft.com/en-us/dotnet/core/install/linux-debian#dependencies) or [Ubuntu](https://learn.microsoft.com/en-us/dotnet/core/install/linux-ubuntu-install) release, especially on a minimal server image.
 
@@ -65,9 +71,71 @@ Skip this step for release archives. With the .NET 10 SDK (10.0.405 or later), p
 dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o collector-1.3.0
 ```
 
+## Windows installer
+
+Collector 1.4.0 and later include `FastACME-Collector.v1.4.0.win-x64-setup.exe` for 64-bit Windows 10 or later and Windows Server 2016 or later. [Verify the file](#installer-and-package), run it and approve the administrator prompt. The installer is not code signed, so Windows SmartScreen can ask for confirmation. Select **More info** and **Run anyway** only after the verification has succeeded.
+
+Setup performs these steps.
+
+1. Installs the collector and the tray application in `C:\Program Files\FastACME-Collector`.
+2. Creates the collector keys in `C:\ProgramData\FastACME-Collector` with a random UDP reporting port, unless the directory already holds a collector.
+3. Registers the **FastACME Collector** service, named `FastACMECollector`. It runs `serve` when Windows starts, under its own unprivileged account `NT SERVICE\FastACMECollector`, and restarts after a failure.
+4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder.
+5. Adds the inbound Windows Firewall rule **FastACME Collector reports**, which allows UDP to the collector on domain and private networks. Clear the task during setup to manage the firewall yourself.
+6. Starts the tray icon for every user at sign-in, unless you clear that task.
+
+### Tray icon
+
+The icon shows whether the service is running. Its menu opens the dashboard and starts, stops or restarts the service. **Create pairing key** and **Show status and certificate fingerprint** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
+
+The dashboard uses a self-signed certificate until you [install another one](certificates.md). Compare the certificate in the browser with the fingerprint from the status before accepting it.
+
+### Run commands from an elevated prompt
+
+Only administrators can read the service data. Use the command prompt from the tray icon or the Start menu, or any elevated prompt. Setup sets the `FASTACME_COLLECTOR_DATA` environment variable for the machine, so commands in a new prompt use the service data without `--data`.
+
+```powershell
+& 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe' status
+& 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe' key --label "Web server"
+```
+
+### Service settings and log
+
+The service writes its log to `C:\ProgramData\FastACME-Collector\logs\collector.log`. At 4 MiB the file replaces `collector.1.log` and a new file begins. The entries match the [Linux journal](#logs).
+
+The command line of the service holds the `serve` options. To change them, for example to bind the reporting listener to one address, set the complete command line and restart the service. Run these commands in the collector command prompt, not in PowerShell. Setup keeps the command line of an existing service during an upgrade, and the tray icon reads the dashboard address from it.
+
+```bat
+sc config FastACMECollector binPath= "\"C:\Program Files\FastACME-Collector\FastACME.Collector.exe\" serve --data \"C:\ProgramData\FastACME-Collector\" --listen 10.0.0.5 --windows-service"
+net stop FastACMECollector
+net start FastACMECollector
+```
+
+The firewall rule accepts reports from any address on domain and private networks. To limit it to your reporter networks, set the remote addresses in PowerShell. Setup keeps an existing rule during an upgrade.
+
+```powershell
+Set-NetFirewallRule -DisplayName 'FastACME Collector reports' -RemoteAddress 10.0.0.0/24
+```
+
+For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log.
+
+### Upgrade or remove the Windows installation
+
+Complete the [backup](#upgrade-to-the-separated-folder-layout), then run the newer installer. It stops the service, replaces the program files and starts the service again. The data, the service command line and the firewall rule are kept.
+
+Remove the collector under **Installed apps** in the Windows settings. Removal deletes the service, the firewall rule and the program files. It keeps `C:\ProgramData\FastACME-Collector` unless you confirm that the data should be deleted too.
+
+### Move a manual installation to the service
+
+A [manual installation](#windows) runs under an account you chose. Complete the backup and disable its startup task. If the data directory is elsewhere, move it to `C:\ProgramData\FastACME-Collector`. Then give the directory to Administrators from an elevated command prompt and run the installer, which keeps the existing keys and pairings.
+
+```bat
+takeown /f "C:\ProgramData\FastACME-Collector" /a /r /d y
+```
+
 ## Windows
 
-Use a dedicated, unprivileged collector account for both `serve` and the optional `api` process. Windows tasks do not use the Linux units' directory restrictions.
+These steps install the ZIP archive without the installer. Use a dedicated, unprivileged collector account for both `serve` and the optional `api` process. Windows tasks do not use the Linux units' directory restrictions.
 
 For a fresh installation, copy the **contents** of `collector-1.3.0` to `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the collector account and administrators. Run these PowerShell commands as the collector account.
 
@@ -79,13 +147,69 @@ $data = 'C:\ProgramData\FastACME-Collector'
 & $collector serve --data $data
 ```
 
-For unattended startup, stop the foreground process and create a Windows Task Scheduler task that runs at startup under the same account, even when logged out. Select the executable above and set its arguments to `serve --data C:\ProgramData\FastACME-Collector`. Disable the task's time limit, allow restart on failure and prevent parallel instances. The collector is a console program. Use a service wrapper if your deployment requires a Windows service.
+For unattended startup, stop the foreground process and create a Windows Task Scheduler task that runs at startup under the same account, even when logged out. Select the executable above and set its arguments to `serve --data C:\ProgramData\FastACME-Collector`. Disable the task's time limit, allow restart on failure and prevent parallel instances. To run the collector as a Windows service instead, use the [Windows installer](#windows-installer).
 
 Windows TLS requires the private key of the dashboard certificate in the account's key store. The collector stores it once per certificate, under the name `FastACME-Collector-` followed by the certificate's SHA-256 fingerprint, and reuses it after a restart or crash. When `renew-cert` or `import-cert` replaces a certificate, Collector keeps the previous key for at least a day so that running processes can switch. A later certificate change attempts to remove unused keys. The entries are recreated from the data directory, so a backup of the data directory is sufficient.
 
+## Debian package
+
+Collector 1.4.0 and later include `fastacme-collector_1.4.0_amd64.deb` for x64 systems with Debian 12 or later or Ubuntu 22.04 or later. [Verify the file](#installer-and-package) and install it with apt, which adds the required system libraries.
+
+```sh
+sudo apt install ./fastacme-collector_1.4.0_amd64.deb
+```
+
+The package performs these steps.
+
+1. Installs the collector in `/opt/fastacme-collector`, both systemd units and the `fastacme-collector` command.
+2. Creates the `fastacme-collector` system account and the private data directory `/var/lib/fastacme-collector`.
+3. Creates the collector keys with a random UDP reporting port, unless the directory already holds a collector.
+4. Enables and starts `fastacme-collector.service`. The [unit](../deploy/fastacme-collector.service) restricts the process and keeps the dashboard on `127.0.0.1:9443`.
+
+The installation prints the dashboard address and the reporting port. The package leaves the firewall unchanged. Allow the UDP port from your reporter networks.
+
+### Run commands with fastacme-collector
+
+As root, `fastacme-collector` runs a collector command as the service account with the service data directory.
+
+```sh
+sudo fastacme-collector status
+sudo fastacme-collector key --label "Web server"
+```
+
+A file named on the command line, such as the certificate for `import-cert`, must be readable by the `fastacme-collector` account. Run a command that writes a file, such as `command renew ... --export`, in a directory that the account can write to. Read the log with `journalctl -u fastacme-collector.service`.
+
+### Change the service settings
+
+An upgrade replaces the packaged units, so change `serve` options in a drop-in. `sudo systemctl edit fastacme-collector.service` opens one. Clear `ExecStart=` before the new command line, then restart the service.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/fastacme-collector/FastACME.Collector serve --data /var/lib/fastacme-collector --listen 10.0.0.5 --web-listen 127.0.0.1 --web-port 9443
+```
+
+The notes on [large reports](#large-reports) and [VPN addresses](#listen-on-a-vpn-address) apply to the package. It installs the optional receive buffer setting as `/usr/share/doc/fastacme-collector/examples/90-fastacme-collector.conf`. The read API unit is installed but not enabled. [Authorize a reader](api.md#authorize-one-reader), skip the command that copies the unit and enable `fastacme-collector-api.service`.
+
+### Upgrade or remove the package
+
+Complete the [backup](#upgrade-to-the-separated-folder-layout), then install the newer package with the same `apt install` command. The package stops both services, replaces the program files and starts the enabled services again. The data and your drop-ins are kept.
+
+`sudo apt remove fastacme-collector` removes the service and keeps `/var/lib/fastacme-collector`. `sudo apt purge fastacme-collector` also **deletes the data directory** with the reporting identity and every pairing. The system account and `/etc/fastacme-collector` remain.
+
+### Move a manual installation to the package
+
+The package uses the same account and paths as the [manual installation](#debian-and-ubuntu). Complete the backup, stop both services and install the package, which keeps the account and the data. A unit file in `/etc/systemd/system` takes precedence over the packaged unit. Move local changes to drop-ins, remove the copied unit files, then reload and restart.
+
+```sh
+sudo rm /etc/systemd/system/fastacme-collector.service /etc/systemd/system/fastacme-collector-api.service
+sudo systemctl daemon-reload
+sudo systemctl restart fastacme-collector.service
+```
+
 ## Debian and Ubuntu
 
-The Linux tarball contains `FastACME.Collector` and a `deploy/` directory with the [collector unit](../deploy/fastacme-collector.service) and the [optional API unit](../deploy/fastacme-collector-api.service). Run the commands from the directory **containing** the extracted `collector-1.3.0/` folder. For a fresh installation, create a dedicated account and install the collector first.
+These steps install the tarball without the package. The Linux tarball contains `FastACME.Collector` and a `deploy/` directory with the [collector unit](../deploy/fastacme-collector.service) and the [optional API unit](../deploy/fastacme-collector-api.service). Run the commands from the directory **containing** the extracted `collector-1.3.0/` folder. For a fresh installation, create a dedicated account and install the collector first.
 
 ```sh
 sudo useradd --system --user-group --home-dir /var/lib/fastacme-collector --no-create-home --shell /usr/sbin/nologin fastacme-collector
@@ -265,6 +389,6 @@ Collector reserves the `.tmp-` prefix for temporary files and removes abandoned 
 
 To roll back, stop both processes and restore the previous binaries, unit or task settings and matching pre-upgrade data together. Keep the newer data separate. **Collector 1.2.0 rejects client records rewritten by 1.3.0** and can show `missing or invalid client state` with no dashboard rows for the affected clients. Versions before 1.2.0 also expect a different folder layout. Collector 1.0 can reject records written by 1.1, even on reporting-only installations. Reconcile any changes since the backup before reopening access.
 
-Without `--data`, the data directory is `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management` and `rows` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux, and by the collector account, SYSTEM, Administrators or TrustedInstaller on Windows. The collector refuses to run with a folder that fails these checks and names the folder in the error.
+Without `--data`, the data directory is the value of the `FASTACME_COLLECTOR_DATA` environment variable or, when the variable is not set, `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management` and `rows` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux. On Windows, the owner must be the collector account, the collector service account, SYSTEM, Administrators or TrustedInstaller, and no other account may have access. The collector refuses to run with a folder that fails these checks and names the folder in the error. After restoring a backup for the Windows service, run `service-access` from an elevated prompt to apply the access rules of the [installer](#windows-installer) again.
 
 Stop both processes before making a consistent, encrypted backup of the whole data directory. Restore it with the original account permissions. A restored backup can bring back revoked clients and older replay state. Review `status` and repeat any affected revocations before reopening access. Review `command list` and cancel restored commands that should not run, including completed work that is back in the queue. On each managed host, verify the restored consent and allowed actions. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery. If the restored TLS certificate has expired, run `renew-cert`.

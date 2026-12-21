@@ -132,6 +132,34 @@ Check ($null -eq (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyCo
 Check ($null -eq [Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine')) 'data directory variable removed'
 Check (Test-Path -LiteralPath (Join-Path $data 'state\identity.json')) 'collector data kept'
 
+Write-Host '== Move a manual installation to the service'
+# The data directory left behind now belongs to another account only, as after a manual installation.
+$account = 'fastacme-test'
+$serviceAccount = '*S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320'
+$secret = ConvertTo-SecureString -AsPlainText -Force -String "T$([Guid]::NewGuid().ToString('N'))!a"
+New-LocalUser -Name $account -Password $secret -Description 'Temporary account of the collector installer test' | Out-Null
+Remove-Item -LiteralPath (Join-Path $data 'logs') -Recurse -Force
+icacls $data /reset /q | Out-Null
+foreach ($folder in 'state', 'clients', 'rows', 'management') {
+    $path = Join-Path $data $folder
+    icacls $path /grant:r "${account}:(OI)(CI)F" /q | Out-Null
+    icacls $path /setowner $account /t /q | Out-Null
+    icacls $path /remove:g '*S-1-5-32-544' '*S-1-5-18' $serviceAccount /q | Out-Null
+}
+icacls $data /setowner $account /q | Out-Null
+$readable = try { [IO.File]::ReadAllBytes((Join-Path $data 'state\identity.json')).Length -gt 0 } catch { $false }
+Check (-not $readable) 'administrator has no access to the manual installation'
+takeown /f $data /a /r /d y | Out-Null
+Check ((Invoke-Setup $Installer 'manual.log') -eq 0) 'installer exit code on existing data'
+Check (Wait-Until { (Get-Service -Name $service -ErrorAction SilentlyContinue).Status -eq 'Running' }) 'service running on existing data'
+Check ((Get-Port) -eq $port) 'existing reporting identity kept'
+Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers on existing data'
+$stateAccess = (icacls (Join-Path $data 'state')) -join "`n"
+Check ($stateAccess -notmatch [regex]::Escape($account)) 'previous account has no access'
+Check ((Invoke-Setup (Join-Path $app 'unins000.exe') 'manual-uninstall.log') -eq 0) 'uninstaller exit code after the move'
+Check (Wait-Until { $null -eq (Get-Service -Name $service -ErrorAction SilentlyContinue) }) 'service removed after the move'
+Remove-LocalUser -Name $account
+
 if (Test-Path -LiteralPath $log) {
     Write-Host '== Service log'
     Get-Content -LiteralPath $log | Select-Object -Last 40 | Write-Host
