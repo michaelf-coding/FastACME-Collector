@@ -149,8 +149,11 @@ foreach ($folder in 'state', 'clients', 'rows', 'management') {
 icacls $data /setowner $account /q | Out-Null
 $readable = try { [IO.File]::ReadAllBytes((Join-Path $data 'state\identity.json')).Length -gt 0 } catch { $false }
 Check (-not $readable) 'administrator has no access to the manual installation'
-takeown /f $data /a /r /d y | Out-Null
+Write-Host "DIAG takeown: $((takeown /f $data /a /r /d y 2>&1) -join ' | ') exit $LASTEXITCODE"
+foreach ($item in '', 'state', 'state\identity.json') { Write-Host "DIAG before: $((icacls (Join-Path $data $item) 2>&1) -join ' | ')" }
 Check ((Invoke-Setup $Installer 'manual.log') -eq 0) 'installer exit code on existing data'
+Get-Content -LiteralPath (Join-Path $Logs 'manual.log') | Where-Object { $_ -notmatch 'Dest filename|Time stamp|Version of our|Installing the file|Successfully installed|Dest file|Same version|-- File entry' } | ForEach-Object { Write-Host "DIAG setup: $_" }
+foreach ($item in '', 'state', 'state\identity.json', 'logs') { Write-Host "DIAG after: $((icacls (Join-Path $data $item) 2>&1) -join ' | ')" }
 Check (Wait-Until { (Get-Service -Name $service -ErrorAction SilentlyContinue).Status -eq 'Running' }) 'service running on existing data'
 Check ((Get-Port) -eq $port) 'existing reporting identity kept'
 Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers on existing data'
@@ -160,6 +163,9 @@ Check ((Invoke-Setup (Join-Path $app 'unins000.exe') 'manual-uninstall.log') -eq
 Check (Wait-Until { $null -eq (Get-Service -Name $service -ErrorAction SilentlyContinue) }) 'service removed after the move'
 Remove-LocalUser -Name $account
 
+# A failed check can leave folders that only another account may open.
+takeown /f $data /a /r /d y | Out-Null
+icacls $data /reset /t /c /q | Out-Null
 if (Test-Path -LiteralPath $log) {
     Write-Host '== Service log'
     Get-Content -LiteralPath $log | Select-Object -Last 40 | Write-Host
