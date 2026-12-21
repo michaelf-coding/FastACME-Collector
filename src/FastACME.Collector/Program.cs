@@ -148,8 +148,8 @@ internal static class Program
                 case "dashboard-actions":
                     store.SetDashboardActions(options.Arguments[0] == "on");
                     Console.WriteLine(options.Arguments[0] == "on"
-                        ? "Dashboard actions on. Signed-in users can pair, label and revoke hosts and queue or " +
-                          "cancel renewals. Queuing a renewal also needs the management passphrase."
+                        ? "Dashboard actions on. Signed-in users can pair, label and revoke hosts, queue or " +
+                          "cancel renewals and manage email alerts. Queuing a renewal also needs the management passphrase."
                         : "Dashboard actions off. The dashboard is read-only.");
                     break;
                 case "key":

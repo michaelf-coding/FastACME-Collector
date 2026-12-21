@@ -12,14 +12,20 @@ namespace FastACME.Collector;
 
 // The request handler of the dashboard. By default it serves the certificate table at "/" and
 // two icons, and nothing else. With dashboard actions on, signed-in users also get host and
-// settings pages and forms that pair, label and revoke hosts and queue or cancel renewals.
-internal sealed class DashboardSite(Options options, CollectorStore store, Func<X509Certificate2> certificate,
-    Action<string, string?>? log = null, TimeProvider? clock = null)
+// settings pages and forms that pair, label and revoke hosts, queue or cancel renewals and
+// manage email alerts.
+internal sealed partial class DashboardSite(Options options, CollectorStore store, Func<X509Certificate2> certificate,
+    Action<string, string?>? log = null, TimeProvider? clock = null, Alerts.IMailTransport? mail = null)
 {
     // The signed-in user of a request. Binding ties form tokens to this sign-in.
     private sealed record Visitor(string Name, bool Administrator, string Binding);
 
-    private enum Route { Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel }
+    private enum Route
+    {
+        Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel,
+        Alerts, AlertSwitch, AlertRelay, AlertRelayRemove, AlertRules, AlertAdd, AlertRecipient, AlertConfirm,
+        AlertResend, AlertTest, AlertRemove
+    }
 
     private const int MaxFormBytes = 8192;
     private const int MaxPassphraseFailures = 5;
@@ -35,7 +41,18 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
         ["closed"] = "The request was already closed.",
         ["revoked"] = "Host revoked.",
         ["withdrawn"] = "Pairing key withdrawn.",
-        ["labelled"] = "Label saved."
+        ["labelled"] = "Label saved.",
+        ["alerts-on"] = "Email alerts are on. The collector applies the change within a minute.",
+        ["alerts-off"] = "Email alerts are off.",
+        ["relay-saved"] = "Mail relay saved. Send a test message from a recipient's page to check it.",
+        ["relay-removed"] = "Mail relay removed. Email alerts are off.",
+        ["rules-saved"] = "Rules saved.",
+        ["recipient-added"] = "Recipient added. Set a mail relay, then send the confirmation code.",
+        ["code-sent"] = "Confirmation code sent. It is valid for 24 hours.",
+        ["recipient-confirmed"] = "Address confirmed.",
+        ["recipient-saved"] = "Choices saved.",
+        ["recipient-removed"] = "Recipient removed.",
+        ["test-sent"] = "The relay accepted the test message."
     };
 
     private readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -113,7 +130,8 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
         {
             if (!post)
                 await Get(route, context, view);
-            else if (await ReadForm(context, view) is { } form)
+            else if (await ReadForm(context, view, route is Route.AlertAdd or Route.AlertRecipient
+                ? MaxChoiceBytes : MaxFormBytes) is { } form)
                 await Post(route, context, view, visitor, form);
         }
         catch (CollectorException e)
@@ -134,6 +152,17 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
         ("/pair", _) => Route.Pair,
         ("/label", true) => Route.Label,
         ("/cancel", true) => Route.Cancel,
+        ("/alerts", false) => Route.Alerts,
+        ("/alerts/add", _) => Route.AlertAdd,
+        ("/alerts/recipient", _) => Route.AlertRecipient,
+        ("/alerts/switch", true) => Route.AlertSwitch,
+        ("/alerts/relay", true) => Route.AlertRelay,
+        ("/alerts/relay/remove", true) => Route.AlertRelayRemove,
+        ("/alerts/rules", true) => Route.AlertRules,
+        ("/alerts/confirm", true) => Route.AlertConfirm,
+        ("/alerts/resend", true) => Route.AlertResend,
+        ("/alerts/test", true) => Route.AlertTest,
+        ("/alerts/remove", true) => Route.AlertRemove,
         _ => null
     };
 
@@ -165,6 +194,8 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
 
     private Task Get(Route route, HttpContext context, PageView view)
     {
+        if (IsAlertRoute(route))
+            return GetAlerts(route, context, view);
         var query = context.Request.Query;
         switch (route)
         {
@@ -209,6 +240,11 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
         Dictionary<string, string> form)
     {
         string by = $"by {visitor.Name} from {Remote(context)}";
+        if (IsAlertRoute(route))
+        {
+            await PostAlerts(route, context, view, form, by);
+            return;
+        }
         if (route == Route.Pair)
         {
             string? label = form.GetValueOrDefault("label")?.Trim() is { Length: > 0 } text ? text : null;
@@ -365,7 +401,7 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
 
     // Reads a form post after checking that it comes from a page of this dashboard. A refused
     // post is answered here and null is returned.
-    private async Task<Dictionary<string, string>?> ReadForm(HttpContext context, PageView view)
+    private async Task<Dictionary<string, string>?> ReadForm(HttpContext context, PageView view, int maxBytes)
     {
         var request = context.Request;
         string origin = request.Headers.Origin.ToString();
@@ -378,15 +414,16 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
             return null;
         }
         if (request.ContentType?.Split(';')[0].Trim().Equals("application/x-www-form-urlencoded",
-                StringComparison.OrdinalIgnoreCase) != true || request.ContentLength is not (>= 0 and <= MaxFormBytes))
+                StringComparison.OrdinalIgnoreCase) != true || request.ContentLength is not >= 0 ||
+            request.ContentLength > maxBytes)
         {
-            await Refuse(context, view, request.ContentLength > MaxFormBytes
+            await Refuse(context, view, request.ContentLength > maxBytes
                 ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest);
             return null;
         }
         // The listener accepts no request bodies. A form post raises the limit for itself.
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
-            limit.MaxRequestBodySize = MaxFormBytes;
+            limit.MaxRequestBodySize = maxBytes;
         byte[] body = new byte[(int)request.ContentLength.Value];
         try
         {
@@ -481,7 +518,7 @@ internal sealed class DashboardSite(Options options, CollectorStore store, Func<
         return new(new IPEndPoint(options.Listen, options.Port == 0 ? store.ReportingPort() : options.Port).ToString(),
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
-            hosts.Sum(OpenRequests), Assembly.GetExecutingAssembly().GetName().Version!.ToString(3));
+            hosts.Sum(OpenRequests), AlertSummary(), Assembly.GetExecutingAssembly().GetName().Version!.ToString(3));
     }
 
     private static Task Write(HttpContext context, string html, int status = StatusCodes.Status200OK)
