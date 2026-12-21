@@ -140,7 +140,8 @@ internal static class Program
             }
 
             var store = new CollectorStore(options.Data!);
-            if (options.Command is not ("init" or "serve" or "api"))
+            // service-access upgrades after it has opened the folders to administrators.
+            if (options.Command is not ("init" or "serve" or "api" or "service-access"))
                 store.Upgrade(moveManagementKey: true);
             switch (options.Command)
             {
@@ -224,6 +225,10 @@ internal static class Program
                 case "service-access":
                     if (!OperatingSystem.IsWindows())
                         throw new CollectorException("The service-access command requires Windows.");
+                    store.GrantServiceAccess();
+                    // A file that the upgrade moves keeps the access inherited from its previous
+                    // folder, so access is applied again afterwards.
+                    store.Upgrade(moveManagementKey: true);
                     store.GrantServiceAccess();
                     Console.WriteLine("The collector service and administrators can use the data directory. " +
                         "The management folder stays hidden from the service.");

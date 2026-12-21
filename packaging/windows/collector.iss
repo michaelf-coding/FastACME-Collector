@@ -182,8 +182,14 @@ begin
 
   // Data from a manual installation can belong to another account. Access comes first, so that
   // existing keys are found and kept.
-  if DirExists(AddBackslash(Data) + 'state') then
-    RunTool(Collector, 'service-access --data "' + Data + '"');
+  if DirExists(AddBackslash(Data) + 'state') and
+    (RunTool(Collector, 'service-access --data "' + Data + '"') <> 0) then
+  begin
+    SuppressibleMsgBox('Setup could not open the existing collector data in ' + Data + '. ' +
+      'Another account may own it. Take ownership of the folder as the deployment guide describes, ' +
+      'then run Setup again. The service was not started.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
   if not FileExists(AddBackslash(Data) + 'state\identity.json') then
     Require(RunTool(Collector, 'init --data "' + Data + '"'), 'create the collector keys');
 
