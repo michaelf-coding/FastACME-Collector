@@ -32,10 +32,11 @@ internal sealed record CommandResult(ulong Sequence, string Status, string? Reas
 
 internal sealed record PendingRequest(string RenewalId, string Csr);
 
-// Signed management command. Null members are omitted from the payload.
+// Signed management command. Null members are omitted from the payload. An update or a rollback names a
+// version, every other action a renewal.
 internal sealed record Command(int V, string ClientId, ulong Sequence, DateTimeOffset IssuedAt,
-    DateTimeOffset ExpiresAt, string Action, string RenewalId, bool? Force = null, string? Profile = null,
-    string? CertificateChain = null);
+    DateTimeOffset ExpiresAt, string Action, string? RenewalId = null, bool? Force = null, string? Profile = null,
+    string? CertificateChain = null, string? Version = null);
 
 internal sealed record SignedCommand(string Payload, string Signature);
 
@@ -67,7 +68,8 @@ internal static class Protocol
     public const int MaxChainChars = 16_384;
     public static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan MaxCommandLifetime = TimeSpan.FromDays(30);
-    public static readonly string[] Actions = ["renew", "setChallengeProfile", "requestCsr", "installCertificate"];
+    public static readonly string[] Actions = ["renew", "setChallengeProfile", "requestCsr", "installCertificate",
+        "update", "rollback"];
     public static readonly string[] Outcomes = ["applied", "failed", "rejected"];
     public static readonly string[] RenewalOutcomes = ["succeeded", "failed"];
     public const int MaxRenewalFailures = 10_000;
@@ -81,8 +83,15 @@ internal static class Protocol
     {
         "renew" => "renew",
         "setChallengeProfile" => "challenge-profile",
+        "update" or "rollback" => "update",
         _ => "certificate"
     };
+
+    // Extends the update capability to releases with a higher major version.
+    public const string UpdateMajor = "update-major";
+
+    // True for the actions that replace the FastACME program instead of working on a renewal.
+    public static bool ChangesProgram(string action) => action is "update" or "rollback";
 
     private static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Strict)
     {

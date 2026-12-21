@@ -1,15 +1,15 @@
 # Manage FastACME hosts
 
-FastACME 2.8.0 supports one remote action, `renew`, after local opt-in. Queue signed requests from the Collector command line, or from the browser with [dashboard actions](dashboard-actions.md). The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities and are unavailable with FastACME 2.8.0.
+After local opt-in, FastACME 2.8.0 accepts requests to renew a certificate, and FastACME 2.9.0 also accepts requests to [update FastACME](#update-fastacme-on-a-host). Queue signed requests from the Collector command line, or from the browser with [dashboard actions](dashboard-actions.md). The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities, which these versions do not have.
 
 Management is off by default on every host. A host that has not enabled it behaves exactly as before, and the collector cannot change that remotely.
 
 ## Security model
 
 - **Local opt-in.** The host administrator pins the collector's management key and enables individual capabilities. The host checks each command against its current local settings.
-- **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and by default only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them. With [dashboard actions](dashboard-actions.md) on and the key readable by the service, `serve` also signs the renewals that an administrator requests with the passphrase.
-- **No secrets and no free-form input.** A command names a renewal and, where needed, a profile that the host already defines or a public certificate chain. It never carries a path, a script, a credential or a private key.
-- **Limits on the host.** The host runs each command at most once, enforces its own renewal rate limit and checks an installed certificate against its own pending key and trust store.
+- **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and by default only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them. With [dashboard actions](dashboard-actions.md) on and the key readable by the service, `serve` also signs the renewals and updates that an administrator requests with the passphrase.
+- **No secrets and no free-form input.** A command names a FastACME version, or a renewal and, where needed, a profile that the host already defines or a public certificate chain. It never carries a path, a download address, a script, a credential or a private key.
+- **Limits on the host.** The host runs each command at most once, enforces its own rate limits and checks an installed certificate against its own pending key and trust store. It downloads an update from GitHub itself and installs only the latest release with a valid [signature of the release key](update-manifest.md).
 
 Whoever holds the management key file and its passphrase can run the enabled actions on every managed host. Choose a long passphrase, keep it out of scripts and shell history, and include the key file in encrypted backups only. The wire format is defined in the [protocol document](protocol.md) and has **not been independently audited**.
 
@@ -26,7 +26,7 @@ sudo systemctl try-restart fastacme-collector-api.service
 
 The output shows the management key string, which starts with `fam1.`, and its SHA-256 fingerprint. Running `manage-key` again asks for the passphrase and prints the same values, derived from the decrypted key. The key cannot be replaced, because hosts have pinned it.
 
-The key is stored in its own `management` folder next to the state folder. Only command-line commands use it unless you [let the dashboard queue renewals](dashboard-actions.md#let-the-service-read-the-management-key). Both units hide that folder if it exists at startup. `init` creates it, and `status` creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
+The key is stored in its own `management` folder next to the state folder. Only command-line commands use it unless you [let the dashboard sign requests](dashboard-actions.md#let-the-service-read-the-management-key). Both units hide that folder if it exists at startup. `init` creates it, and `status` creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
 
 ## Enable management on a host
 
@@ -48,6 +48,7 @@ Each signing command prompts for the management passphrase. With redirected inpu
 ```sh
 ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID
 ./FastACME.Collector command renew CLIENT_ID RENEWAL_ID --force
+./FastACME.Collector command update CLIENT_ID
 ./FastACME.Collector command list
 ./FastACME.Collector command cancel CLIENT_ID SEQUENCE
 ```
@@ -55,12 +56,36 @@ Each signing command prompts for the management passphrase. With redirected inpu
 - `renew` renews only when the certificate is due. `--force` requests renewal now. The installed reporter enforces attempt limits per renewal ID. FastACME 2.6.0 limits forced renewal to one attempt per 24 hours. FastACME 2.8.0 also allows [at most one attempt every 10 minutes and six in 24 hours](protocol.md#host-rules), including forced attempts. Check the command result for `rate-limited` before retrying.
 - For reporters advertising `challenge-profile`, use `command set-profile CLIENT_ID RENEWAL_ID PROFILE` to select a reported profile. Profiles and credentials stay on the host.
 - A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720. Hosts reject commands with a lifetime above 30 days.
-- The collector requires a confirmed capability and a renewal ID from a [compatible certificate row](deployment.md#check-the-migration). A profile change also requires a reported profile name.
+- The collector requires a confirmed capability and, except for an update or a rollback, a renewal ID from a [compatible certificate row](deployment.md#check-the-migration). A profile change also requires a reported profile name.
 - A client can have 16 open commands. Expired commands leave the open list and release capacity even while the host is offline.
 
-With [dashboard actions](dashboard-actions.md) on, the dashboard can queue and cancel `renew` requests and shows the same results on each host's page.
+With [dashboard actions](dashboard-actions.md) on, the dashboard can queue and cancel `renew`, `update` and `rollback` requests and shows the same results on each host's page.
 
 `show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. Cancelling stops delivery only. A command that already left the collector stays valid on the host until it expires or the host accepts a command with a higher sequence, and the host's result then replaces the cancelled status. Use a short `--ttl` for commands that may need to be withdrawn.
+
+## Update FastACME on a host
+
+The [update check](deployment.md#update-check) shows which hosts run an older FastACME version. A host with FastACME 2.9.0 or later can install the latest release on request.
+
+1. On the host, run `wacs --collector manage` and allow updates. A separate question covers releases with a new major version. The host advertises `update` and `update-major` with its next request.
+2. On the collector, queue the request, or use [dashboard actions](dashboard-actions.md#update-hosts) for one or several hosts.
+
+   ```sh
+   ./FastACME.Collector command update CLIENT_ID
+   ```
+
+3. The host receives the request with its next poll, downloads the release from GitHub, verifies it and replaces its program files. It restores the previous version if the new one does not work. The result and the new version arrive with the first report after the restart. See the [result list](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md#let-the-collector-renew-certificates-and-update-fastacme) in the FastACME guide.
+
+`command rollback CLIENT_ID` returns a host to the version that the last update from the collector replaced. It works once per update, while the host still runs the updated version and unless the release notes rule it out.
+
+The collector refuses the request, with the reason, in these cases:
+
+- The host has not allowed updates, or not for a new major version.
+- The latest release needs manual steps, a newer version on the host or a newer collector.
+- The host already has an open update or rollback request.
+- The latest release is not known. Run `update-check` first.
+
+A request always names the latest release that the collector knows. The host refuses it with `not-latest` when a newer one has been published in the meantime. A host with an earlier FastACME version, or a pluggable installation with plugins that the release does not include, is [updated on the host](https://github.com/michaelf-coding/FastACME/blob/main/docs/updates.md).
 
 ## Sign commands on another machine
 

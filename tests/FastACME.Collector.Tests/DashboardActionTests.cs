@@ -162,7 +162,7 @@ internal static class DashboardActionTests
         var hosts = await Get(user, "/hosts");
         Check(hosts.Status == HttpStatusCode.OK && hosts.Body.Contains("2 hosts paired. 1 pairing key waiting") &&
             hosts.Body.Contains("Spare &lt;1&gt;") && !hosts.Body.Contains("Spare <1>") && hosts.Body.Contains(pending) &&
-            hosts.Body.Contains("Reporting only") && hosts.Body.Contains("Allowed"), "host list");
+            hosts.Body.Contains("Reporting only") && hosts.Body.Contains("Renewals"), "host list");
         var settings = await Get(user, "/settings");
         Check(settings.Body.Contains(store.ReportingFingerprints().Current) && settings.Body.Contains("On this collector") &&
             settings.Body.Contains(cert.GetCertHashString(HashAlgorithmName.SHA256)) &&

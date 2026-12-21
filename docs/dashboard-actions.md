@@ -1,6 +1,6 @@
 # Dashboard actions
 
-By default the dashboard only displays certificates. With dashboard actions on, [administrators](sign-in.md#users-and-roles) can also pair, label and revoke hosts and queue or cancel renewal requests from the browser. [Email alerts](alerts.md#set-up-alerts-in-the-dashboard) and [users](sign-in.md#users-and-roles) are managed in Settings and do not need this option. Everything else stays on the command line.
+By default the dashboard only displays certificates. With dashboard actions on, [administrators](sign-in.md#users-and-roles) can also pair, label and revoke hosts and queue or cancel renewal and update requests from the browser. [Email alerts](alerts.md#set-up-alerts-in-the-dashboard) and [users](sign-in.md#users-and-roles) are managed in Settings and do not need this option. Everything else stays on the command line.
 
 Dashboard actions are not part of Collector 1.3.0. Use a later release or [build from source](deployment.md#build-from-source).
 
@@ -25,12 +25,13 @@ Actions require [password mode](certificates.md#dashboard-access-mode), so that 
 | Action | Page | Also needed |
 | --- | --- | --- |
 | Request a renewal | Certificates, host details | The management passphrase, a host that allows renewals and a [management key that `serve` can read](#let-the-service-read-the-management-key) |
+| Update FastACME on hosts, or return a host to its previous version | Hosts, host details | The same, and a host that allows updates |
 | Cancel a request | Certificates, host details | Nothing |
 | Create a pairing key | Hosts | Nothing |
 | Set or clear a label | Host details | Nothing |
 | Revoke a host or withdraw an unused pairing key | Hosts, host details | Nothing |
 
-**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate, the state of remote renewal, [updates](deployment.md#updates) and a summary of [email alerts](alerts.md#set-up-alerts-in-the-dashboard).
+**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate, the state of remote actions, [updates](deployment.md#updates) and a summary of [email alerts](alerts.md#set-up-alerts-in-the-dashboard).
 
 The Hosts and Host details pages are also available to viewers and while actions are off. They then offer no changes. Creating a pairing key, setting a label, revoking and cancelling ask for the password or a passkey again when the last confirmation is older than 15 minutes.
 
@@ -50,7 +51,7 @@ On narrow screens, each table row becomes a card with the same actions.
 
 <img alt="Certificate cards on a phone, with the row menu of one card open." src="screenshots/certificates-mobile.png" width="320"> <img alt="The renewal request form on a phone." src="screenshots/request-renewal-mobile.png" width="320">
 
-These stay on the command line: the dashboard access mode and address, the TLS certificate, reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`.
+These stay on the command line: the dashboard access mode and address, the TLS certificate, reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`, `update` and `rollback`.
 
 ## Pair and revoke hosts
 
@@ -89,13 +90,25 @@ A certificate can have one open renewal request. **Cancel request** in the row m
 
 Five wrong passphrases in a row pause signing from the dashboard for five minutes. The command line is not affected.
 
+## Update hosts
+
+**Hosts** shows which hosts run an older FastACME version. A host can be updated from here when it runs FastACME 2.9.0 or later and [allows updates](management.md#update-fastacme-on-a-host).
+
+1. Choose **Update hosts** above the table, or **Update FastACME** in the row menu of one host.
+2. Read the release notes and select the hosts. A host that cannot be updated from here is listed with the reason.
+3. Set the lifetime of the requests, enter the management passphrase and choose **Queue update**. One passphrase signs a separate request for each selected host.
+
+Each host downloads and verifies the release itself after its next poll. The host details page shows the result after the host has restarted in the new version. A failed update leaves the host on the version it had before.
+
+After a successful update, the host details page offers **Return to version**, unless the release cannot be undone.
+
 ## Let the service read the management key
 
-Queuing a renewal from the dashboard needs the encrypted management key file. A `serve` process that runs in the foreground or from a [Windows task](deployment.md#windows) under the collector account can read it.
+Queuing a renewal or an update from the dashboard needs the encrypted management key file. A `serve` process that runs in the foreground or from a [Windows task](deployment.md#windows) under the collector account can read it.
 
 ### Linux service
 
-The systemd unit from the archive and the [Debian package](deployment.md#debian-package) hides the `management` folder from the service. With the unit unchanged, the dashboard offers every action except renewals, and Settings reports the management key as not available. To allow renewals, clear the hidden path with a drop-in:
+The systemd unit from the archive and the [Debian package](deployment.md#debian-package) hides the `management` folder from the service. With the unit unchanged, the dashboard offers every action except renewals and updates, and Settings reports the management key as not available. To allow them, clear the hidden path with a drop-in:
 
 ```sh
 sudo systemctl edit fastacme-collector.service
@@ -112,7 +125,7 @@ sudo systemctl restart fastacme-collector.service
 
 ### Windows service
 
-The service from the [Windows installer](deployment.md#windows-installer) has no access to the `management` folder either. To allow renewals, run these commands in the collector command prompt from the tray icon:
+The service from the [Windows installer](deployment.md#windows-installer) has no access to the `management` folder either. To allow renewals and updates, run these commands in the collector command prompt from the tray icon:
 
 ```bat
 icacls "C:\ProgramData\FastACME-Collector\management" /grant "NT SERVICE\FastACMECollector:(OI)(CI)RX"
@@ -126,17 +139,17 @@ Later upgrades keep this access. To withdraw it, run `icacls` with `/remove "NT 
 
 At startup the log states that dashboard actions are on and whether the process can read the key. The key file stays encrypted with the passphrase. Keep the folder hidden if you prefer to sign on the command line only.
 
-If you [sign on a separate machine](management.md#sign-commands-on-another-machine), the private key is not on the collector and the dashboard cannot queue renewals.
+If you [sign on a separate machine](management.md#sign-commands-on-another-machine), the private key is not on the collector and the dashboard cannot queue renewals or updates.
 
 ## How requests are protected
 
 - **Sign-in.** Every request needs a session from a [sign-in with a second step](sign-in.md). Without one, known paths lead to the sign-in page, whether actions are on or off.
 - **Forms only.** A change is an HTML form post. These pages contain no script, and the content security policy forbids scripts, external resources and posts to other sites. The sign-in and profile pages load one script from the collector, for passkeys.
 - **Same-origin posts.** Each form carries a token derived from the sign-in and a secret that the process creates at startup. The collector also requires the `Origin` header to match the address the browser used and refuses posts that the browser marks as cross-site. After a restart, reload pages that were open before it.
-- **Small bodies.** A form post is limited to 16 KiB, or 128 KiB for the choices of an alert recipient, which can list every host. Other requests may not carry a body.
-- **Passphrase per renewal.** The management passphrase is sent with each renewal request and is never stored.
+- **Small bodies.** A form post is limited to 16 KiB, or 128 KiB for the choices of an alert recipient and the update page, which can list every host. Other requests may not carry a body.
+- **Passphrase per request.** The management passphrase is sent with each form for a renewal, an update or a rollback and is never stored.
 
-With actions on, an administrator account protects more than a view. Whoever controls one can pair and revoke hosts, change labels and cancel requests. Queuing a renewal also needs the management passphrase. Certificate private keys and DNS credentials stay on the hosts, and the collector's own keys are never shown.
+With actions on, an administrator account protects more than a view. Whoever controls one can pair and revoke hosts, change labels and cancel requests. Queuing a renewal or an update also needs the management passphrase. Certificate private keys and DNS credentials stay on the hosts, and the collector's own keys are never shown.
 
 Verify the dashboard certificate fingerprint from `status` in each browser. Keep the dashboard on loopback, a VPN address or behind a firewall, and [disable or remove the account](sign-in.md#users-and-roles) of someone who leaves. Turn actions off when you do not need them.
 
@@ -150,6 +163,7 @@ The proxy must serve the dashboard over HTTPS, pass the `Host` header unchanged 
 
 ```text
 Dashboard: command 4 (renew) queued for CLIENT_ID by collector from 10.8.0.20.
+Dashboard: command 5 (update to 2.10.0) queued for CLIENT_ID by collector from 10.8.0.20.
 Dashboard: command 4 for CLIENT_ID cancelled by collector from 10.8.0.20.
 Dashboard: pairing key issued for CLIENT_ID by collector from 10.8.0.20.
 Dashboard: label set for CLIENT_ID by collector from 10.8.0.20.

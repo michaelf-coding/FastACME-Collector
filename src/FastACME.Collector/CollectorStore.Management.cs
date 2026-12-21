@@ -40,9 +40,12 @@ internal sealed record CommandRequest(string Format, string ClientId, string Pay
     }
 }
 
+// An update or a rollback has an empty renewal ID and its version as the detail. PreviousVersion is the version
+// that the host ran when an update was queued.
 internal sealed record QueuedCommand(ulong Sequence, string Action, string RenewalId, DateTimeOffset IssuedAt,
     DateTimeOffset ExpiresAt, byte[] Payload, byte[] Signature, string? Detail = null, int Deliveries = 0,
-    CommandOutcome? Outcome = null);
+    CommandOutcome? Outcome = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousVersion = null);
 
 // Signed management commands. The management private key is encrypted with a passphrase
 // that only the command line receives. The listener relays stored commands and cannot
@@ -197,9 +200,9 @@ internal sealed partial class CollectorStore
         }
         if (command.ClientId != request.ClientId)
             throw new CollectorException("The command request is not valid.");
-        CheckRequest(command.Action, command.RenewalId, command.ExpiresAt - command.IssuedAt);
+        CheckRequest(command.Action, command.RenewalId ?? "", command.ExpiresAt - command.IssuedAt);
         using var guard = files.Lock();
-        var (queue, draft) = Draft(command.ClientId, command.Action, command.RenewalId, command.Force == true,
+        var (queue, draft) = Draft(command.ClientId, command.Action, command.RenewalId ?? "", command.Force == true,
             command.Profile, command.CertificateChain, null, command);
         if (!draft.Payload.AsSpan().SequenceEqual(payload))
             throw new CollectorException("The command request is not valid.");
@@ -208,7 +211,8 @@ internal sealed partial class CollectorStore
 
     private static void CheckRequest(string action, string renewalId, TimeSpan? lifetime)
     {
-        if (!Protocol.Actions.Contains(action) || !Protocol.IsValid(renewalId, 128))
+        if (!Protocol.Actions.Contains(action) ||
+            (Protocol.ChangesProgram(action) ? renewalId.Length > 0 : !Protocol.IsValid(renewalId, 128)))
             throw new CollectorException("Invalid command.");
         if (lifetime is { } requested && (requested <= TimeSpan.Zero || requested > Protocol.MaxCommandLifetime))
             throw new CollectorException("A command lifetime must be between one hour and 30 days.");
@@ -240,12 +244,24 @@ internal sealed partial class CollectorStore
         string capability = Protocol.Capability(action);
         if (!managed.Capabilities.Contains(capability))
             throw new CollectorException($"This client has not enabled the {capability} capability.");
-        if (!client.CompatibleCertificates().Any(c => c.RenewalId == renewalId))
+        bool program = Protocol.ChangesProgram(action);
+        if (!program && !client.CompatibleCertificates().Any(c => c.RenewalId == renewalId))
             throw new CollectorException("Unknown renewal ID for this client.");
 
-        string? detail = null;
+        var queue = ReadQueue(id).CloseExpired(now);
+        string? detail = null, version = null, previous = null;
         switch (action)
         {
+            case "update":
+                version = UpdateTarget(View(client), Updates(), queue.Commands, out string? blocked)?.ToString() ??
+                    throw new CollectorException(blocked!);
+                // The prerelease of the new version has the same number, so a request cannot name it.
+                previous = StableVersion(client.Snapshot?.FastAcmeVersion) is { } installed && installed != version ? installed : null;
+                break;
+            case "rollback":
+                version = RollbackTarget(View(client), Updates(), queue.Commands) ??
+                    throw new CollectorException(NoRollback);
+                break;
             case "renew":
                 detail = force ? "forced" : null;
                 break;
@@ -264,8 +280,13 @@ internal sealed partial class CollectorStore
         if (action != "renew") force = false;
         if (action != "setChallengeProfile") profile = null;
         if (action != "installCertificate") certificateChain = null;
+        if (program)
+        {
+            if (imported != null && imported.Version != version)
+                throw new CollectorException("The exported command names another version. Export the command again.");
+            detail = version;
+        }
 
-        var queue = ReadQueue(id).CloseExpired(now);
         if (queue.Commands.Count(c => c.Outcome == null) >= MaxOpenCommands)
             throw new CollectorException("Too many open commands for this client. Cancel one or wait for results.");
         ulong sequence = Math.Max(Math.Max(queue.NextSequence, managed.LastSequence + 1), 1);
@@ -281,9 +302,9 @@ internal sealed partial class CollectorStore
         }
         if (sequence >= Protocol.MaxSequence)
             throw new CollectorException("Command sequence exhausted for this client.");
-        byte[] payload = Protocol.Encode(new Command(1, id, sequence, issued, expires, action, renewalId,
-            force ? true : null, profile, certificateChain));
-        return (queue, new QueuedCommand(sequence, action, renewalId, issued, expires, payload, [], detail));
+        byte[] payload = Protocol.Encode(new Command(1, id, sequence, issued, expires, action, program ? null : renewalId,
+            force ? true : null, profile, certificateChain, version));
+        return (queue, new QueuedCommand(sequence, action, renewalId, issued, expires, payload, [], detail, PreviousVersion: previous));
     }
 
     private QueuedCommand Enqueue(string id, CommandQueue queue, QueuedCommand command)
@@ -460,7 +481,8 @@ internal sealed partial class CollectorStore
               (outcome.Message == null ? "" : $": {Protocol.Printable(outcome.Message)}")
             : command.Deliveries == 0 ? $"queued, expires {command.ExpiresAt:O}"
             : $"delivered {command.Deliveries} times, expires {command.ExpiresAt:O}";
-        return $"#{command.Sequence}  {command.Action}  {Protocol.Printable(command.RenewalId)}" +
+        return $"#{command.Sequence}  {command.Action}" +
+            (command.RenewalId.Length == 0 ? "" : $"  {Protocol.Printable(command.RenewalId)}") +
             (command.Detail == null ? "" : $"  {Protocol.Printable(command.Detail)}") + $"  {status}";
     }
 

@@ -778,6 +778,8 @@ internal static class ManagementTests
         v["managementFingerprint"] = Convert.ToHexString(SHA256.HashData(management));
         v["commandPayload"] = Encoding.UTF8.GetString(payload);
         v["commandSignature"] = Convert.ToHexString(commandSignature);
+        v["updatePayload"] = Encoding.UTF8.GetString(Protocol.Encode(new Command(1, client, 8, at, at.AddHours(48), "update",
+            Version: "2.10.0")));
         // Rule vectors are maintained by hand and carried over unchanged.
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("vectors.json")!)
         {

@@ -19,10 +19,17 @@ internal sealed record CertificateEntry(DashboardRow Row, string? RenewalId, Que
 
 internal sealed record HostEntry(HostView Host, int OpenRequests);
 
+// A host with an older FastACME version, and why it cannot be updated from the dashboard, or null.
+internal sealed record HostUpdate(HostView Host, string? Blocked);
+
+// The update page. Version is null when no host needs an update. Only is the ID when the page is about one host.
+internal sealed record HostUpdatesView(Version? Version, bool Security, string? KeyProblem, IReadOnlyList<HostUpdate> Hosts,
+    string? Only);
+
 // Values of the settings page. KeyState is "present", "offline" or "missing".
 internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
     int PairedHosts, int StaleHours, string Address, CertificateFacts Certificate, string KeyState,
-    int HostsAllowingRenewal, int OpenRequests, string Version, string? Origin, int Users,
+    int HostsAllowingRenewal, int HostsAllowingUpdates, int OpenRequests, string Version, string? Origin, int Users,
     Alerts.AlertSettings? Alerts, UpdateState Updates, int OutdatedHosts, bool CanUpdate, UpdateProgress Update);
 
 // The update page. Available is null when the collector is current or is updated manually.
@@ -110,11 +117,16 @@ internal static partial class DashboardPages
         if (waiting > 0)
             html.Append(' ').Append(Count(waiting, "pairing key")).Append(" waiting for ")
                 .Append(waiting == 1 ? "its" : "their").Append(" first report.");
-        html.Append("</p>").Append(view.Actions ? "<a class=\"btn primary\" href=\"/pair\">Pair a host</a>" : "").Append("""
+        int outdated = hosts.Count(h => Outdated(view, h.Host) != null);
+        if (outdated > 0)
+            html.Append(' ').Append(Count(outdated, "host")).Append(outdated == 1 ? " runs" : " run").Append(" an older FastACME version.");
+        html.Append("</p>").Append(view.Actions ? "<div class=row>" +
+                (outdated > 0 ? "<a class=btn href=\"/update\">Update hosts…</a>" : "") +
+                "<a class=\"btn primary\" href=\"/pair\">Pair a host</a></div>" : "").Append("""
             </div>
             <div class="sheet list"><table class=hosts aria-label="Hosts"><thead><tr>
             <th scope="col">Host</th><th scope="col">Status</th><th scope="col">Certificates</th>
-            <th scope="col">Last report</th><th scope="col">FastACME version</th><th scope="col">Remote renewal</th>
+            <th scope="col">Last report</th><th scope="col">FastACME version</th><th scope="col">Remote actions</th>
             <th scope="col">Actions</th>
             </tr></thead><tbody>
             """);
@@ -132,7 +144,7 @@ internal static partial class DashboardPages
                 html.Append("</td><td data-label=\"Last report\">");
                 AppendReported(html, view, host).Append("</td><td data-label=\"FastACME version\">");
                 Dashboard.AppendVersion(html, host.FastAcmeVersion, view.Updates)
-                    .Append("</td><td data-label=\"Remote renewal\">");
+                    .Append("</td><td data-label=\"Remote actions\">");
                 AppendManagement(html, host);
                 if (open > 0)
                     html.Append(" <span class=\"pill wait\">").Append(open).Append(" open</span>");
@@ -142,7 +154,7 @@ internal static partial class DashboardPages
             else
             {
                 html.Append("<td data-label=\"Certificates\">–</td><td data-label=\"Last report\">–</td>")
-                    .Append("<td data-label=\"FastACME version\">–</td><td data-label=\"Remote renewal\">–</td>")
+                    .Append("<td data-label=\"FastACME version\">–</td><td data-label=\"Remote actions\">–</td>")
                     .Append("<td data-label=\"Actions\" class=actions><span class=\"btn off\" aria-disabled=true>Details</span>");
             }
             if (!view.Actions)
@@ -152,6 +164,8 @@ internal static partial class DashboardPages
             }
             html.Append("<details class=menu name=row><summary class=\"btn icon\" aria-label=\"More actions for ")
                 .Append(E(host.Label ?? host.Id)).Append("\"><svg aria-hidden=true><use href=#more /></svg></summary><div>");
+            if (host.Paired && Outdated(view, host) != null)
+                html.Append("<a href=\"").Append(Link("/update", ("client", host.Id))).Append("\">Update FastACME…</a>");
             if (host.Paired)
                 html.Append("<a href=\"").Append(details).Append("#label\">Rename…</a><hr>");
             html.Append("<a class=danger href=\"").Append(Link("/revoke", ("client", host.Id))).Append("\">")
@@ -164,7 +178,7 @@ internal static partial class DashboardPages
     }
 
     public static string Host(PageView view, HostView host, IReadOnlyList<CertificateEntry> certificates,
-        IReadOnlyList<QueuedCommand>? commands, string? labelError = null, string? label = null)
+        IReadOnlyList<QueuedCommand>? commands, string? updateBlocked, string? rollback, string? labelError = null, string? label = null)
     {
         var html = new StringBuilder("<div class=bar><div><h2><bdi>").Append(E(host.Label ?? "Host"))
             .Append("</bdi></h2><p><code>").Append(E(host.Id))
@@ -178,10 +192,17 @@ internal static partial class DashboardPages
             if (host.SeenAt is { } seen)
                 html.Append("<dt>Last contact</dt><dd>").Append(Stamp(seen)).Append("</dd>");
             html.Append("<dt>FastACME version</dt><dd>");
-            Dashboard.AppendVersion(html, host.FastAcmeVersion, view.Updates).Append("</dd><dt>Remote renewal</dt><dd>");
+            Dashboard.AppendVersion(html, host.FastAcmeVersion, view.Updates);
+            if (view.Actions && Outdated(view, host) != null)
+                html.Append("<span class=hint>").Append(updateBlocked == null
+                    ? $"<a href=\"{Link("/update", ("client", host.Id), ("from", "host"))}\">Update this host…</a>" : E(updateBlocked)).Append("</span>");
+            if (view.Actions && rollback != null)
+                html.Append("<span class=hint><a href=\"").Append(Link("/rollback", ("client", host.Id))).Append("\">Return to version ")
+                    .Append(E(rollback)).Append("…</a></span>");
+            html.Append("</dd><dt>Remote actions</dt><dd>");
             AppendManagement(html, host);
-            html.Append("<span class=hint>").Append(host.Allows("renew")
-                    ? "Turn off on the host with <code>wacs --collector manage --off</code>"
+            html.Append("<span class=hint>").Append(host.Allows("renew") || host.Allows("update")
+                    ? "Change on the host with <code>wacs --collector manage</code>"
                     : host.Managed && !host.Confirmed
                         ? "The latest report did not confirm the host's management settings"
                         : "Allow on the host with <code>wacs --collector manage</code>")
@@ -280,9 +301,11 @@ internal static partial class DashboardPages
                     "setChallengeProfile" => "Challenge profile",
                     "requestCsr" => "Signing request",
                     "installCertificate" => "Certificate installation",
+                    "update" => $"FastACME update to {command.Detail}",
+                    "rollback" => $"Return to FastACME {command.Detail}",
                     _ => command.Action
                 })).Append("</td><td data-label=\"Certificate\">")
-                .Append(sites.Length > 0 ? $"<bdi>{E(string.Join(", ", sites))}</bdi>" : $"<code>{E(command.RenewalId)}</code>")
+                .Append(command.RenewalId.Length == 0 ? "–" : sites.Length > 0 ? $"<bdi>{E(string.Join(", ", sites))}</bdi>" : $"<code>{E(command.RenewalId)}</code>")
                 .Append("</td><td data-label=\"Status\"><span class=\"pill ").Append(tone).Append("\">").Append(E(status))
                 .Append("</span>");
             if (command.Outcome is { Reason: not null } or { Message: not null })
@@ -356,15 +379,91 @@ internal static partial class DashboardPages
             .Append("window.</small></span></label>")
             .Append("<label class=choice><input type=radio name=mode value=force").Append(force ? " checked" : "")
             .Append("><span>Force renewal now<small>Runs before the certificate is due. Counts toward the certificate ")
-            .Append("authority's rate limits and can repeat installation steps.</small></span></label></fieldset>")
-            .Append("<label>Request expires after (hours)<input type=number name=ttl min=1 max=720 required value=")
-            .Append(hours).Append("></label>")
-            .Append("<label>Management passphrase<input type=password name=passphrase autocomplete=off required>")
-            .Append("<span class=hint>Signs this request. The collector uses the passphrase once and does not ")
-            .Append("store it.</span></label><div class=row><a class=btn href=\"").Append(back)
-            .Append("\">Cancel</a><button class=\"btn primary\" type=submit>Queue renewal</button></div></form></div>");
-        return Page("Request renewal", "/", view, html);
+            .Append("authority's rate limits and can repeat installation steps.</small></span></label></fieldset>");
+        AppendSigning(html, hours, "Signs this request.", back, "Queue renewal");
+        return Page("Request renewal", "/", view, html.Append("</form></div>"));
     }
+
+    // Lists the hosts that run an older version, with a checkbox for each one that can be updated from here.
+    public static string HostUpdates(PageView view, HostUpdatesView update, int hours, string? from, string? error = null,
+        IReadOnlySet<string>? selected = null)
+    {
+        string back = from == "host" && update.Only != null ? Link("/host", ("client", update.Only)) : "/hosts";
+        var html = new StringBuilder("<div class=\"sheet panel\">");
+        if (error != null)
+            html.Append("<p class=\"warn red\" role=alert>").Append(E(error)).Append("</p>");
+        if (update.Version is not { } version)
+        {
+            html.Append("<h2>No update to install</h2><p>").Append(update.Only == null
+                    ? "No paired host runs a FastACME version that is older than the latest known release."
+                    : "This host runs the latest known FastACME version.")
+                .Append("</p><div class=\"row top\"><a class=btn href=\"").Append(back).Append("\">Back</a></div></div>");
+            return Page("Update hosts", "/hosts", view, html);
+        }
+        string notes = new AvailableUpdate(UpdateManifest.FastAcme, version, update.Security).Notes;
+        html.Append("<h2>Update to FastACME ").Append(version).Append("</h2><p>Each host receives this request in the reply to its next poll. ")
+            .Append("It downloads the release from github.com, checks its signature and installs it. If the new version does not work, ")
+            .Append("the host restores the previous one. Renewals continue afterwards.</p><dl><dt>Release</dt><dd><a href=\"").Append(E(notes))
+            .Append("\">Release notes</a>").Append(update.Security ? " <span class=\"pill bad\">Security release</span>" : "").Append("</dd></dl>");
+        bool possible = update.KeyProblem == null && update.Hosts.Any(entry => entry.Blocked == null);
+        if (update.KeyProblem != null)
+            html.Append("<p class=warn>").Append(E(update.KeyProblem)).Append("</p>");
+        if (possible)
+            html.Append("<form class=stack method=post action=\"/update\">").Append(Hidden("csrf", view.Token))
+                .Append(Hidden("version", version.ToString())).Append(update.Only == null ? "" : Hidden("client", update.Only))
+                .Append(from == null ? "" : Hidden("from", from));
+        html.Append("<fieldset><legend class=legend>Hosts</legend>");
+        foreach (var (host, blocked) in update.Hosts)
+        {
+            bool offered = possible && blocked == null;
+            html.Append("<label class=choice><input type=checkbox name=\"client-").Append(E(host.Id)).Append("\" value=1")
+                .Append(!offered ? " disabled" : selected == null || selected.Contains(host.Id) ? " checked" : "").Append("><span><bdi>")
+                .Append(E(host.Label ?? host.Id)).Append("</bdi><small>Version ").Append(E(host.FastAcmeVersion ?? "")).Append(". ")
+                .Append(E(blocked ?? "")).Append("</small></span></label>");
+        }
+        html.Append("</fieldset>");
+        if (!possible)
+        {
+            html.Append("<div class=\"row top\"><a class=btn href=\"").Append(back).Append("\">Back</a></div></div>");
+            return Page("Update hosts", "/hosts", view, html);
+        }
+        AppendSigning(html, hours, "Signs one request for each selected host.", back, "Queue update");
+        return Page("Update hosts", "/hosts", view, html.Append("</form></div>"));
+    }
+
+    public static string Rollback(PageView view, HostView host, string? target, string? problem, int hours, string? error = null)
+    {
+        string back = Link("/host", ("client", host.Id));
+        var html = new StringBuilder("<div class=\"sheet panel\">");
+        if (target == null || problem != null)
+        {
+            html.Append("<h2>Return to the previous version</h2><p class=warn>")
+                .Append(E(problem ?? "This host cannot return to a previous version from here. Run wacs --rollback on the host."))
+                .Append("</p><div class=\"row top\"><a class=btn href=\"").Append(back).Append("\">Back</a></div></div>");
+            return Page("Previous version", "/hosts", view, html);
+        }
+        html.Append("<h2>Return to FastACME ").Append(E(target)).Append("?</h2><p>The host restores the program files that its last update ")
+            .Append("replaced. Settings, renewals and certificates are not changed.</p><dl><dt>Host</dt><dd>");
+        AppendName(html, host, inline: true).Append("</dd><dt>Installed version</dt><dd>").Append(E(host.FastAcmeVersion ?? ""))
+            .Append("</dd></dl>");
+        if (error != null)
+            html.Append("<p class=\"warn red\" role=alert>").Append(E(error)).Append("</p>");
+        html.Append("<form class=stack method=post action=\"/rollback\">").Append(Hidden("csrf", view.Token))
+            .Append(Hidden("client", host.Id)).Append(Hidden("version", target));
+        AppendSigning(html, hours, "Signs this request.", back, "Queue request");
+        return Page("Previous version", "/hosts", view, html.Append("</form></div>"));
+    }
+
+    // The fields and buttons that end every form for a signed request.
+    private static void AppendSigning(StringBuilder html, int hours, string purpose, string back, string button) => html
+        .Append("<label>Request expires after (hours)<input type=number name=ttl min=1 max=720 required value=").Append(hours)
+        .Append("></label><label>Management passphrase<input type=password name=passphrase autocomplete=off required>")
+        .Append("<span class=hint>").Append(purpose).Append(" The collector uses the passphrase once and does not store it.</span></label>")
+        .Append("<div class=row><a class=btn href=\"").Append(back).Append("\">Cancel</a><button class=\"btn primary\" type=submit>")
+        .Append(button).Append("</button></div>");
+
+    private static AvailableUpdate? Outdated(PageView view, HostView host) =>
+        host.Paired ? view.Updates?.For(UpdateManifest.FastAcme, host.FastAcmeVersion) : null;
 
     public static string Revoke(PageView view, HostView host, int openRequests)
     {
@@ -461,18 +560,19 @@ internal static partial class DashboardPages
             $"<dt>Names</dt><dd><bdi>{E(string.Join(", ", certificate.Names))}</bdi></dd>" +
             $"<dt>Issuer</dt><dd><bdi>{E(certificate.Issuer ?? "Self-signed")}</bdi>" +
             "<span class=hint>Renew or import with <code>renew-cert</code> and <code>import-cert</code></span></dd>");
-        yield return new("renewal", "Remote renewal",
-            "Hosts that allow it accept renewal requests signed with the management key.",
+        yield return new("renewal", "Remote actions",
+            "Hosts that allow it accept renewal and update requests signed with the management key.",
             "<dt>Management key</dt><dd>" + settings.KeyState switch
             {
                 "present" => "<span class=\"pill ok\">On this collector</span>" +
                     "<span class=hint>Each request asks for the passphrase</span>",
                 "offline" => "<span class=\"pill none\">Signed offline</span>" +
-                    "<span class=hint>Queue requests with <code>command renew --export</code> and <code>sign-command</code></span>",
+                    "<span class=hint>Queue requests with <code>command --export</code> and <code>sign-command</code></span>",
                 _ => "<span class=\"pill wait\">Not available</span><span class=hint>Create it with " +
                     "<code>manage-key</code>, or let the service read it. See docs/dashboard-actions.md</span>"
             } + "</dd>" +
             $"<dt>Hosts allowing renewal</dt><dd>{settings.HostsAllowingRenewal} of {settings.PairedHosts}</dd>" +
+            $"<dt>Hosts allowing updates</dt><dd>{settings.HostsAllowingUpdates} of {settings.PairedHosts}</dd>" +
             $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>");
         var updates = settings.Updates;
         yield return new("updates", "Updates",
@@ -488,7 +588,8 @@ internal static partial class DashboardPages
             (settings.Update.Stage != UpdateStage.None ? $"<dt>Last update</dt><dd>{Outcome(settings.Update)}" +
                 "<span class=hint><a href=\"/settings/update\">Details</a></span></dd>" : "") +
             "<dt>Latest FastACME</dt><dd>" + (updates.FastAcme?.Latest is { } latest
-                ? $"{E(latest)}<span class=hint>{Count(settings.OutdatedHosts, "host")} on an older version</span>" : "Unknown") +
+                ? $"{E(latest)}<span class=hint>{Count(settings.OutdatedHosts, "host")} on an older version" +
+                    (view.Actions && settings.OutdatedHosts > 0 ? " · <a href=\"/update\">Update hosts</a>" : "") + "</span>" : "Unknown") +
             "</dd>",
             "<form class=row method=post action=\"/settings/updates\">" + Hidden("csrf", view.Token) +
             $"<button class=btn type=submit name=action value={(updates.Enabled ? "off>Turn off" : "on>Turn on")}</button>" +
@@ -608,7 +709,8 @@ internal static partial class DashboardPages
     }
 
     private static void AppendManagement(StringBuilder html, HostView host) => html.Append(
-        host.Allows("renew") ? "<span class=\"pill ok\">Allowed</span>"
+        host.Allows("renew") || host.Allows("update") ? string.Join(' ', new[] { ("renew", "Renewals"), ("update", "Updates") }
+            .Where(action => host.Allows(action.Item1)).Select(action => $"<span class=\"pill ok\">{action.Item2}</span>"))
         : host.Managed && !host.Confirmed ? "<span class=\"pill wait\">Unconfirmed</span>"
         : "<span class=\"pill none\">Reporting only</span>");
 
@@ -676,7 +778,7 @@ internal static partial class DashboardPages
     }
 
     // The certificate table keeps the look of the read-only page.
-    private const string Styles = """
+    private const string Styles = $$$"""
         *{box-sizing:border-box} :root{color-scheme:light dark;--back:#f3f6fa;--sheet:#fff;--ink:#11283e;--copy:#344c62;--muted:#50657a;--line:#dce5ed;--head:#f8fafd;--accent:#096c81;--onaccent:#fff;--icon:#738fa6;--code:#edf2f7;--hover:#fafcff;--good:#07644c;--goodbg:#e6f7f0;--soon:#805400;--soonbg:#fff2c8;--red:#a72438;--redbg:#ffe9ec;--shade:0 3px 7px #15355406,0 12px 36px #15355405;--lift:0 4px 10px #1535540f,0 18px 44px #1535541f}
         body{margin:0;background:var(--back);color:var(--copy);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
         header,main{width:min(96%,1400px);margin:auto}main{padding-bottom:30px}

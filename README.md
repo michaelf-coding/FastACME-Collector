@@ -98,7 +98,7 @@ Each new report replaces that host's entire snapshot, so an empty report clears 
 
 ## Request a renewal
 
-FastACME 2.8.0 supports one management action, `renew`. Queue a request from the Collector command line as described here, or from the browser with [dashboard actions](#dashboard-actions). Skip these steps for reporting only.
+A host accepts renewal requests after its administrator allows them. Queue a request from the Collector command line as described here, or from the browser with [dashboard actions](#dashboard-actions). Skip these steps for reporting only.
 
 1. **Get the management public key.** Run `./FastACME.Collector manage-key` on the collector. Choose a passphrase of at least 12 characters for a new key, or enter the existing passphrase to display the public key and fingerprint. If `status` shows only a public key, retrieve the fingerprint on the [signing machine](#sign-on-a-separate-machine).
 2. **On the paired host**, run `wacs --collector manage` with administrative privileges. Paste the `fam1.` public key, compare the fingerprint with the collector's output over a trusted channel and allow renewals. Run `wacs --collector once` to report that choice immediately.
@@ -141,7 +141,7 @@ The host receives the command in the reply to its next managed request. Use `./F
 
 By default, the host renews only when due. Adding `--force` can repeat installation steps and count toward the certificate authority's rate limits. The host limits attempts per renewal ID. Run `wacs --collector manage --off` on the host to return to reporting only.
 
-See [host management](docs/management.md) for recovery and commands that require other reporter capabilities. FastACME 2.8.0 cannot change challenge profiles or install an externally signed certificate through Collector.
+See [host management](docs/management.md) for recovery and commands that require other reporter capabilities. FastACME cannot change challenge profiles or install an externally signed certificate through Collector.
 
 ## Email alerts
 
@@ -161,6 +161,8 @@ Administrators can also manage them in the dashboard under **Settings**, **Email
 Once a day, Collector checks GitHub for newer releases of Collector and FastACME. The dashboard shows when the collector or one of its hosts runs an older version, and [email alerts](#email-alerts) can include it. The check is on by default and sends no information about your hosts. Run `update-check off` to turn it off. See [update check](docs/deployment.md#update-check).
 
 A collector from the Windows installer or the Debian package installs a new release with one click on the Settings page, or with the `update` command. Every download is verified against the [signed manifest](docs/update-manifest.md) of the release, and the previous version is restored when the new one does not start. See [install an update](docs/deployment.md#install-an-update).
+
+Hosts with FastACME 2.9.0 or later that allow it can be updated from the collector too, one at a time or together. The collector sends a signed request, and each host downloads and verifies the release itself. See [update FastACME on a host](docs/management.md#update-fastacme-on-a-host).
 
 ## Dashboard access and TLS
 
@@ -193,7 +195,7 @@ In password mode you can let administrators make changes from the browser. Actio
   <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="docs/screenshots/certificates.png">
 </picture>
 
-The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
+The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal or an update of FastACME also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
@@ -206,7 +208,7 @@ The first accepted report binds the client ID to the host's signing key. Protect
 
 Collector checks signatures, timestamps and nonces before saving a snapshot and replying. It can send [encrypted refusal reasons](docs/protocol.md#reason-codes). Some requests are dropped without a reply. FastACME 2.8.0 includes the send time in transfer IDs and can adopt a new [reporting key](docs/deployment.md#rotate-the-reporting-key) without pairing again. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
 
-The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. With [dashboard actions](docs/dashboard-actions.md) on, `serve` also signs the renewals that an administrator requests with the passphrase, and an administrator account is enough to pair and revoke hosts. Administrators can also change who receives email alerts. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
+The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. With [dashboard actions](docs/dashboard-actions.md) on, `serve` also signs the renewals and updates that an administrator requests with the passphrase, and an administrator account is enough to pair and revoke hosts. Administrators can also change who receives email alerts. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
 
 To report a vulnerability, follow the [security policy](SECURITY.md).
 
@@ -238,7 +240,7 @@ dotnet run --project tests/FastACME.Collector.Tests -c Release
 
 The tests use temporary state, generated keys and loopback sockets. Each section reports its result and the run continues after a failed check. Add `-- --filter TEXT` to run the sections whose name contains `TEXT`, or `-- --fuzz N` to change the number of fuzzing iterations from 2,000. The [global.json](global.json) file selects a .NET 10 SDK. To publish a self-contained build, see [deployment](docs/deployment.md).
 
-The scripts in [packaging](packaging) build the [Debian package](packaging/debian/build.sh) from a published `linux-x64` directory and the [Windows installer](packaging/windows/build.ps1) from a published `win-x64` directory. The installer requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) on Windows. The test script beside each build script installs, upgrades and removes the result on a disposable machine. [test_update.py](packaging/test_update.py) checks how an installed collector updates itself.
+The scripts in [packaging](packaging) build the [Debian package](packaging/debian/build.sh) from a published `linux-x64` directory and the [Windows installer](packaging/windows/build.ps1) from a published `win-x64` directory. The installer requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) on Windows. The test script beside each build script installs, upgrades and removes the result on a disposable machine. [test_update.py](packaging/test_update.py) checks how an installed collector updates itself, and [test_host_update.py](packaging/test_host_update.py) checks how it updates FastACME on a host.
 
 The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the version in [Directory.Build.props](src/Directory.Build.props). It installs and removes both packages before the publishing job, which uses the `release` environment and waits for any required approvals. It leaves a stable release as a draft until its [update manifest](docs/update-manifest.md#publish-a-release) is signed.
 

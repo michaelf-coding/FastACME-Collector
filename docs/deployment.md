@@ -80,7 +80,7 @@ Setup performs these steps.
 1. Installs the collector and the tray application in `C:\Program Files\FastACME-Collector`.
 2. Creates the collector keys in `C:\ProgramData\FastACME-Collector` with a random UDP reporting port, unless the directory already holds a collector.
 3. Registers the **FastACME Collector** service, named `FastACMECollector`. It runs `serve` when Windows starts, under its own unprivileged account `NT SERVICE\FastACMECollector`, and restarts after a failure.
-4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder unless you [let the dashboard queue renewals](dashboard-actions.md#windows-service).
+4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder unless you [let the dashboard sign requests](dashboard-actions.md#windows-service).
 5. Adds the inbound Windows Firewall rule **FastACME Collector reports**, which allows UDP to the collector on domain and private networks. Clear the task during setup to manage the firewall yourself.
 6. Starts the tray icon for every user at sign-in, unless you clear that task.
 7. Registers the **FastACME Collector Update** service, named `FastACMECollectorUpdate`. It runs as SYSTEM, starts only on request and [installs updates](#install-an-update). Administrators and the collector service may start it.
@@ -283,7 +283,7 @@ Without `on` or `off`, `update-check` checks immediately and prints the result, 
 
 The check needs outbound HTTPS to `github.com` and to the `githubusercontent.com` hosts that GitHub redirects downloads to. It downloads the [signed manifest](update-manifest.md) of the latest release and ignores it when the signature is not valid. The request contains the collector version in the `User-Agent` header and nothing about the hosts or certificates. Without internet access, turn the check off to keep the failed attempts out of the log.
 
-FastACME has its own daily check on each host. See [update notifications](https://github.com/michaelf-coding/FastACME/blob/main/docs/updates.md#update-notifications).
+To install a new FastACME release on the hosts from the collector, see [update FastACME on a host](management.md#update-fastacme-on-a-host). FastACME also has its own daily check on each host. See [update notifications](https://github.com/michaelf-coding/FastACME/blob/main/docs/updates.md#update-notifications).
 
 ### Install an update
 
@@ -338,7 +338,7 @@ Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the op
 
 Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and then `dashboard-auth password`. In password mode everyone [signs in](sign-in.md) with an account and a second step, including on loopback. `dashboard-key` prints the setup password for the first administrator, `collector`. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
 
-The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The systemd unit and the Windows service cannot read the management key, so renewals from the browser also need [access to it](dashboard-actions.md#let-the-service-read-the-management-key).
+The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The systemd unit and the Windows service cannot read the management key, so renewals and updates of hosts from the browser also need [access to it](dashboard-actions.md#let-the-service-read-the-management-key).
 
 Both HTTPS listeners accept HTTP/1.1 only and at most 8 concurrent connections from one client address. Idle connections close after 30 seconds, and request headers must arrive within 10 seconds and stay under 8 KiB. The dashboard sends `Strict-Transport-Security`.
 
