@@ -46,6 +46,7 @@ try
     await Test.Section("state revocation", () => CheckRevocation(data.CreateSubdirectory("revoke").FullName));
     await Test.Section("listener admission", () => ListenerTests.Run(data.CreateSubdirectory("listener").FullName));
     await Test.Section("UDP exchange", () => UdpTests.Run(data.CreateSubdirectory("udp").FullName));
+    await Test.Section("email alerts", () => AlertTests.Run(data.CreateSubdirectory("alerts").FullName));
     await Test.Section("management", () => ManagementTests.Run(data.CreateSubdirectory("management").FullName));
     if (OperatingSystem.IsWindows())
         await Test.Section("TLS identity key lifecycle", () => TlsTests.WindowsKeyFiles(data.CreateSubdirectory("keys").FullName));
@@ -250,6 +251,7 @@ static void CheckUnits()
         Check(!unit.Any(line => line.Contains("MemoryDenyWriteExecute") || line.Contains("state/management.key")),
             "unit directives compatible with the runtime");
     }
+    Check(api.Contains("InaccessiblePaths=-/var/lib/fastacme-collector/alerts"), "API unit hides alert settings");
     Check(api.Contains("InaccessiblePaths=-/var/lib/fastacme-collector/clients") &&
         api.Contains("InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json") &&
         api.Contains("IPAddressDeny=any") && api.Contains("IPAddressAllow=localhost"), "API unit access");

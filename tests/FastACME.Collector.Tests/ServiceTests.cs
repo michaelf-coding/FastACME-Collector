@@ -142,7 +142,7 @@ internal static class ServiceTests
         DirectorySecurity Folder(string name) => new DirectoryInfo(Path.Combine(directory, name)).GetAccessControl();
         const FileSystemRights change = FileSystemRights.Modify | FileSystemRights.Synchronize;
 
-        foreach (string name in new[] { "state", "clients", "rows", "logs" })
+        foreach (string name in new[] { "state", "clients", "rows", "alerts", "logs" })
         {
             var acl = Folder(name);
             var rules = Rules(acl);

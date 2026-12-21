@@ -58,6 +58,7 @@ check "service account" test "$(systemctl show -p User --value "$unit")" = fasta
 check "read API not enabled" sh -c '! systemctl is-enabled --quiet fastacme-collector-api.service'
 first=$(port)
 check "status command" test -n "$first"
+check "alerts command" fastacme-collector alerts status
 check "pairing key command" sh -c 'fastacme-collector key | grep -q "^fac1\."'
 check "dashboard answers" eventually dashboard
 check "service log" sh -c "journalctl -u $unit --no-pager | grep -q 'Reporting on UDP'"

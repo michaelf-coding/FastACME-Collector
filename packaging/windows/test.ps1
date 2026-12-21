@@ -102,6 +102,9 @@ Check ([Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine
 $env:FASTACME_COLLECTOR_DATA = $data
 $status = & $collector status
 Check ($LASTEXITCODE -eq 0 -and ($status -join "`n").Contains("UDP port: $port")) 'status without --data'
+& $collector alerts status | Out-Null
+Check ($LASTEXITCODE -eq 0) 'alerts command without --data'
+Check (((icacls (Join-Path $data 'alerts')) -join "`n") -match [regex]::Escape("NT SERVICE\$service")) 'service can use the alert folder'
 Remove-Item Env:FASTACME_COLLECTOR_DATA
 
 Write-Host '== Tray'
@@ -135,12 +138,13 @@ Check (Test-Path -LiteralPath (Join-Path $data 'state\identity.json')) 'collecto
 Write-Host '== Move a manual installation to the service'
 # The data directory left behind now belongs to another account, as after a manual installation.
 $account = 'fastacme-test'
+$folders = 'state', 'clients', 'rows', 'alerts', 'management'
 $serviceAccount = '*S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320'
 $secret = ConvertTo-SecureString -AsPlainText -Force -String "T$([Guid]::NewGuid().ToString('N'))!a"
 New-LocalUser -Name $account -Password $secret -Description 'Collector installer test account' | Out-Null
 Remove-Item -LiteralPath (Join-Path $data 'logs') -Recurse -Force
 icacls $data /reset /q | Out-Null
-foreach ($folder in 'state', 'clients', 'rows', 'management') {
+foreach ($folder in $folders) {
     $path = Join-Path $data $folder
     icacls $path /grant:r "${account}:(OI)(CI)F" /q | Out-Null
 }
@@ -157,7 +161,7 @@ Check ($LASTEXITCODE -ne 0 -and "$output" -match 'Another account owns .*identit
 
 # Without access for administrators, taking ownership comes first.
 icacls $data /setowner $account /t /q | Out-Null
-foreach ($folder in 'state', 'clients', 'rows', 'management') {
+foreach ($folder in $folders) {
     $path = Join-Path $data $folder
     icacls $path /grant:r "${account}:(OI)(CI)F" /q | Out-Null
     icacls $path /remove:g '*S-1-5-32-544' '*S-1-5-18' $serviceAccount /q | Out-Null

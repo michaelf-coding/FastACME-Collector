@@ -139,6 +139,19 @@ By default, the host renews only when due. Adding `--force` can repeat installat
 
 See [host management](docs/management.md) for recovery and commands that require other reporter capabilities. FastACME 2.8.0 cannot change challenge profiles or install an externally signed certificate through Collector.
 
+## Email alerts
+
+Collector can email you when a certificate is due for renewal or has expired, a renewal fails or succeeds, a host stops reporting, and on other events. Each recipient chooses every alert separately and can receive it immediately or in a daily summary. Alerts are off by default.
+
+```sh
+./FastACME.Collector alerts smtp smtp.example.net 587 starttls --from "FastACME Collector <alerts@example.net>" --user alerts@example.net
+./FastACME.Collector alerts add ops@example.net
+./FastACME.Collector alerts confirm ops@example.net CODE
+./FastACME.Collector alerts on
+```
+
+See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
+
 ## Dashboard access and TLS
 
 By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. The username is `collector`. Save the password printed by `dashboard-key` when you create or rotate it.
@@ -169,6 +182,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | [Release notes](docs/release-notes/1.3.0.md) | Changes in Collector 1.3.0 and upgrade instructions |
 | [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, folder migration, key rotation, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
+| [Email alerts](docs/alerts.md) | Mail relay, recipients and the alerts they receive |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |
 | [Read-only API](docs/api.md) | Reader certificates and queries |
 | [Protocol](docs/protocol.md) | Wire format of protocol versions 1 and 2, with [test vectors](docs/protocol-vectors.json) |

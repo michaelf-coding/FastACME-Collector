@@ -9,4 +9,6 @@ License: Apache-2.0
  /usr/share/common-licenses/Apache-2.0.
  .
  The self-contained application includes the .NET runtime and ASP.NET Core,
- copyright .NET Foundation and contributors, under the MIT License.
+ copyright .NET Foundation and contributors, under the MIT License. It also
+ includes MailKit and MimeKit, copyright .NET Foundation and Contributors, under
+ the MIT License.

@@ -18,4 +18,7 @@
     <None Include="../../deploy/fastacme-collector-api.service" Link="deploy/fastacme-collector-api.service" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../deploy/90-fastacme-collector.conf" Link="deploy/90-fastacme-collector.conf" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="MailKit" Version="5.0.0" />
+  </ItemGroup>
 </Project>
