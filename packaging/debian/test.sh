@@ -75,8 +75,9 @@ check "read API not enabled" sh -c '! systemctl is-enabled --quiet fastacme-coll
 check "update requests watched" systemctl is-active --quiet fastacme-collector-update.path
 check "recovery enabled" systemctl is-enabled --quiet fastacme-collector-update-recovery.service
 check "update service not running" sh -c '! systemctl is-active --quiet fastacme-collector-update.service'
+# The program of the recovery service exists only after the first update, so it cannot be verified here.
 check "valid units" systemd-analyze verify fastacme-collector.service fastacme-collector-update.service \
-    fastacme-collector-update.path fastacme-collector-update-recovery.service
+    fastacme-collector-update.path
 first=$(port)
 check "status command" test -n "$first"
 check "alerts command" fastacme-collector alerts status

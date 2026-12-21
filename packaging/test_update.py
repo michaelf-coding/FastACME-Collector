@@ -220,6 +220,8 @@ def test():
     source = WORK / f"v{OLD}" / package(OLD)
     if WINDOWS:
         run(source, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+        # Setup sets this variable for new prompts, not for this process.
+        os.environ["FASTACME_COLLECTOR_DATA"] = str(DATA)
     else:
         run("apt-get", "install", "-y", "--no-install-recommends", source)
     installed(OLD, "at the start")

@@ -165,9 +165,12 @@ internal static class UpdateCommand
         IUpdateHost host = OperatingSystem.IsWindows() ? new WindowsHost(installation, data) : new DebianHost(installation, data);
         var updater = new SelfUpdater(installation, host, new GitHubReleases(), Console.WriteLine, TimeProvider.System,
             UpdateState.InstalledCollector);
+        // Undoing an interrupted update is a success for the service that does it.
+        bool recovery = File.Exists(installation.JournalFile);
         using var limit = new CancellationTokenSource(DownloadLimit);
         var result = await updater.RunAsync(new CollectorStore(data).UpdateRequested(), limit.Token);
-        return result == null || result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ? 0 : 1;
+        return result == null || result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ||
+            (recovery && result.Outcome == UpdateOutcome.Restored) ? 0 : 1;
     }
 
     private static async Task<int> StartCopy(PackageInstallation installation, bool wait)
