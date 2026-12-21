@@ -29,8 +29,9 @@ Actions require [password mode](certificates.md#dashboard-access-mode), so that 
 | Create a pairing key | Hosts | Nothing |
 | Set or clear a label | Host details | Nothing |
 | Revoke a host or withdraw an unused pairing key | Hosts, host details | Nothing |
+| Turn the [update check](deployment.md#update-check) on or off, or check now | Settings | Nothing |
 
-**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate and the state of remote renewal. It changes nothing.
+**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate, the state of remote renewal and the update check. Only the update check can be changed there.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/certificates-dark.png">

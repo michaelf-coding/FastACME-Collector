@@ -25,7 +25,7 @@ internal static class AlertCatalog
         new("host-revoked", "Hosts", "Host revoked", Delivery.Instant, false),
         new("reports-refused", "Hosts", "Reports refused", Delivery.Instant, true),
         new("collector-certificate", "Collector", "Collector certificate expiring", Delivery.Instant, false),
-        new("update-available", "Collector", "Collector update available", Delivery.Digest, false),
+        new("update-available", "Collector", "Update available", Delivery.Digest, false),
         new("delivery-failed", "Collector", "Alert email could not be delivered", Delivery.Instant, true),
     ];
 

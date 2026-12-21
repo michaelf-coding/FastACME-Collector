@@ -156,6 +156,10 @@ Collector can email you when a certificate is due for renewal or has expired, a 
 
 See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
 
+## Update check
+
+Once a day, Collector checks GitHub for newer releases of Collector and FastACME. The dashboard shows when the collector or one of its hosts runs an older version, and [email alerts](#email-alerts) can include it. The check is on by default, installs nothing and sends no information about your hosts. Run `update-check off` to turn it off. See [update check](docs/deployment.md#update-check).
+
 ## Dashboard access and TLS
 
 By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. The username is `collector`. Save the password printed by `dashboard-key` when you create or rotate it.
@@ -204,7 +208,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | Document | Contents |
 | --- | --- |
 | [Release notes](docs/release-notes/1.3.0.md) | Changes in Collector 1.3.0 and upgrade instructions |
-| [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, folder migration, key rotation, backups and recovery |
+| [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, update check, folder migration, key rotation, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
 | [Dashboard actions](docs/dashboard-actions.md) | Pairing, labels, revocation and renewal requests from the browser |
 | [Email alerts](docs/alerts.md) | Mail relay, recipients and the alerts they receive |

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using FastACME.Updates;
 
 namespace FastACME.Collector.Alerts;
 
@@ -15,16 +16,11 @@ internal sealed record AlertRuntime(MonitorState Monitor, PendingMail[] Outbox,
     public static AlertRuntime Empty => new(MonitorState.Empty, [], [], null, []);
 }
 
-internal interface IUpdateSource
-{
-    // The latest released version, or null when unknown. Implementations cache the answer.
-    Task<string?> LatestAsync(CancellationToken cancellationToken);
-}
-
-// Evaluates alert rules once a minute in serve and delivers the resulting email.
+// Evaluates alert rules once a minute in serve and delivers the resulting email. The updates function
+// returns the result of the daily update check, or null while the check is off.
 internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMailTransport transport,
     TimeProvider time, TimeSpan staleAfter, Func<CollectorCertificateView?> collectorCertificate,
-    Action<string> log, IUpdateSource? updates = null, string? currentVersion = null)
+    Action<string> log, Func<UpdateState?>? updates = null, string? currentVersion = null)
 {
     public const string RuntimeFile = "runtime.json";
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
@@ -83,17 +79,8 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
             return;
         }
 
-        string? latest = null;
-        if (settings.UpdateCheck && updates != null)
-        {
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            limit.CancelAfter(TimeSpan.FromSeconds(15));
-            try { latest = await updates.LatestAsync(limit.Token); }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
-        }
-
         var (events, monitor) = AlertMonitor.Evaluate(runtime.Monitor, store.ClientViews(), now, staleAfter,
-            settings.DueDays, collectorCertificate(), RefusalCounts(now), latest, currentVersion);
+            settings.DueDays, collectorCertificate(), RefusalCounts(now), updates?.Invoke(), currentVersion);
         runtime = Route(runtime with { Monitor = monitor }, settings, events, now);
         runtime = CollectDigest(runtime, settings, now);
         runtime = await DeliverAsync(runtime, settings, now, cancellationToken);
@@ -116,7 +103,8 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     }
 
     // Sends each event to every confirmed recipient that chose it, as an instant email or into the
-    // daily summary. Host filters apply to alerts about a host.
+    // daily summary. A security release does not wait for the summary. Host filters apply to alerts
+    // about a host.
     internal static AlertRuntime Route(AlertRuntime runtime, AlertSettings settings,
         IReadOnlyList<AlertEvent> events, DateTimeOffset now)
     {
@@ -133,7 +121,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
                     continue;
                 if (item.ClientId != null && recipient.Hosts != null && !recipient.Hosts.Contains(item.ClientId))
                     continue;
-                if (delivery == Delivery.Instant)
+                if (delivery == Delivery.Instant || item.Security)
                     instant.Add(item);
                 else
                 {

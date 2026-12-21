@@ -25,7 +25,7 @@ Run `./FastACME.Collector alerts events` to list the names used on the command l
 | | `host-revoked` | A paired host is revoked. | Immediate |
 | | `reports-refused` | The collector refuses 3 or more requests from a known host within an hour. At most one email per host per day. | Immediate |
 | Collector | `collector-certificate` | The dashboard and API certificate has 30 or 7 days left. | Immediate |
-| | `update-available` | A newer Collector release is published. Requires the [update check](#update-check). | Daily summary |
+| | `update-available` | The [update check](deployment.md#update-check) finds a newer Collector release, or a FastACME release that is newer than the version on at least one paired host. One email per release. | Daily summary, security releases immediately |
 | | `delivery-failed` | Mail for another recipient was dropped after 24 hours of failed attempts. | Immediate |
 
 `failures` selects every alert that reports a problem: `certificate-expired`, `renewal-failed`, `command-failed`, `host-stale`, `reports-refused` and `delivery-failed`. `all` selects every alert.
@@ -89,7 +89,6 @@ A new recipient receives the defaults from the table above. Change them when add
 | `--digest-hour H` | Local hour of the collector at which the daily summary is sent. Default 8. |
 | `--dashboard-url URL` | HTTPS address of the dashboard to link from each email, or `none`. |
 | `--hide-websites on` | Sends host names and counts only, without website names or details. Use it when mail leaves your organization. |
-| `--update-check on` | Turns on the [update check](#update-check). |
 
 The stale threshold is the `--stale-after HOURS` option of `serve`, shared with the dashboard.
 
@@ -98,10 +97,6 @@ Alerts found in the same evaluation are combined into one email per recipient. A
 `alerts status` shows the relay, the rules, each recipient, the time of the last successful delivery, the last error and the mail waiting to be sent.
 
 Emails never contain keys, passphrases, pairing keys, signed commands or the relay password. They contain website names, host labels, client IDs, expiry dates and, for failed commands, the reason that the host reported.
-
-## Update check
-
-With `--update-check on`, `serve` asks the GitHub releases API once a day for the latest Collector release and sends `update-available` when a newer version is published. This is the only outbound request Collector makes besides mail. It sends no information about the collector except the version in the `User-Agent` header. The check is off by default.
 
 ## Files and services
 
