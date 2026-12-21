@@ -27,11 +27,22 @@ If you already run Collector, [back up and migrate your data](#upgrade-an-existi
 
 These examples target Collector 1.3.0 from the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases).
 
+### Install with a package
+
+From Collector 1.4.0, each release includes a Windows installer and a Debian package. Download one of them and `SHA256SUMS.txt` from the same release and [verify both files](docs/deployment.md#verify-a-release) first.
+
+- **Windows.** Run `FastACME-Collector.v1.4.0.win-x64-setup.exe`. Setup creates the collector keys, registers the **FastACME Collector** service and starts it. Use the tray icon to open the dashboard, create a pairing key or show the status with the certificate fingerprint. See the [Windows installer](docs/deployment.md#windows-installer) guide.
+- **Debian and Ubuntu.** Run `sudo apt install ./fastacme-collector_1.4.0_amd64.deb`. The package creates the service account and the collector keys, then enables and starts `fastacme-collector.service`. Run commands with `sudo fastacme-collector`, for example `sudo fastacme-collector status` and `sudo fastacme-collector key`. See the [Debian package](docs/deployment.md#debian-package) guide.
+
+The service starts with the system. Continue with [pairing a reporter](#pair-a-reporter). In the commands of this guide, replace `./FastACME.Collector` with `sudo fastacme-collector` for the package, or with `FastACME.Collector.exe` in the command prompt from the Windows tray icon.
+
+### Install from an archive
+
 Download the Windows x64 ZIP or Linux x64 tarball and `SHA256SUMS.txt` from the same release. [Verify both files against the release tag](docs/deployment.md#verify-a-release) and check the archive's SHA-256 digest before extracting it into a new directory.
 
 Both archives include .NET and ASP.NET Core 10.0.16. On minimal Linux installations, [check the native libraries](docs/deployment.md#linux-prerequisites) before starting Collector. The Linux archive includes [systemd units](docs/deployment.md#debian-and-ubuntu) for the collector and optional read API in `deploy/` beside the executable.
 
-Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data.
+Use a dedicated, unprivileged account. Collector keeps its data under `FastACME-Collector` in the account's local application data directory. To use a different location, pass the same `--data PATH` to every command that uses the collector's data, or set the `FASTACME_COLLECTOR_DATA` environment variable.
 
 ### Start a new collector
 
@@ -169,7 +180,7 @@ In password mode you can let signed-in users make changes from the browser. Acti
   <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="docs/screenshots/certificates.png">
 </picture>
 
-The certificate table gains an Actions column, and the dashboard adds pages for hosts and settings. Signed-in users can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal also asks for the management passphrase each time, and the supplied systemd unit must [let the service read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
+The certificate table gains an Actions column, and the dashboard adds pages for hosts and settings. Signed-in users can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
@@ -193,7 +204,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | Document | Contents |
 | --- | --- |
 | [Release notes](docs/release-notes/1.3.0.md) | Changes in Collector 1.3.0 and upgrade instructions |
-| [Deployment](docs/deployment.md) | Windows and Linux installation, large reports, logs, folder migration, key rotation, backups and recovery |
+| [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, folder migration, key rotation, backups and recovery |
 | [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
 | [Dashboard actions](docs/dashboard-actions.md) | Pairing, labels, revocation and renewal requests from the browser |
 | [Email alerts](docs/alerts.md) | Mail relay, recipients and the alerts they receive |
@@ -213,7 +224,9 @@ dotnet run --project tests/FastACME.Collector.Tests -c Release
 
 The tests use temporary state, generated keys and loopback sockets. Each section reports its result and the run continues after a failed check. Add `-- --filter TEXT` to run the sections whose name contains `TEXT`, or `-- --fuzz N` to change the number of fuzzing iterations from 2,000. The [global.json](global.json) file selects a .NET 10 SDK. To publish a self-contained build, see [deployment](docs/deployment.md).
 
-The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the project version. The publishing job uses the `release` environment and waits for any required approvals. It leaves a stable release as a draft until its [update manifest](docs/update-manifest.md#publish-a-release) is signed.
+The scripts in [packaging](packaging) build the [Debian package](packaging/debian/build.sh) from a published `linux-x64` directory and the [Windows installer](packaging/windows/build.ps1) from a published `win-x64` directory. The installer requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) on Windows. The test script beside each build script installs, upgrades and removes the result on a disposable machine.
+
+The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the version in [Directory.Build.props](src/Directory.Build.props). It installs and removes both packages before the publishing job, which uses the `release` environment and waits for any required approvals. It leaves a stable release as a draft until its [update manifest](docs/update-manifest.md#publish-a-release) is signed.
 
 ## License
 

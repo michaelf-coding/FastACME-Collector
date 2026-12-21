@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+units="fastacme-collector.service fastacme-collector-api.service"
+
+if [ "$1" = remove ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+    fi
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper mask $units >/dev/null || true
+    fi
+fi
+
+if [ "$1" = purge ]; then
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper purge $units >/dev/null || true
+        deb-systemd-helper unmask $units >/dev/null || true
+    fi
+    # Removes the reporting identity, pairings and TLS identity. The account and the
+    # reader certificates in /etc/fastacme-collector are kept.
+    rm -rf /var/lib/fastacme-collector
+fi

@@ -1,0 +1,18 @@
+Package: fastacme-collector
+Version: @VERSION@
+Architecture: amd64
+Maintainer: FastACME Collector maintainers <michaelf-coding@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: adduser, libc6, libgcc-s1, libstdc++6, libssl3t64 | libssl3, libicu80 | libicu79 | libicu78 | libicu77 | libicu76 | libicu75 | libicu74 | libicu73 | libicu72 | libicu71 | libicu70
+Recommends: systemd
+Section: admin
+Priority: optional
+Homepage: https://github.com/michaelf-coding/FastACME-Collector
+Description: Certificate expiry dashboard for FastACME hosts
+ FastACME Collector receives signed, encrypted certificate inventories from
+ paired FastACME hosts over UDP and lists them on a local HTTPS dashboard.
+ .
+ The package installs the collector in /opt/fastacme-collector, keeps its
+ data in /var/lib/fastacme-collector and runs it as the systemd service
+ fastacme-collector under a dedicated account. The fastacme-collector
+ command runs administrative commands against the service data.
