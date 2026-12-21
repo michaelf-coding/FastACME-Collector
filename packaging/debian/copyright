@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: FastACME Collector
+Source: https://github.com/michaelf-coding/FastACME-Collector
+
+Files: *
+Copyright: FastACME Collector contributors
+License: Apache-2.0
+ On Debian systems, the full text of the Apache License, Version 2.0 is in
+ /usr/share/common-licenses/Apache-2.0.
+ .
+ The self-contained application includes the .NET runtime and ASP.NET Core,
+ copyright .NET Foundation and contributors, under the MIT License. It also
+ includes MailKit and MimeKit, copyright .NET Foundation and Contributors, under
+ the MIT License.

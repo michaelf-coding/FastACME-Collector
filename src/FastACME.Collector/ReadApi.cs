@@ -20,6 +20,7 @@ internal static class ReadApi
         await using var app = Create(endpoint, serverCertificate, readersDirectory, getRows, source);
         await app.StartAsync(cancellationToken);
         Console.WriteLine($"Read API at https://{endpoint}/api/v1/certificates");
+        WindowsService.Started();
         await app.WaitForShutdownAsync(cancellationToken);
     }
 

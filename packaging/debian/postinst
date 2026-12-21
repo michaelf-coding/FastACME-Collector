@@ -1,0 +1,55 @@
+#!/bin/sh
+set -e
+
+account=fastacme-collector
+data=/var/lib/fastacme-collector
+collector=/opt/fastacme-collector/FastACME.Collector
+unit=fastacme-collector.service
+api=fastacme-collector-api.service
+
+if [ "$1" = configure ]; then
+    if ! getent passwd "$account" >/dev/null; then
+        adduser --system --group --quiet --home "$data" --no-create-home \
+            --shell /usr/sbin/nologin "$account"
+    fi
+    install -d -m 0700 -o "$account" -g "$account" "$data"
+
+    created=no
+    if [ ! -e "$data/state/identity.json" ]; then
+        runuser -u "$account" -- "$collector" init --data "$data" >/dev/null
+        created=yes
+    fi
+
+    deb-systemd-helper unmask "$unit" >/dev/null || true
+    deb-systemd-helper unmask "$api" >/dev/null || true
+    # A new installation enables the collector. An upgrade keeps the administrator's choice.
+    if deb-systemd-helper --quiet was-enabled "$unit"; then
+        deb-systemd-helper enable "$unit" >/dev/null || true
+    else
+        deb-systemd-helper update-state "$unit" >/dev/null || true
+    fi
+    # The optional read API stays disabled until a reader is authorized.
+    deb-systemd-helper update-state "$api" >/dev/null || true
+
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -n "$2" ]; then
+            deb-systemd-invoke restart "$unit" "$api" >/dev/null || true
+        else
+            deb-systemd-invoke start "$unit" >/dev/null || true
+        fi
+    fi
+
+    if [ -e /etc/systemd/system/$unit ]; then
+        echo "fastacme-collector: /etc/systemd/system/$unit overrides the packaged unit." >&2
+        echo "fastacme-collector: Move local settings to a drop-in and remove that file." >&2
+    fi
+    if [ "$created" = yes ]; then
+        port=$(runuser -u "$account" -- "$collector" status --data "$data" | sed -n 's/^UDP port: //p')
+        echo "FastACME Collector is installed."
+        echo "  Dashboard:     https://127.0.0.1:9443/"
+        echo "  Reports:       UDP port $port"
+        echo "  Fingerprint:   sudo fastacme-collector status"
+        echo "  Pair a host:   sudo fastacme-collector key"
+    fi
+fi

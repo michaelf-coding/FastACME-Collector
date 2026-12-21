@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Notification area icon for the Windows service. It calls Windows directly and needs no desktop framework. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <AssemblyTitle>FastACME Collector</AssemblyTitle>
+    <Product>FastACME Collector</Product>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>../../packaging/windows/collector.ico</ApplicationIcon>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../packaging/windows/collector.ico" Link="collector.ico" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../packaging/windows/collector-stopped.ico" Link="collector-stopped.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -55,7 +55,7 @@ The sections below describe the same settings on the command line.
 
 ## Configure the relay
 
-Run alert commands as the collector account with the same `--data PATH` as `serve`. On Linux with the supplied units, prefix each command with `sudo -u fastacme-collector` and add `--data /var/lib/fastacme-collector`.
+Run alert commands as the collector account with the same `--data PATH` as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector alerts ...`. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`. On Linux with manually installed units, prefix each command with `sudo -u fastacme-collector` and add `--data /var/lib/fastacme-collector`.
 
 ```sh
 ./FastACME.Collector alerts smtp smtp.example.net 587 starttls --from "FastACME Collector <alerts@example.net>" --user alerts@example.net

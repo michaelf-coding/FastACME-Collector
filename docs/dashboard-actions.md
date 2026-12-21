@@ -6,7 +6,7 @@ Dashboard actions are not part of Collector 1.3.0. Use a later release or [build
 
 ## Turn actions on
 
-Actions require [password mode](certificates.md#dashboard-access-mode), so that every request belongs to a sign-in. Run these commands under the collector account with the same `--data` directory as `serve`. Skip `dashboard-key` if you already have a password, because it replaces the current one.
+Actions require [password mode](certificates.md#dashboard-access-mode), so that every request belongs to a sign-in. Run these commands under the collector account with the same `--data` directory as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector` as the command. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`. Skip `dashboard-key` if you already have a password, because it replaces the current one.
 
 ```sh
 ./FastACME.Collector dashboard-key
@@ -100,7 +100,9 @@ Open **Settings** and follow the link in the **Email alerts** card. The page set
 
 Queuing a renewal from the dashboard needs the encrypted management key file. A `serve` process that runs in the foreground or from a [Windows task](deployment.md#windows) under the collector account can read it.
 
-The supplied systemd unit hides the `management` folder from the service. With the unit unchanged, the dashboard offers every action except renewals, and Settings reports the management key as not available. To allow renewals, clear the hidden path with a drop-in:
+### Linux service
+
+The systemd unit from the archive and the [Debian package](deployment.md#debian-package) hides the `management` folder from the service. With the unit unchanged, the dashboard offers every action except renewals, and Settings reports the management key as not available. To allow renewals, clear the hidden path with a drop-in:
 
 ```sh
 sudo systemctl edit fastacme-collector.service
@@ -115,7 +117,21 @@ InaccessiblePaths=
 sudo systemctl restart fastacme-collector.service
 ```
 
-At startup the log states that dashboard actions are on and whether the process can read the key. The key file stays encrypted with the passphrase. Leave the unit unchanged if you prefer to sign on the command line only.
+### Windows service
+
+The service from the [Windows installer](deployment.md#windows-installer) has no access to the `management` folder either. To allow renewals, run these commands in the collector command prompt from the tray icon:
+
+```bat
+icacls "C:\ProgramData\FastACME-Collector\management" /grant "NT SERVICE\FastACMECollector:(OI)(CI)RX"
+net stop FastACMECollector
+net start FastACMECollector
+```
+
+Later upgrades keep this access. To withdraw it, run `icacls` with `/remove "NT SERVICE\FastACMECollector"` instead of the `/grant` option and restart the service.
+
+### After the change
+
+At startup the log states that dashboard actions are on and whether the process can read the key. The key file stays encrypted with the passphrase. Keep the folder hidden if you prefer to sign on the command line only.
 
 If you [sign on a separate machine](management.md#sign-commands-on-another-machine), the private key is not on the collector and the dashboard cannot queue renewals.
 
