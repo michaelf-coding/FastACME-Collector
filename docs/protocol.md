@@ -107,7 +107,7 @@ The collector answers an accepted version 1 report with one 18-byte datagram: `o
 
 ### Version 1 status
 
-Collector 1.3.0 can send a status datagram with a [refusal reason](#reason-codes). It also sends one before the acknowledgement of an accepted report that used the previous [reporting key](#reporting-key-rotation).
+Collector 1.3.0 and later can send a status datagram with a [refusal reason](#reason-codes). It also sends one before the acknowledgement of an accepted report that used the previous [reporting key](#reporting-key-rotation).
 
 ```
 status datagram = AES-128-GCM(key, nonce, plaintext = status body, aad = header)
@@ -184,7 +184,7 @@ A row of either version can describe the latest renewal attempt the host made fo
 | `status` | `succeeded` or `failed`. |
 | `failures` | Consecutive failed attempts that end with the latest one: 0 for `succeeded`, 1 through 10,000 for `failed`. |
 
-The property is optional and carries no error text, so it never exposes host details beyond the result. Later collectors use it for [email alerts](alerts.md) about failed scheduled renewals. Collector 1.3.0 ignores it under the extension rule. Earlier collectors drop a version 1 report that carries it without an answer, so a reporter that receives no answer to a version 1 report with `lastRenewal` sends the report again without it and leaves it out for 7 days if that report is acknowledged.
+The property is optional and carries no error text, so it never exposes host details beyond the result. Collector 1.4.0 uses it for [email alerts](alerts.md) about failed scheduled renewals. Collector 1.3.0 ignores it under the extension rule. Earlier collectors drop a version 1 report that carries it without an answer, so a reporter that receives no answer to a version 1 report with `lastRenewal` sends the report again without it and leaves it out for 7 days if that report is acknowledged.
 
 ### Reply
 
