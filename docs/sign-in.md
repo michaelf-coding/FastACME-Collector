@@ -7,7 +7,7 @@ In [password mode](certificates.md#dashboard-access-mode) people sign in to the 
   <img alt="The sign-in page with fields for the username and password, a Sign in button and a Sign in with a passkey button." src="screenshots/sign-in.png">
 </picture>
 
-Accounts are not part of Collector 1.3.0, which has a single password and HTTP Basic authentication. Use a later release or [build from source](deployment.md#build-from-source). [Coming from Collector 1.3.0](#coming-from-collector-130) describes the change.
+Accounts are available from Collector 1.4.0. Earlier versions have a single password and HTTP Basic authentication. [Coming from Collector 1.3.0](#coming-from-collector-130) describes the change.
 
 ## Set up the first administrator
 

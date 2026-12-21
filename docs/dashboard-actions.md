@@ -2,7 +2,7 @@
 
 By default the dashboard only displays certificates. With dashboard actions on, [administrators](sign-in.md#users-and-roles) can also pair, label and revoke hosts and queue or cancel renewal and update requests from the browser. [Email alerts](alerts.md#set-up-alerts-in-the-dashboard) and [users](sign-in.md#users-and-roles) are managed in Settings and do not need this option. Everything else stays on the command line.
 
-Dashboard actions are not part of Collector 1.3.0. Use a later release or [build from source](deployment.md#build-from-source).
+Dashboard actions are available from Collector 1.4.0.
 
 ## Turn actions on
 
@@ -44,7 +44,7 @@ The Hosts and Host details pages are also available to viewers and while actions
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/settings-dark.png">
-  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate, remote renewal and email alerts." src="screenshots/settings.png">
+  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate, remote actions, updates and email alerts." src="screenshots/settings.png">
 </picture>
 
 On narrow screens, each table row becomes a card with the same actions.
@@ -57,7 +57,7 @@ These stay on the command line: the dashboard access mode and address, the TLS c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/hosts-dark.png">
-  <img alt="The Hosts page with six paired hosts and one pairing key that waits for its first report. Four hosts allow remote renewal and two only report." src="screenshots/hosts.png">
+  <img alt="The Hosts page with six paired hosts and one pairing key that waits for its first report. Three hosts allow renewals and updates, one allows renewals and two only report. Two hosts run an older FastACME version." src="screenshots/hosts.png">
 </picture>
 
 **Pair a host** creates a single-use pairing key that expires after 15 minutes. The key is shown once. Run `wacs --collector setup` on the host and enter the collector's IP address, the UDP port and the key.
