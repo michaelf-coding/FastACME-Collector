@@ -11,6 +11,7 @@ installs a certificate authority and deletes the collector data at the end, so r
 disposable machine such as a CI runner.
 """
 import base64
+import contextlib
 import http.server
 import json
 import os
@@ -82,18 +83,30 @@ def package(version):
     return f"FastACME-Collector.v{version}.win-x64-setup.exe" if WINDOWS else f"fastacme-collector_{version}_amd64.deb"
 
 
-def build():
+def create_key(*sources):
+    """Creates a release key in an empty work folder and adds it to copies of UpdateManifest.cs."""
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
     run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", KEY)
     public = WORK / "release.der"
     run("openssl", "pkey", "-in", KEY, "-pubout", "-outform", "DER", "-out", public)
-    source = ROOT / "src" / "FastACME.Collector" / "Updates" / "UpdateManifest.cs"
-    text, changed = re.subn(r'(ReleaseKeys =\s*\[\s*")[^"]+', lambda match: match[1] + base64.b64encode(public.read_bytes()).decode(),
-                            source.read_text(encoding="utf-8"), count=1)
-    check(changed == 1, "the test builds trust the temporary key")
+    encoded = base64.b64encode(public.read_bytes()).decode()
+    for source in sources:
+        change(source, r'(?<=ReleaseKeys =)(\s*\[\s*")[^"]+', lambda match: match[1] + encoded)
+
+
+def change(source, pattern, replacement):
+    text, changed = re.subn(pattern, replacement, source.read_text(encoding="utf-8"), count=1)
+    check(changed == 1, f"changed {source.name} for the test")
     source.write_text(text, encoding="utf-8")
 
+
+def sign(manifest):
+    run("openssl", "dgst", "-sha256", "-sign", KEY, "-out", f"{manifest}.sig", manifest)
+
+
+def build():
+    create_key(ROOT / "src" / "FastACME.Collector" / "Updates" / "UpdateManifest.cs")
     policy = WORK / "policy.json"
     policy.write_text(json.dumps({"security": False, "oneClick": True, "rollbackSafe": True, "minUpdateFrom": "1.3.0", "requires": {}}))
     runtime = "win-x64" if WINDOWS else "linux-x64"
@@ -112,13 +125,12 @@ def build():
         for name in (f"FastACME-Collector.v{version}.linux-x64.tar.gz", f"FastACME-Collector.v{version}.win-x64.zip"):
             (release / name).write_bytes(b"test")
         run(sys.executable, ROOT / ".github" / "scripts" / "update_manifest.py", "fastacme-collector", version, release, policy)
-        manifest = release / "update-manifest.json"
-        run("openssl", "dgst", "-sha256", "-sign", KEY, "-out", f"{manifest}.sig", manifest)
+        sign(release / "update-manifest.json")
     print("Built " + ", ".join(package(version) for version in (OLD, NEW, BROKEN)))
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
-    """Serves the release files of the collector under the addresses of github.com."""
+    """Serves the release files of one product under the addresses of github.com."""
     latest = OLD
     releases = "/michaelf-coding/FastACME-Collector/releases/"
 
@@ -291,12 +303,9 @@ def remove():
         check(not PROGRAM.exists() and not HOME.exists() and not DATA.exists(), "every file is removed")
 
 
-def main():
-    if PROGRAM.exists() or DATA.exists():
-        raise SystemExit("A collector is already installed on this machine.")
-    if not (WORK / f"v{BROKEN}" / "update-manifest.json.sig").is_file():
-        raise SystemExit("Run the build command first.")
-    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+@contextlib.contextmanager
+def stand_in():
+    """Answers for github.com on this machine with a certificate that the machine trusts."""
     run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
         "-subj", "/CN=github.com", "-addext", "subjectAltName=DNS:github.com", "-keyout", CERTIFICATE_KEY, "-out", CERTIFICATE)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -309,17 +318,28 @@ def main():
         trust(True)
         with open(HOSTS, "ab") as stream:
             stream.write(f"\n{ADDRESS} github.com\n".encode())
-        test()
-        print("== Remove")
-        remove()
-    except BaseException as error:
-        print(f"FAIL {error}", flush=True)
-        show_logs()
-        raise
+        yield
     finally:
         with open(HOSTS, "wb") as stream:
             stream.write(hosts)
         trust(False)
+
+
+def main():
+    if PROGRAM.exists() or DATA.exists():
+        raise SystemExit("A collector is already installed on this machine.")
+    if not (WORK / f"v{BROKEN}" / "update-manifest.json.sig").is_file():
+        raise SystemExit("Run the build command first.")
+    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+    with stand_in():
+        try:
+            test()
+            print("== Remove")
+            remove()
+        except BaseException as error:
+            print(f"FAIL {error}", flush=True)
+            show_logs()
+            raise
     print("All checks passed.")
 
 

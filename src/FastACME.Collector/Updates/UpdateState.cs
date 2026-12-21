@@ -11,12 +11,22 @@ internal sealed record AvailableUpdate(string Product, Version Version, bool Sec
     public string Notes => $"{UpdateManifest.Releases(Product)}/tag/v{Version}";
 }
 
+// How installed copies may update to a release. Requires is the oldest version of the other product
+// that works with it.
+internal sealed record ReleaseRules(bool OneClick, bool RollbackSafe, string MinUpdateFrom, string? Requires = null);
+
 // What the checks found for one product. The versions never decrease, so an old manifest cannot
-// hide a newer release.
-internal sealed record ProductState(DateTimeOffset? CheckedAt = null, string? Latest = null, string? LatestSecurity = null)
+// hide a newer release. Rules belong to the latest version.
+internal sealed record ProductState(DateTimeOffset? CheckedAt = null, string? Latest = null, string? LatestSecurity = null,
+    ReleaseRules? Rules = null)
 {
-    public ProductState With(UpdateManifest manifest, DateTimeOffset now) => new(now, Highest(Latest, manifest.Version),
-        manifest.Security ? Highest(LatestSecurity, manifest.Version) : LatestSecurity);
+    public ProductState With(UpdateManifest manifest, DateTimeOffset now)
+    {
+        string latest = Highest(Latest, manifest.Version);
+        return new(now, latest, manifest.Security ? Highest(LatestSecurity, manifest.Version) : LatestSecurity,
+            latest != manifest.Version.ToString() ? Rules : new(manifest.OneClick, manifest.RollbackSafe,
+                manifest.MinUpdateFrom.ToString(), manifest.Requires.FirstOrDefault(entry => entry.Key != manifest.Product).Value?.ToString()));
+    }
 
     private static string Highest(string? known, Version version) =>
         (UpdateManifest.TryParseVersion(known, out var parsed) && parsed > version ? parsed : version).ToString();

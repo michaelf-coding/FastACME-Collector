@@ -156,6 +156,7 @@ internal static class UpdateCheckTests
             page = await Get(path);
             Check(page.Contains("Collector 1.4.0 is available.") && Count(page, "<a class=\"update\"") == 1, "updates on " + path);
         }
+        Check(page.Contains(".update{") && !page.Contains("{{{"), "styles of the pages");
         page = await Get("/settings");
         Check(page.Contains("1 host on an older version") && page.Contains("value=off>Turn off") && page.Contains("1.3.0"),
             "settings section");
@@ -194,10 +195,11 @@ internal static class UpdateCheckTests
     }
 
     internal static UpdateManifest Manifest(string product, string version, bool security = false,
-        IReadOnlyList<UpdateFile>? files = null, bool oneClick = true, bool rollbackSafe = true, string from = "1.0.0") => new()
+        IReadOnlyList<UpdateFile>? files = null, bool oneClick = true, bool rollbackSafe = true, string from = "1.0.0",
+        IReadOnlyDictionary<string, Version>? requires = null) => new()
     {
         Product = product, Version = Version.Parse(version), Published = DateTimeOffset.UnixEpoch, Notes = "", Security = security,
-        OneClick = oneClick, RollbackSafe = rollbackSafe, MinUpdateFrom = Version.Parse(from), Requires = new Dictionary<string, Version>(),
+        OneClick = oneClick, RollbackSafe = rollbackSafe, MinUpdateFrom = Version.Parse(from), Requires = requires ?? new Dictionary<string, Version>(),
         Files = files ?? [], Sha256 = ""
     };
 

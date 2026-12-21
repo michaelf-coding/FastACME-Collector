@@ -161,21 +161,23 @@ internal static class AlertMonitor
                 string? previousStatus = known ? before!.Commands[sequence] : null;
                 commands[sequence] = command.Status;
                 string action = ActionName(command.Action);
+                bool program = Protocol.ChangesProgram(command.Action);
+                string subject = program ? "" : $" for renewal {command.RenewalId}";
                 if (!known && !baseline)
                     events.Add(new("command-queued", view.Id, $"{action} requested for {host}",
                         $"{action} requested for {host}",
-                        $"Command {sequence} ({action.ToLowerInvariant()} of renewal {command.RenewalId}) was queued " +
+                        $"Command {sequence} ({action.ToLowerInvariant()}{(program ? "" : $" of renewal {command.RenewalId}")}) was queued " +
                         $"at {Time(command.IssuedAt)}. The host receives it on its next poll.", now));
                 if (baseline || command.Status == previousStatus || command.Status is null or "cancelled")
                     continue;
                 if (command.Status == "applied")
                     events.Add(new("command-applied", view.Id, $"{action} succeeded on {host}",
                         $"{action} succeeded on {host}",
-                        $"Command {sequence} for renewal {command.RenewalId} was applied by {host}.", now));
+                        $"Command {sequence}{subject} was applied by {host}.", now));
                 else
                     events.Add(new("command-failed", view.Id, $"{action} {command.Status} on {host}",
                         $"{action} {command.Status} on {host}",
-                        $"Command {sequence} for renewal {command.RenewalId} ended as {command.Status}" +
+                        $"Command {sequence}{subject} ended as {command.Status}" +
                         (command.Reason != null ? $" with reason {Protocol.Printable(command.Reason)}" : "") +
                         (command.Message != null ? $": {Protocol.Printable(command.Message)}" : "") + ".", now));
             }
@@ -269,6 +271,8 @@ internal static class AlertMonitor
         "setChallengeProfile" => "Challenge profile change",
         "requestCsr" => "Signing request",
         "installCertificate" => "Certificate installation",
+        "update" => "FastACME update",
+        "rollback" => "FastACME rollback",
         _ => "Command"
     };
 

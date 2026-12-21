@@ -29,7 +29,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
 
     private enum Route
     {
-        Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel, Updates, Update,
+        Certificates, Hosts, Host, Settings, Renew, HostUpdates, Rollback, Revoke, Pair, Label, Cancel, Updates, Update,
         SignIn, Code, Recovery, PasskeyOptions, PasskeySignIn, SignOut, Confirm, ConfirmPasskeyOptions, ConfirmPasskey,
         Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
         // The profile and user pages, handled by People.
@@ -51,6 +51,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/hosts"] = new(Route.Hosts, Audience.Everyone),
         ["/host"] = new(Route.Host, Audience.Everyone),
         ["/renew"] = new(Route.Renew, Audience.Actions, Post: true),
+        ["/update"] = new(Route.HostUpdates, Audience.Actions, Post: true),
+        ["/rollback"] = new(Route.Rollback, Audience.Actions, Post: true),
         ["/revoke"] = new(Route.Revoke, Audience.Actions, Post: true),
         ["/pair"] = new(Route.Pair, Audience.Actions, Post: true),
         ["/label"] = new(Route.Label, Audience.Actions, Get: false, Post: true),
@@ -120,6 +122,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     private static readonly Dictionary<string, string> Confirmations = new()
     {
         ["queued"] = "Renewal request queued. The host receives it with its next poll.",
+        ["update-queued"] = "Update request queued. Each host receives it with its next poll and reports the result after the update.",
+        ["rollback-queued"] = "Request queued. The host receives it with its next poll and reports the result afterwards.",
         ["cancelled"] = "Request cancelled.",
         ["sent"] = "Request cancelled. It was already sent, so the host may still run it.",
         ["closed"] = "The request was already closed.",
@@ -254,7 +258,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         if (page.Audience == Audience.Actions && !store.ActionsMode)
         {
             await Write(context, DashboardPages.Problem(view, "Dashboard actions are off",
-                "Turn them on with the dashboard-actions command to pair, label and revoke hosts and to queue renewals."),
+                "Turn them on with the dashboard-actions command to pair, label and revoke hosts and to queue renewals and updates."),
                 StatusCodes.Status404NotFound);
             return;
         }
@@ -272,7 +276,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         view = view with { Notices = notices };
 
         var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status),
-            page.Route is Route.AlertAdd or Route.AlertRecipient or Route.MyAlerts ? MaxChoiceBytes : MaxFormBytes) : null;
+            page.Route is Route.AlertAdd or Route.AlertRecipient or Route.MyAlerts or Route.HostUpdates ? MaxChoiceBytes : MaxFormBytes) : null;
         if (post && form == null)
             return;
         switch (page.Route)
@@ -281,7 +285,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 await Confirm(page.Route, context, view, visitor, form);
                 return;
             // These pages change nothing that protects the account, or ask for the management passphrase instead.
-            case Route.Certificates or Route.Hosts or Route.Host or Route.Settings or Route.Renew or Route.Profile
+            case Route.Certificates or Route.Hosts or Route.Host or Route.Settings or Route.Renew or Route.HostUpdates
+                or Route.Rollback or Route.Profile
                 or Route.Users or Route.EndSessions or Route.ConfirmEmail or Route.EmailCode or Route.MyAlerts:
             case Route.Updates when form!.GetValueOrDefault("action") == "check":
             case Route.Update when form == null:
@@ -345,6 +350,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 return Write(context, DashboardPages.Hosts(view, [.. store.Hosts().OrderBy(host => !host.Paired)
                     .ThenBy(host => host.Label == null).ThenBy(host => host.Label, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(host => host.Id, StringComparer.Ordinal).Select(host => new HostEntry(host, OpenRequests(host)))]));
+            case Route.HostUpdates:
+                return Write(context, DashboardPages.HostUpdates(view, HostUpdates(query["client"]), 48, From(query["from"])));
             case Route.Settings:
                 return Write(context, DashboardPages.Settings(view, Settings(context.Request)));
             case Route.Pair:
@@ -359,7 +366,10 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         switch (route)
         {
             case Route.Host:
-                return Write(context, DashboardPages.Host(view, host, Entries([host]), store.Commands(host.Id)));
+                return Write(context, HostPage(view, host));
+            case Route.Rollback:
+                return Write(context, DashboardPages.Rollback(view, host,
+                    CollectorStore.RollbackTarget(host, store.Updates(), store.Commands(host.Id)), KeyProblem(KeyState()), 48));
             case Route.Revoke:
                 return Write(context, DashboardPages.Revoke(view, host, OpenRequests(host)));
             default:
@@ -404,6 +414,12 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return;
         }
 
+        if (route == Route.HostUpdates)
+        {
+            await UpdateHosts(context, view, form, by);
+            return;
+        }
+
         if (Host(form.GetValueOrDefault("client")) is not { } host)
         {
             await Missing(context, view);
@@ -418,9 +434,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 string? label = form.GetValueOrDefault("label")?.Trim() is { Length: > 0 } text ? text : null;
                 if (label != null && !Protocol.IsValid(label, CollectorStore.MaxLabel))
                 {
-                    await Write(context, DashboardPages.Host(view, host, Entries([host]), store.Commands(id),
-                        $"Use a label of at most {CollectorStore.MaxLabel} printable characters.", label),
-                        StatusCodes.Status400BadRequest);
+                    await Write(context, HostPage(view, host, $"Use a label of at most {CollectorStore.MaxLabel} printable characters.",
+                        label), StatusCodes.Status400BadRequest);
                     return;
                 }
                 store.SetLabel(id, label);
@@ -453,6 +468,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 Redirect(context, back + "done=" + (!cancelled ? "closed" : delivered ? "sent" : "cancelled"));
                 return;
             }
+            case Route.Rollback:
+                await Rollback(context, view, host, form, by);
+                return;
             default:
                 await Renew(context, view, host, form, back, by);
                 return;
@@ -516,32 +534,117 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 "The host no longer reports this certificate."), StatusCodes.Status404NotFound);
             return;
         }
-        bool validHours = int.TryParse(form.GetValueOrDefault("ttl"), NumberStyles.None, CultureInfo.InvariantCulture,
-            out int hours) && hours is >= 1 and <= 720;
+        int? hours = Hours(form);
         Task Again(string? error, int status, string? blocked = null) => Write(context, DashboardPages.Renew(view, host,
-            renewal, certificates, force, validHours ? hours : 48, fromHost, blocked, error), status);
+            renewal, certificates, force, hours ?? 48, fromHost, blocked, error), status);
 
         if (Blocked(host, renewal, KeyState(), store.Commands(id)) is { } blocked)
         {
             await Again(null, StatusCodes.Status409Conflict, blocked);
             return;
         }
-        if (!validHours)
+        if (await Sign(context, hours, passphrase, by, Again, lifetime =>
+                store.QueueCommand(id, "renew", renewal, passphrase, force, lifetime: lifetime)) is not { } queued)
+            return;
+        log?.Invoke($"Dashboard: command {queued.Sequence} (renew{(force ? ", forced" : "")}) queued for {id} {by}.", id);
+        Redirect(context, back + "done=queued");
+    }
+
+    // Queues an update for each selected host. One passphrase signs all of them.
+    private async Task UpdateHosts(HttpContext context, PageView view, Dictionary<string, string> form, string by)
+    {
+        string? only = form.GetValueOrDefault("client");
+        string? from = From(form.GetValueOrDefault("from"));
+        var selected = form.Keys.Where(name => name.StartsWith("client-", StringComparison.Ordinal))
+            .Select(name => name["client-".Length..]).ToHashSet(StringComparer.Ordinal);
+        int? hours = Hours(form);
+        string passphrase = form.GetValueOrDefault("passphrase") ?? "";
+        Task Again(string? error, int status, string? blocked = null) => Write(context, DashboardPages.HostUpdates(view,
+            HostUpdates(only), hours ?? 48, from, error, selected), status);
+
+        var plan = HostUpdates(only);
+        if (plan.KeyProblem != null)
+        {
+            await Again(null, StatusCodes.Status409Conflict);
+            return;
+        }
+        // The page named one release. Another one needs a new look at its release notes.
+        if (plan.Version == null || form.GetValueOrDefault("version") != plan.Version.ToString())
+        {
+            await Again("The latest release has changed since this page was opened. Review it and confirm again.",
+                StatusCodes.Status409Conflict);
+            return;
+        }
+        if (selected.Count == 0)
+        {
+            await Again("Select at least one host.", StatusCodes.Status400BadRequest);
+            return;
+        }
+        if (await Sign(context, hours, passphrase, by, Again, lifetime =>
+                store.QueueUpdates(selected.Order(StringComparer.Ordinal), passphrase, lifetime)) is not { } results)
+            return;
+        foreach (var (id, command, _) in results)
+            if (command != null)
+                log?.Invoke($"Dashboard: command {command.Sequence} (update to {command.Detail}) queued for {id} {by}.", id);
+        var problems = results.Where(result => result.Problem != null).ToList();
+        if (problems.Count == 0)
+        {
+            Redirect(context, (from == "host" && results.Count == 1 ? $"/host?client={results[0].Id}&" : "/hosts?") + "done=update-queued");
+            return;
+        }
+        int queued = results.Count - problems.Count;
+        await Again($"{(queued == 0 ? "No update was queued." : $"{queued} of {results.Count} updates were queued.")} " +
+            string.Join(" ", problems.Select(result => $"{store.Host(result.Id)?.Label ?? Protocol.Printable(result.Id)}: {result.Problem}")),
+            StatusCodes.Status409Conflict);
+    }
+
+    private async Task Rollback(HttpContext context, PageView view, HostView host, Dictionary<string, string> form, string by)
+    {
+        int? hours = Hours(form);
+        string passphrase = form.GetValueOrDefault("passphrase") ?? "";
+        string? target = CollectorStore.RollbackTarget(host, store.Updates(), store.Commands(host.Id));
+        string? problem = KeyProblem(KeyState());
+        Task Again(string? error, int status, string? blocked = null) =>
+            Write(context, DashboardPages.Rollback(view, host, target, problem, hours ?? 48, error), status);
+        if (target == null || problem != null || form.GetValueOrDefault("version") != target)
+        {
+            await Again(null, StatusCodes.Status409Conflict);
+            return;
+        }
+        if (await Sign(context, hours, passphrase, by, Again, lifetime =>
+                store.QueueCommand(host.Id, "rollback", "", passphrase, lifetime: lifetime)) is not { } queued)
+            return;
+        log?.Invoke($"Dashboard: command {queued.Sequence} (rollback to {queued.Detail}) queued for {host.Id} {by}.", host.Id);
+        Redirect(context, $"/host?client={host.Id}&done=rollback-queued");
+    }
+
+    private static string? From(string? value) => value == "host" ? value : null;
+
+    // The lifetime of a request in hours, or null when the form has no valid value.
+    private static int? Hours(Dictionary<string, string> form) =>
+        int.TryParse(form.GetValueOrDefault("ttl"), NumberStyles.None, CultureInfo.InvariantCulture, out int hours) &&
+        hours is >= 1 and <= 720 ? hours : null;
+
+    // Runs the work that needs the management key. Returns null after it answered the request with an error.
+    private async Task<T?> Sign<T>(HttpContext context, int? hours, string passphrase, string by,
+        Func<string?, int, string?, Task> again, Func<TimeSpan, T> work) where T : class
+    {
+        Task Again(string error, int status) => again(error, status, null);
+        if (hours == null)
         {
             await Again("Enter a number of hours from 1 to 720.", StatusCodes.Status400BadRequest);
-            return;
+            return null;
         }
         if (passphrase.Length == 0)
         {
             await Again("Enter the management passphrase.", StatusCodes.Status400BadRequest);
-            return;
+            return null;
         }
         if (!await signing.WaitAsync(TimeSpan.FromSeconds(10), context.RequestAborted))
         {
             await Again("The collector is signing another request. Try again.", StatusCodes.Status503ServiceUnavailable);
-            return;
+            return null;
         }
-        QueuedCommand queued;
         try
         {
             bool paused;
@@ -550,12 +653,12 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             {
                 await Again("Too many wrong passphrases. Signing from the dashboard is paused for a few minutes. " +
                     "The command line still works.", StatusCodes.Status429TooManyRequests);
-                return;
+                return null;
             }
             // Key derivation is slow by design, so it runs off the request thread.
-            queued = await Task.Run(() => store.QueueCommand(id, "renew", renewal, passphrase, force,
-                lifetime: TimeSpan.FromHours(hours)));
+            var result = await Task.Run(() => work(TimeSpan.FromHours(hours.Value)));
             lock (gate) passphraseFailures = 0;
+            return result;
         }
         catch (PassphraseException)
         {
@@ -569,19 +672,17 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             log?.Invoke($"Dashboard: wrong management passphrase {by}." +
                 (paused ? $" Signing from the dashboard is paused for {PassphrasePause.TotalMinutes:0} minutes." : ""), null);
             await Again("The management passphrase is not correct.", StatusCodes.Status403Forbidden);
-            return;
+            return null;
         }
         catch (CollectorException e)
         {
             await Again(e.Message, StatusCodes.Status409Conflict);
-            return;
+            return null;
         }
         finally
         {
             signing.Release();
         }
-        log?.Invoke($"Dashboard: command {queued.Sequence} (renew{(force ? ", forced" : "")}) queued for {id} {by}.", id);
-        Redirect(context, back + "done=queued");
     }
 
     // Reads a form post after checking that it comes from a page of this dashboard and carries the
@@ -650,6 +751,37 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     // signed on another machine, otherwise "missing".
     private string KeyState() => store.HasManagementKey ? "present" : store.SignsOffline ? "offline" : "missing";
 
+    private static string? KeyProblem(string keyState) => keyState switch
+    {
+        "present" => null,
+        "offline" => "This collector signs requests offline. Use the command line with --export and sign-command.",
+        _ => "The management key is not available to the dashboard. See Settings."
+    };
+
+    // The hosts that run an older FastACME version, or one of them, and whether each can be updated from here.
+    private HostUpdatesView HostUpdates(string? only)
+    {
+        var state = store.Updates();
+        var hosts = store.OutdatedHosts(state).Where(entry => string.IsNullOrEmpty(only) || entry.Host.Id == only)
+            .OrderBy(entry => entry.Host.Label == null).ThenBy(entry => entry.Host.Label, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(entry => entry.Host.Id, StringComparer.Ordinal).ToList();
+        return new(hosts.Count == 0 ? null : hosts[0].Update.Version, hosts.Any(entry => entry.Update.Security), KeyProblem(KeyState()),
+            [.. hosts.Select(entry =>
+            {
+                store.UpdateTarget(entry.Host, state, store.Commands(entry.Host.Id), out string? blocked);
+                return new HostUpdate(entry.Host, blocked);
+            })], string.IsNullOrEmpty(only) ? null : only);
+    }
+
+    private string HostPage(PageView view, HostView host, string? labelError = null, string? label = null)
+    {
+        var state = store.Updates();
+        var commands = store.Commands(host.Id);
+        store.UpdateTarget(host, state, commands, out string? blocked);
+        return DashboardPages.Host(view, host, Entries([host]), commands, blocked,
+            CollectorStore.RollbackTarget(host, state, commands), labelError, label);
+    }
+
     // Why the dashboard cannot queue a renewal for this certificate, or null when it can.
     private static string? Blocked(HostView host, string? renewalId, string keyState,
         IReadOnlyList<QueuedCommand>? commands)
@@ -660,10 +792,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return "The latest report did not confirm this host's management settings. Wait for its next report.";
         if (!host.Allows("renew"))
             return "This host has not allowed remote renewal.";
-        if (keyState != "present")
-            return keyState == "offline"
-                ? "This collector signs requests offline. Use command renew --export and sign-command."
-                : "The management key is not available to the dashboard. See Settings.";
+        if (KeyProblem(keyState) is { } problem)
+            return problem;
         if (commands == null)
             return "The request queue of this host cannot be read.";
         return commands.Any(c => c is { Outcome: null, Action: "renew" } && c.RenewalId == renewalId)
@@ -705,6 +835,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         return new(new IPEndPoint(options.Listen, options.Port == 0 ? store.ReportingPort() : options.Port).ToString(),
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
+            hosts.Count(host => host.Allows("update")),
             hosts.Sum(OpenRequests), updates?.Installed ?? UpdateState.InstalledCollector, store.Origin,
             Accounts.List().Count, AlertSummary(), releases, store.OutdatedHosts(releases).Count,
             install?.Available == true, install?.Progress() ?? new(null, UpdateStage.None));

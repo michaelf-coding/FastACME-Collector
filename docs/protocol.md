@@ -158,7 +158,7 @@ A reporter that receives no reply to 3 consecutive version 2 requests sends vers
 | `clientId`, `reportedAt`, `nonce`, `fastAcmeVersion` | Yes | As in version 1. |
 | `replyKey` | Yes | Fresh P-256 point per request, base64url. The reply is encrypted to it. |
 | `lastSequence` | No, default 0 | Highest command sequence the host has consumed. |
-| `capabilities` | No | Capabilities enabled on the host: `renew`, `challenge-profile`, `certificate`. |
+| `capabilities` | No | Capabilities enabled on the host: `renew`, `update`, `update-major`, `challenge-profile`, `certificate`. |
 | `commandResults` | No | Results the collector has not yet acknowledged. |
 | `challengeProfiles` | No | Names of the challenge profiles defined on the host. Names only. |
 | `pendingRequests` | No | Signing requests the host created and for which it holds the private key. |
@@ -226,7 +226,7 @@ An `ok` reply to a request that used the previous [reporting key](#reporting-key
 
 ### Command
 
-FastACME 2.8.0 supports only `renew` after local consent. The other protocol actions require a reporter that advertises the corresponding capability.
+FastACME 2.8.0 supports only `renew` after local consent. FastACME 2.9.0 adds `update` and `rollback`. The other protocol actions require a reporter that advertises the corresponding capability.
 
 The payload is UTF-8 JSON. The host verifies the signature over the payload bytes exactly as received and does not re-serialize them.
 
@@ -244,8 +244,9 @@ signature = ECDSA(management key, "FastACME/v2/command" || 0x00 || payload)
 | `clientId` | Always | The only client that may run the command. |
 | `sequence` | Always | Per client, strictly increasing, from 1 to 9,007,199,254,740,991. Gaps are allowed. |
 | `issuedAt`, `expiresAt` | Always | UTC. The default lifetime is 48 hours and the maximum is 30 days. |
-| `action` | Always | `renew`, `setChallengeProfile`, `requestCsr` or `installCertificate`. |
-| `renewalId` | Always | A `renewalId` from the host's own report. |
+| `action` | Always | `renew`, `update`, `rollback`, `setChallengeProfile`, `requestCsr` or `installCertificate`. |
+| `renewalId` | All except `update` and `rollback` | A `renewalId` from the host's own report. |
+| `version` | `update` and `rollback` | The FastACME version to install or restore, as three numbers such as `2.10.0`. |
 | `force` | `renew`, optional | `true` renews even when the certificate is not due. |
 | `profile` | `setChallengeProfile` | A name from the host's `challengeProfiles`. |
 | `certificateChain` | `installCertificate` | PEM, leaf first, each certificate signed by the next, at most 5 certificates and 16,384 characters. |
@@ -253,11 +254,21 @@ signature = ECDSA(management key, "FastACME/v2/command" || 0x00 || payload)
 | Action | Capability | Effect on the host |
 | --- | --- | --- |
 | `renew` | `renew` | Runs the existing renewal path for one renewal. |
+| `update` | `update`, and `update-major` for a higher major version | Downloads the named release from GitHub, verifies its [signed manifest](update-manifest.md) and installs it. |
+| `rollback` | `update` | Restores the program files that the last update replaced, if they are of the named version. |
 | `setChallengeProfile` | `challenge-profile` | Applies a locally defined profile to the renewal. |
 | `requestCsr` | `certificate` | Creates a key that stays on the host and reports a signing request for the names of the renewal. |
 | `installCertificate` | `certificate` | Installs the chain if the leaf matches the pending key and the names of the renewal, and chains to a root the host trusts. |
 
-A command never carries a path, a script, a credential or a private key.
+A command never carries a path, an address, a script, a credential or a private key.
+
+An `update` or a `rollback` has no `renewalId`, and every other action has no `version`:
+
+```json
+{"v":1,"clientId":"lI_mA_YdwDa1xZbcCf484w","sequence":8,"issuedAt":"2027-01-15T12:00:00+00:00","expiresAt":"2027-01-17T12:00:00+00:00","action":"update","version":"2.10.0"}
+```
+
+The host installs only the latest stable release and refuses a version that is not newer than its own. It reports the result after the restart in the new version. `fastAcmeVersion` in the same request shows which version runs.
 
 ### Host rules
 
@@ -272,7 +283,7 @@ A host checks each command in this order and stops at the first failure:
 
 A command that fails rule 1, 2 or 3 is discarded without a result and without a change to `lastSequence`. A command that fails rule 4 or 5 sets `lastSequence` and produces a `rejected` result with reason `expired`. A command that fails rule 6 does the same with reason `capability`. A command that passes sets `lastSequence` before the action starts, so it runs at most once, and then produces `applied` or `failed`.
 
-The host enforces its own limits regardless of the commands it receives. FastACME 2.8.0 allows at most one renewal attempt every 10 minutes and six in 24 hours per renewal ID, including at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host serializes scheduled and requested renewals.
+The host enforces its own limits regardless of the commands it receives. FastACME 2.8.0 allows at most one renewal attempt every 10 minutes and six in 24 hours per renewal ID, including at most one forced renewal in 24 hours. A command over these limits is rejected with reason `rate-limited`. An attempt that never started, for example because the renewal was busy, does not count. The host serializes scheduled and requested renewals. FastACME 2.9.0 applies the limits of 10 minutes and six attempts to updates and rollbacks together.
 
 These limits depend on the installed reporter. FastACME 2.6.0 enforces the daily forced renewal limit only. Updating Collector alone does not change a host's policy.
 
@@ -353,7 +364,7 @@ Every text field in a request body, such as `website`, `certificateType`, `chall
 
 ## Test vectors
 
-[`protocol-vectors.json`](protocol-vectors.json) holds fixed keys in PKCS#8 form and every derived value in hexadecimal: fragment keys, envelopes, datagrams, the version 1 acknowledgement and status datagram, the version 2 reply and one signed command. ECDSA signatures are randomized, so the file fixes the signatures and tests verify them. `textAccept`, `textReject`, `websiteAccept` and `websiteReject` list values for the text rules, and `commandTimes` lists command times with the expected outcome of host rules 4 and 5.
+[`protocol-vectors.json`](protocol-vectors.json) holds fixed keys in PKCS#8 form and every derived value in hexadecimal: fragment keys, envelopes, datagrams, the version 1 acknowledgement and status datagram, the version 2 reply and one signed command. `updatePayload` is the payload of an update command. ECDSA signatures are randomized, so the file fixes the signatures and tests verify them. `textAccept`, `textReject`, `websiteAccept` and `websiteReject` list values for the text rules, and `commandTimes` lists command times with the expected outcome of host rules 4 and 5.
 
 The collector's tests also check the HPKE implementation against the RFC 9180 appendix A.3.2 vectors for DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM in `mode_psk`.
 

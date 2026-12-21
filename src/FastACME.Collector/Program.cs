@@ -53,10 +53,12 @@ internal static class Program
                 set-profile ID RENEWAL PROFILE [--ttl HOURS]
                 request-csr ID RENEWAL [--ttl HOURS]
                 install-certificate ID RENEWAL --cert FILE [--ttl HOURS]
+                update ID [--ttl HOURS]            Install the latest FastACME release on the host
+                rollback ID [--ttl HOURS]          Restore the version that the last update replaced
                 cancel ID SEQUENCE
                 list
-                Add --export FILE to renew, set-profile, request-csr or install-certificate
-                to write the unsigned command for sign-command instead of signing it here.
+                Add --export FILE to write the unsigned command for sign-command instead of
+                signing it here.
           sign-command --key FILE [--in FILE] [--out FILE]
                                                    Sign an exported command with a management key file,
                                                    or show the key without --in. Needs no data directory.
@@ -84,7 +86,7 @@ internal static class Program
         for a new password and a second step. Running processes load a renewed
         or imported certificate within a second. The dashboard is read-only
         unless dashboard-actions on allows administrators to pair, label and
-        revoke hosts and to queue or cancel renewals. With --trusted-proxy, the
+        revoke hosts and to queue or cancel requests. With --trusted-proxy, the
         client address comes from the X-Forwarded-For header of that proxy.
         Once a day serve downloads the signed release information of FastACME and
         FastACME Collector from github.com. It installs nothing. The update command
@@ -486,12 +488,14 @@ internal static class Program
             "renew" => "renew",
             "set-profile" => "setChallengeProfile",
             "request-csr" => "requestCsr",
+            "update" or "rollback" => options.Action,
             _ => "installCertificate"
         };
+        string renewal = arguments.Length > 0 ? arguments[0] : "";
         string? chain = options.Certificate == null ? null : ReadFile(options.Certificate);
         if (options.Export != null)
         {
-            WriteNew(options.Export, store.ExportCommand(options.Id!, action, arguments[0], options.Force,
+            WriteNew(options.Export, store.ExportCommand(options.Id!, action, renewal, options.Force,
                 arguments.Length > 1 ? arguments[1] : null, chain, TimeSpan.FromHours(options.Hours)) + Environment.NewLine);
             Console.WriteLine($"Wrote the unsigned command to {options.Export}. Sign it with sign-command, " +
                 "then queue it with import-signature.");
@@ -501,9 +505,10 @@ internal static class Program
             throw new CollectorException(store.SignsOffline
                 ? "The management private key is not on this host. Use --export and sign-command."
                 : "Run manage-key first.");
-        var queued = store.QueueCommand(options.Id!, action, arguments[0], Passphrase.Read("Management passphrase"),
+        var queued = store.QueueCommand(options.Id!, action, renewal, Passphrase.Read("Management passphrase"),
             options.Force, arguments.Length > 1 ? arguments[1] : null, chain, TimeSpan.FromHours(options.Hours));
-        Console.WriteLine($"Queued command {queued.Sequence} for {options.Id}. It expires {queued.ExpiresAt:O}.");
+        Console.WriteLine($"Queued command {queued.Sequence}{(Protocol.ChangesProgram(action) ? $" ({action} to {queued.Detail})" : "")} " +
+            $"for {options.Id}. It expires {queued.ExpiresAt:O}.");
     }
 
     private static async Task ServeAsync(Options options, CollectorStore store)
@@ -585,7 +590,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     private static readonly Dictionary<string, int> Actions = new()
     {
         ["renew"] = 1, ["set-profile"] = 2, ["request-csr"] = 1, ["install-certificate"] = 1,
-        ["cancel"] = 1, ["list"] = 0
+        ["update"] = 0, ["rollback"] = 0, ["cancel"] = 1, ["list"] = 0
     };
 
     private static readonly string[] UserActions = ["list", "add", "reset", "disable", "enable", "remove", "sign-out"];

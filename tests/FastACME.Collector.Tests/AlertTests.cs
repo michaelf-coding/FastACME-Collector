@@ -236,6 +236,13 @@ internal static class AlertTests
         (events, _) = AlertMonitor.Evaluate(state, [View(new CommandView(1, "renew", "r1", now, "applied", null, null),
             new CommandView(2, "renew", "r1", now, "applied", null, null))], now, TimeSpan.FromHours(48), [30]);
         Check(events.Count == 1 && events[0].Type == "command-applied", "host result replaces a failure");
+        (events, state) = AlertMonitor.Evaluate(state, [View(new CommandView(3, "update", "", now, null, null, null))], now,
+            TimeSpan.FromHours(48), [30]);
+        Check(events.Count == 1 && events[0].Summary.StartsWith("FastACME update requested for ") &&
+            events[0].Detail.StartsWith("Command 3 (fastacme update)", StringComparison.OrdinalIgnoreCase), "update queued");
+        (events, _) = AlertMonitor.Evaluate(state, [View(new CommandView(3, "update", "", now, "failed", "restored", null))], now,
+            TimeSpan.FromHours(48), [30]);
+        Check(events.Count == 1 && events[0].Detail == "Command 3 ended as failed with reason restored.", "failed update without a renewal");
     }
 
     private static void Mail()

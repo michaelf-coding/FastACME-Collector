@@ -36,6 +36,7 @@
   "managementFingerprint": "9C3908BFB82D1B20D63459B817EA7DBAC1CB2B667D82EA72A0AC43AC7E3A927B",
   "commandPayload": "{\"v\":1,\"clientId\":\"lI_mA_YdwDa1xZbcCf484w\",\"sequence\":7,\"issuedAt\":\"2027-01-15T12:00:00+00:00\",\"expiresAt\":\"2027-01-17T12:00:00+00:00\",\"action\":\"renew\",\"renewalId\":\"renewal-1\",\"force\":true}",
   "commandSignature": "47EC30BFB3CB62C06F8215EE95DE59655307DF52D54956DAEDAA313A9EA12CB911A82B2A1DFBA27D88855710C303F7970ADE6BC99E5A6DEBEDADF2506C082B48",
+  "updatePayload": "{\"v\":1,\"clientId\":\"lI_mA_YdwDa1xZbcCf484w\",\"sequence\":8,\"issuedAt\":\"2027-01-15T12:00:00+00:00\",\"expiresAt\":\"2027-01-17T12:00:00+00:00\",\"action\":\"update\",\"version\":\"2.10.0\"}",
   "textAccept": [
     "RSA 2048",
     "example.org",
