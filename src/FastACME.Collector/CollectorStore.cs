@@ -165,6 +165,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         if (keyring.Count > 1)
             text.AppendLine($"Previous reporting key SHA256: {keyring[1].Fingerprint} (accepted until retired)");
         text.AppendLine($"Dashboard auth mode: {DashboardAuth()}");
+        text.AppendLine($"Dashboard actions: {(DashboardActions() ? "on" : "off")}");
         text.Append(CertificateStatus());
         if (HasManagementKey)
             text.AppendLine("Management key: present (run manage-key to show it)");
@@ -569,7 +570,13 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             yield return "The management key is still in the state folder. Run any command-line command, " +
                 "such as status, to move it, then restart the services. See docs/deployment.md.";
         if (management.CanRead(ManagementKeyFile))
-            yield return "The management key is readable by this process. See docs/deployment.md to restrict access.";
+            yield return !api && DashboardActions()
+                ? "Dashboard actions are on and the management key is readable by this process, so signed-in " +
+                  "users who know the management passphrase can queue renewals. See docs/dashboard-actions.md."
+                : "The management key is readable by this process. See docs/deployment.md to restrict access.";
+        else if (!api && DashboardActions())
+            yield return "Dashboard actions are on. Signed-in users can pair, label and revoke hosts and cancel " +
+                "commands. See docs/dashboard-actions.md.";
         if (api && clients.HasReadableClients())
             yield return "Client secrets are readable by the API process. See docs/deployment.md to restrict access.";
     }

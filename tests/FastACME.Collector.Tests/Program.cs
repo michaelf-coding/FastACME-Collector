@@ -47,6 +47,7 @@ try
     await Test.Section("listener admission", () => ListenerTests.Run(data.CreateSubdirectory("listener").FullName));
     await Test.Section("UDP exchange", () => UdpTests.Run(data.CreateSubdirectory("udp").FullName));
     await Test.Section("management", () => ManagementTests.Run(data.CreateSubdirectory("management").FullName));
+    await Test.Section("dashboard actions", () => DashboardActionTests.Run(data.CreateSubdirectory("actions").FullName));
     if (OperatingSystem.IsWindows())
         await Test.Section("TLS identity key lifecycle", () => TlsTests.WindowsKeyFiles(data.CreateSubdirectory("keys").FullName));
     await Test.Section("TLS identity", () => TlsTests.Run(data.CreateSubdirectory("tls").FullName));

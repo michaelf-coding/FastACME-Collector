@@ -19,6 +19,8 @@ These commands do not affect reporters. The reporting key and all pairings stay 
 
 `dashboard-key` prints a new password once and invalidates the previous one. `dashboard-auth password` is refused until a password exists. `status` shows the stored mode.
 
+The dashboard is read-only in both modes. In password mode, `dashboard-actions on` lets signed-in users make changes from the browser, and `dashboard-auth local` is then refused until `dashboard-actions off`. See [dashboard actions](dashboard-actions.md).
+
 `serve --remote-dashboard` still forces password mode for that process, whatever the stored mode is. A non-loopback `--web-listen` address requires password mode, stored or forced, and `serve` refuses to start otherwise. If the mode changes to `local` while `serve` listens on a non-loopback address, remote requests receive `404` until the mode changes back.
 
 A local reverse proxy makes remote users appear local. Use password mode behind a proxy and on shared hosts. If the stored mode cannot be read, the dashboard requires the password.
