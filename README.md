@@ -165,6 +165,11 @@ By default, anyone with loopback access can view the dashboard without a passwor
 ./FastACME.Collector dashboard-auth password
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sign-in-dark.png">
+  <img alt="The sign-in page with fields for the username and password, a Sign in button and a Sign in with a passkey button." src="docs/screenshots/sign-in.png">
+</picture>
+
 Administrators can add users, who either administer the dashboard or only view it. Passkeys need a host name that browsers trust. On Linux, an included fail2ban jail blocks addresses that repeatedly fail to sign in. See [sign in to the dashboard](docs/sign-in.md). Collector 1.3.0 has a single password with HTTP Basic authentication instead.
 
 The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports. The API never changes state, and the dashboard does so only with dashboard actions on.
