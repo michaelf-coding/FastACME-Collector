@@ -4,7 +4,7 @@ For a fresh installation, [verify the release](#verify-a-release) and use the [W
 
 ## Verify a release
 
-These examples target Collector 1.4.0. If it is not listed on the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases) yet, use the guide for your installed version. See [earlier releases](#earlier-releases) for the 1.1.1 verification steps.
+These examples target Collector 1.4.0. See [earlier releases](#earlier-releases) for other versions.
 
 Download `SHA256SUMS.txt` and one self-contained archive from the same release into an empty directory. Run the following checks there with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). Both attestation checks require the source tag `refs/tags/v1.4.0`. **Stop if either attestation or the checksum check fails.**
 
