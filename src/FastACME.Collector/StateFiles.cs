@@ -9,13 +9,14 @@ namespace FastACME.Collector;
 // A private folder under the data directory. The state folder holds the collector identity,
 // the TLS identity and command queues. Separate folders hold the management key, client
 // secrets and the published certificate rows, so that each process unit can be given access
-// to only the folders it needs.
+// to only the folders it needs. A Windows service also keeps its log in a folder of its own.
 internal sealed class StateFiles(string data, string name = StateFiles.State)
 {
     public const string State = "state";
     public const string Management = "management";
     public const string Clients = "clients";
     public const string Published = "rows";
+    public const string Logs = "logs";
 
     private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
@@ -92,9 +93,9 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
             if (!acl.AreAccessRulesProtected)
                 throw new CollectorException($"{Label} permissions must be private: {folder}");
             if (AllowsOtherAccounts(acl))
-                throw new CollectorException($"{Label} must be private to the account that ran init: {folder}");
+                throw new CollectorException($"{Label} must be private to the collector account and administrators: {folder}");
             if (!ownerVerified && !FolderTrust.TrustedWindowsOwner(acl))
-                throw new CollectorException($"{Label} must be owned by the account that ran init: {folder}");
+                throw new CollectorException($"{Label} must be owned by the collector account or administrators: {folder}");
         }
         else
         {
@@ -136,16 +137,93 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         Management => "Management key directory",
         Clients => "Client directory",
         Published => "Published rows directory",
+        Logs => "Log directory",
         _ => "State directory"
     };
 
+    // Administrators and SYSTEM can read every file on the machine, and the installed service runs
+    // under an account that only the service control manager can use, so their entries are accepted.
     [SupportedOSPlatform("windows")]
     private static bool AllowsOtherAccounts(FileSystemSecurity acl)
     {
-        var current = CurrentUser();
         var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
-        return rules.Any(rule => rule.AccessControlType == AccessControlType.Allow && !rule.IdentityReference.Equals(current));
+        return rules.Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+            !FolderTrust.TrustedAccount(rule.IdentityReference));
     }
+
+    // Hands the folder to Administrators and SYSTEM, creating it when missing. The collector service
+    // account can change the contents when the service uses the folder. Existing files and folders
+    // inside it inherit the same access. Requires an elevated administrator.
+    [SupportedOSPlatform("windows")]
+    public void GrantService(bool serviceAccess)
+    {
+        var directory = new DirectoryInfo(folder);
+        Grant(directory, Label, serviceAccess ? FileSystemRights.Modify : null,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+        try
+        {
+            var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var contents = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var entry in directory.EnumerateFileSystemInfos("*", contents))
+            {
+                FileSystemSecurity inherited = entry is DirectoryInfo ? new DirectorySecurity() : new FileSecurity();
+                inherited.SetAccessRuleProtection(false, false);
+                inherited.SetOwner(administrators);
+                if (entry is DirectoryInfo child)
+                    child.SetAccessControl((DirectorySecurity)inherited);
+                else
+                    ((FileInfo)entry).SetAccessControl((FileSecurity)inherited);
+            }
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or InvalidOperationException)
+        {
+            throw Denied(folder);
+        }
+    }
+
+    // The data directory itself is created below a location where every user may add folders.
+    // Administrators and SYSTEM receive full control. The collector service can list the directory
+    // and enter its own folders, and no other account can add to it.
+    [SupportedOSPlatform("windows")]
+    public static void GrantServiceRoot(string data) =>
+        Grant(new DirectoryInfo(data), "Data directory", FileSystemRights.ReadAndExecute, InheritanceFlags.None);
+
+    [SupportedOSPlatform("windows")]
+    private static void Grant(DirectoryInfo directory, string label, FileSystemRights? service, InheritanceFlags serviceInheritance)
+    {
+        if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new CollectorException($"{label} must not be a symbolic link or junction: {directory.FullName}");
+        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        var acl = new DirectorySecurity();
+        acl.SetAccessRuleProtection(true, false);
+        acl.AddAccessRule(new FileSystemAccessRule(administrators, FileSystemRights.FullControl, inherit,
+            PropagationFlags.None, AccessControlType.Allow));
+        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+        if (service is { } rights)
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(FolderTrust.ServiceAccount),
+                rights, serviceInheritance, PropagationFlags.None, AccessControlType.Allow));
+        try
+        {
+            // The access list is replaced before the owner, because the new list permits the owner change.
+            if (directory.Exists)
+                directory.SetAccessControl(acl);
+            else
+                directory.Create(acl);
+            var owner = new DirectorySecurity();
+            owner.SetOwner(administrators);
+            directory.SetAccessControl(owner);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or InvalidOperationException)
+        {
+            throw Denied(directory.FullName);
+        }
+    }
+
+    private static CollectorException Denied(string path) => new(
+        $"Cannot change the permissions of {path}. Use an elevated prompt. " +
+        "If another account owns the folder, take ownership of the data directory first.");
 
     [SupportedOSPlatform("windows")]
     private static SecurityIdentifier CurrentUser()

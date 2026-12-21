@@ -29,6 +29,68 @@ jobs:
       - name: Build and run local integration tests
         run: dotnet run --project tests/FastACME.Collector.Tests -c Release
 
+  debian-package:
+    name: Debian package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.405
+      - name: Build the package
+        run: |
+          set -euo pipefail
+          version="$(dotnet msbuild src/FastACME.Collector -nologo -getProperty:Version)"
+          dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o out/linux-x64 -p:DebugType=None -p:DebugSymbols=false
+          cp LICENSE README.md out/linux-x64/
+          packaging/debian/build.sh out/linux-x64 "$version" out/release
+      - name: Install, upgrade, remove and purge
+        run: sudo packaging/debian/test.sh out/release/*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debian-package
+          path: out/release/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-installer:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.405
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = dotnet msbuild src/FastACME.Collector -nologo -getProperty:Version
+          foreach ($project in 'FastACME.Collector.Tray', 'FastACME.Collector') {
+            dotnet publish "src/$project" -c Release -r win-x64 --self-contained true -o out/win-x64 -p:DebugType=None -p:DebugSymbols=false
+            if ($LASTEXITCODE -ne 0) { throw "Publishing $project failed." }
+          }
+          Copy-Item LICENSE, README.md out/win-x64
+          packaging/windows/build.ps1 -Source out/win-x64 -Version $version.Trim() -Output out/release
+      - name: Install, upgrade and uninstall
+        shell: pwsh
+        run: packaging/windows/test.ps1 -Installer (Get-Item out/release/*-setup.exe).FullName -Logs out/logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-installer
+          path: |
+            out/release/*-setup.exe
+            out/logs/
+          if-no-files-found: warn
+          retention-days: 7
+
   # ReportCipher.cs implements the shared protocol and is kept identical in the FastACME repository.
   cipher-sync:
     name: shared cipher matches FastACME

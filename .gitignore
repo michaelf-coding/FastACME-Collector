@@ -16,3 +16,5 @@ TestResults/
 **/state/
 *.zip
 *.tar.gz
+out/
+*.deb

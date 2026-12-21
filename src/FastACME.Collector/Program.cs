@@ -50,7 +50,13 @@ internal static class Program
           serve [--data PATH] [--listen IP] [--port N]
                 [--web-listen IP] [--web-port N] [--remote-dashboard] [--stale-after HOURS]
           api --readers PATH [--data PATH] [--listen IP] [--port N] (default 127.0.0.1:49743)
+          service-access [--data PATH]             Windows: let the installed service and administrators
+                                                   use the data directory
           --version
+
+        Without --data, the FASTACME_COLLECTOR_DATA environment variable selects the
+        data directory. Without either, the data directory is FastACME-Collector in
+        the account's local application data directory.
 
         UDP reporting defaults to all IPv4 interfaces. The HTTPS dashboard at
         https://127.0.0.1:9443 accepts only local requests in local mode.
@@ -64,6 +70,9 @@ internal static class Program
         A host accepts commands only after its administrator enables management
         with the key from manage-key. Showing the key and signing commands prompt
         for the management passphrase. A command expires after 48 hours unless --ttl sets another value.
+
+        The Windows service runs serve --windows-service and writes its log to the
+        logs folder of the data directory. The installer registers the service.
         """;
 
     public static async Task<int> Main(string[] args)
@@ -79,9 +88,43 @@ internal static class Program
             return 0;
         }
 
+        Options options;
         try
         {
-            var options = Options.Parse(args);
+            options = Options.Parse(args);
+            if (options.WindowsService && OperatingSystem.IsWindows())
+                return WindowsService.Run(() => RunService(options));
+        }
+        catch (Exception e) when (Reported(e))
+        {
+            return 1;
+        }
+        return await Execute(options);
+    }
+
+    // A service has no console. Standard output and standard error go to the log folder of the data directory.
+    private static async Task<int> RunService(Options options)
+    {
+        try
+        {
+            var logs = new StateFiles(options.Data!, StateFiles.Logs);
+            logs.Create();
+            var log = new ServiceLog(logs.FolderPath);
+            Console.SetOut(log);
+            Console.SetError(log);
+            EventLog.Timestamps = false;
+        }
+        catch (Exception e) when (Reported(e))
+        {
+            return 1;
+        }
+        return await Execute(options);
+    }
+
+    private static async Task<int> Execute(Options options)
+    {
+        try
+        {
             if (options.Command == "sign-command")
             {
                 string keyPem = ReadFile(options.Key!);
@@ -178,11 +221,18 @@ internal static class Program
                 case "command":
                     RunCommand(options, store);
                     break;
+                case "service-access":
+                    if (!OperatingSystem.IsWindows())
+                        throw new CollectorException("The service-access command requires Windows.");
+                    store.GrantServiceAccess();
+                    Console.WriteLine("The collector service and administrators can use the data directory. " +
+                        "The management folder stays hidden from the service.");
+                    break;
                 case "api":
                     foreach (var warning in store.ExposureWarnings(api: true))
                         EventLog.Write(warning);
                     using (var source = new CertificateSource(store, EventLog.Write))
-                    using (var shutdown = new CancellationTokenSource())
+                    using (var shutdown = CancellationTokenSource.CreateLinkedTokenSource(WindowsService.Stopping))
                     {
                         _ = WatchExpiry(source, shutdown.Token);
                         void Stop(object? sender, ConsoleCancelEventArgs args)
@@ -211,17 +261,28 @@ internal static class Program
             }
             return 0;
         }
-        catch (CollectorException e)
+        catch (Exception e) when (Reported(e))
+        {
+            return 1;
+        }
+    }
+
+    // Writes the message for an expected failure. Returns false for an exception that is not handled here.
+    private static bool Reported(Exception e)
+    {
+        if (e is CollectorException)
         {
             Console.Error.WriteLine(e.Message);
+            return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException
+        if (e is not (IOException or UnauthorizedAccessException or CryptographicException
             or ArgumentException or InvalidOperationException or System.Text.Json.JsonException
-            or System.Net.Sockets.SocketException or System.Security.SecurityException)
-        {
-            Console.Error.WriteLine($"Collector failed ({e.GetType().Name}). Check the data directory, permissions and listener settings.");
-        }
-        return 1;
+            or System.Net.Sockets.SocketException or System.Security.SecurityException))
+            return false;
+        Console.Error.WriteLine($"Collector failed ({e.GetType().Name}). Check the data directory, permissions and listener settings.");
+        if (e is UnauthorizedAccessException && OperatingSystem.IsWindows() && !Environment.IsPrivilegedProcess)
+            Console.Error.WriteLine("The data directory of the Windows service requires an elevated prompt.");
+        return true;
     }
 
     // Warns once a day while the TLS certificate is within 30 days of expiry.
@@ -329,6 +390,7 @@ internal static class Program
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
         await using var app = CollectorServer.Create(options, store, source.Leaf, source);
+        using var stop = WindowsService.Stopping.Register(app.Lifetime.StopApplication);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
         try
@@ -339,6 +401,7 @@ internal static class Program
             {
                 Console.WriteLine($"Reporting on UDP {endpoint}");
                 Console.WriteLine($"Dashboard at https://{new IPEndPoint(options.WebListen, options.WebPort)}");
+                WindowsService.Started();
             }
             await listener;
         }
@@ -361,13 +424,16 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     int Days = CollectorStore.DefaultDays, string[]? Names = null, bool Stage = false, bool Activate = false,
     string? Key = null, string? Pfx = null, bool Staged = false, string? Export = null, string? Input = null,
     string? Output = null, string? Signature = null, string? Label = null, bool Clear = false, bool Retire = false,
-    int StaleHours = Dashboard.DefaultStaleHours)
+    int StaleHours = Dashboard.DefaultStaleHours, bool WindowsService = false)
 {
+    // Selects the data directory when --data is absent. Installers set it for the service data directory.
+    public const string DataVariable = "FASTACME_COLLECTOR_DATA";
+
     private static readonly string[] Commands =
     [
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
-        "sign-command", "import-signature", "label", "rotate-reporting-key"
+        "sign-command", "import-signature", "label", "rotate-reporting-key", "service-access"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -396,7 +462,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             bool flag = arg is "--data" or "--readers" or "--listen" or "--port" or "--web-listen" or "--web-port"
                 or "--remote-dashboard" or "--force" or "--cert" or "--ttl" or "--days" or "--name" or "--stage"
                 or "--activate" or "--key" or "--pfx" or "--staged" or "--export" or "--in" or "--out" or "--signature"
-                or "--label" or "--clear" or "--retire" or "--stale-after";
+                or "--label" or "--clear" or "--retire" or "--stale-after" or "--windows-service";
             if (flag && !flags.Add(arg) && arg != "--name")
                 throw InvalidArguments();
             switch (arg)
@@ -478,7 +544,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                     if (!int.TryParse(args[i], out webPort) || webPort is < 1 or > 65535)
                         throw InvalidArguments();
                     break;
-                case "--remote-dashboard" or "--force" or "--stage" or "--activate" or "--staged" or "--clear" or "--retire":
+                case "--remote-dashboard" or "--force" or "--stage" or "--activate" or "--staged" or "--clear" or "--retire"
+                    or "--windows-service":
                     break;
                 case var _ when !flag && command is null && Commands.Contains(arg):
                     command = arg;
@@ -525,6 +592,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             (command != "rotate-reporting-key" && flags.Contains("--retire")) ||
             (command != "key" && label != null) || (command != "label" && flags.Contains("--clear")) ||
             (command != "serve" && flags.Contains("--stale-after")) ||
+            (command is not ("serve" or "api") && flags.Contains("--windows-service")) ||
             ((action == "install-certificate") != (certificate != null) && command != "import-cert") ||
             (command == "import-cert" && (certificate != null) == (pfx != null)) ||
             (command != "import-cert" && pfx != null) || (key != null && pfx != null) ||
@@ -550,6 +618,11 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             if (!flags.Contains("--listen")) listen = IPAddress.Loopback;
             if (!flags.Contains("--port")) port = 49743;
         }
+        if (flags.Contains("--windows-service") && !OperatingSystem.IsWindows())
+            throw new CollectorException("The --windows-service option requires Windows.");
+        if (data is null && command != "sign-command" &&
+            Environment.GetEnvironmentVariable(DataVariable) is { Length: > 0 } configured)
+            data = configured;
         if (data is null && command != "sign-command")
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
@@ -565,7 +638,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             flags.Contains("--remote-dashboard"), readers, action, [.. values], flags.Contains("--force"),
             certificate, hours, days, names.Count == 0 ? null : [.. names], flags.Contains("--stage"),
             flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature,
-            label, flags.Contains("--clear"), flags.Contains("--retire"), stale);
+            label, flags.Contains("--clear"), flags.Contains("--retire"), stale, flags.Contains("--windows-service"));
     }
 
     private static string LocalDirectory(string input)

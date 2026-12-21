@@ -47,12 +47,16 @@ jobs:
       run: |
         test "v$(dotnet msbuild src/FastACME.Collector -nologo -getProperty:Version)" = "$RELEASE_TAG"
         dotnet run --project tests/FastACME.Collector.Tests -c Release
-    - name: Build self-contained archives
+    - name: Build self-contained archives and the Debian package
       run: |
         set -euo pipefail
         mkdir -p out/release
         for rid in linux-x64 win-x64; do
           dir="out/$rid"
+          if [[ "$rid" == win-x64 ]]; then
+            # The tray application shares the runtime files of the collector.
+            dotnet publish src/FastACME.Collector.Tray -c Release -r "$rid" --self-contained true -o "$dir" -p:DebugType=None -p:DebugSymbols=false
+          fi
           dotnet publish src/FastACME.Collector -c Release -r "$rid" --self-contained true -o "$dir" -p:DebugType=None -p:DebugSymbols=false
           cp LICENSE README.md "$dir/"
           if find "$dir" -type f \( -iname '*.key' -o -iname '*.pfx' -o -iname '*.pem' -o -iname '*.pdb' -o -path '*/state/*' \) | grep -q .; then
@@ -63,13 +67,85 @@ jobs:
           if [[ "$rid" == linux-x64 ]]; then
             test -x "$dir/FastACME.Collector"
             tar -C "$dir" -czf "out/release/$name.tar.gz" .
+            packaging/debian/build.sh "$dir" "${RELEASE_TAG#v}" out/release
           else
             test -s "$dir/FastACME.Collector.exe"
+            test -s "$dir/FastACME.Collector.Tray.exe"
             (cd "$dir" && zip -qr "../release/$name.zip" .)
           fi
         done
-        cd out/release
-        sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: archives
+        path: out/release/
+        if-no-files-found: error
+    # The installer packages the same files as the ZIP archive.
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: win-x64
+        path: out/win-x64/
+        if-no-files-found: error
+
+  debian:
+    name: Test the Debian package
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: refs/tags/${{ env.RELEASE_TAG }}
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: archives
+        path: out/release
+    - name: Install, upgrade, remove and purge
+      run: sudo packaging/debian/test.sh out/release/*.deb
+
+  installer:
+    name: Build and test the Windows installer
+    needs: build
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: refs/tags/${{ env.RELEASE_TAG }}
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: win-x64
+        path: out/win-x64
+    - name: Build the installer
+      shell: pwsh
+      run: packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer
+    - name: Install, upgrade and uninstall
+      shell: pwsh
+      run: packaging/windows/test.ps1 -Installer (Get-Item out/installer/*-setup.exe).FullName
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: installer
+        path: out/installer/*-setup.exe
+        if-no-files-found: error
+
+  checksums:
+    name: Collect the release files
+    needs: [build, debian, installer]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: archives
+        path: out/release
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: installer
+        path: out/release
+    - name: Write checksums
+      working-directory: out/release
+      run: |
+        set -euo pipefail
+        ls *.zip *.tar.gz *.deb *-setup.exe
+        sha256sum *.zip *.tar.gz *.deb *-setup.exe > SHA256SUMS.txt
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: release
@@ -77,7 +153,7 @@ jobs:
         if-no-files-found: error
 
   publish:
-    needs: build
+    needs: checksums
     runs-on: ubuntu-latest
     # Publishing waits for approval in the "release" environment.
     environment: release
