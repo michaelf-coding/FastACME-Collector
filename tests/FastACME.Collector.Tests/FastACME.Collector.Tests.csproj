@@ -9,6 +9,11 @@
     <EmbeddedResource Include="../../docs/protocol-vectors.json" LogicalName="vectors.json" />
     <EmbeddedResource Include="../../deploy/fastacme-collector.service" LogicalName="collector.service" />
     <EmbeddedResource Include="../../deploy/fastacme-collector-api.service" LogicalName="api.service" />
+    <EmbeddedResource Include="../../packaging/windows/collector.iss" LogicalName="installer.iss" />
+    <EmbeddedResource Include="../../packaging/debian/fastacme-collector" LogicalName="debian-command" />
+    <EmbeddedResource Include="../../packaging/debian/postinst" LogicalName="debian-postinst" />
+    <EmbeddedResource Include="../../src/FastACME.Collector.Tray/CollectorService.cs" LogicalName="tray-service.cs" />
+    <EmbeddedResource Include="../../src/FastACME.Collector.Tray/Actions.cs" LogicalName="tray-actions.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/FastACME.Collector/FastACME.Collector.csproj" />

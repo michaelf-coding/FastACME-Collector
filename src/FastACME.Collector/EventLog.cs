@@ -5,8 +5,11 @@ namespace FastACME.Collector;
 // can neither fill the journal nor hide the entries of other clients.
 internal static class EventLog
 {
+    // A Windows service has no standard error. Its log file stamps every line itself.
+    internal static bool Timestamps { get; set; } = true;
+
     private static readonly LogBudget Shared = new(
-        line => Console.Error.WriteLine($"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ssZ} {line}"),
+        line => Console.Error.WriteLine(Timestamps ? $"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ssZ} {line}" : line),
         () => Environment.TickCount64);
 
     public static void Write(string message) => Shared.Write(message);
