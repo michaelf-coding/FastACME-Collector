@@ -37,7 +37,7 @@ documentation=$root/usr/share/doc/fastacme-collector
 install -d -m 0755 "$root/DEBIAN" "$application" "$root/usr/bin" "$root/usr/lib/systemd/system" \
     "$documentation/examples"
 cp -R "$source"/. "$application/"
-# The units are installed for systemd below. The optional setting is an example.
+# The units and the fail2ban files are installed below. The optional setting is an example.
 rm -rf "$application/deploy"
 find "$application" -type d -exec chmod 0755 {} +
 find "$application" -type f -exec chmod 0644 {} +
@@ -49,6 +49,12 @@ fi
 install -m 0644 "$repository/deploy/fastacme-collector.service" \
     "$repository/deploy/fastacme-collector-api.service" "$root/usr/lib/systemd/system/"
 install -m 0644 "$repository/deploy/90-fastacme-collector.conf" "$documentation/examples/"
+for kind in filter.d jail.d; do
+    install -d -m 0755 "$root/etc/fail2ban/$kind"
+    install -m 0644 "$repository/deploy/fail2ban/$kind/fastacme-collector.conf" "$root/etc/fail2ban/$kind/"
+    echo "/etc/fail2ban/$kind/fastacme-collector.conf" >> "$root/DEBIAN/conffiles"
+done
+chmod 0644 "$root/DEBIAN/conffiles"
 install -m 0644 "$here/copyright" "$documentation/copyright"
 install -m 0755 "$here/fastacme-collector" "$root/usr/bin/fastacme-collector"
 install -m 0755 "$here/postinst" "$here/prerm" "$here/postrm" "$root/DEBIAN/"

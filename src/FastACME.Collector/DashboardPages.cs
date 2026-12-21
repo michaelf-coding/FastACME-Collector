@@ -6,8 +6,10 @@ namespace FastACME.Collector;
 // A message above the page content. Tone is "" for a warning, "done" or "failed".
 internal sealed record Notice(string Text, string Tone = "");
 
-// What every page needs: the form token of the signed-in user, the current time and the notices.
-internal sealed record PageView(string Token, DateTimeOffset Now, TimeSpan StaleAfter, IReadOnlyList<Notice> Notices);
+// What every page needs: the form token of the session, the current time, the notices and who reads it.
+// User is null before the sign-in is complete. Actions is true when the reader may change hosts.
+internal sealed record PageView(string Token, DateTimeOffset Now, TimeSpan StaleAfter, IReadOnlyList<Notice> Notices,
+    string? User = null, bool Administrator = false, bool Actions = false);
 
 // One certificate row with the state of its renewal: the open request, or the reason why the
 // dashboard cannot queue one.
@@ -18,30 +20,33 @@ internal sealed record HostEntry(HostView Host, int OpenRequests);
 // Values of the settings page. KeyState is "present", "offline" or "missing".
 internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
     int PairedHosts, int StaleHours, string Address, CertificateFacts Certificate, string KeyState,
-    int HostsAllowingRenewal, int OpenRequests, string Version);
+    int HostsAllowingRenewal, int OpenRequests, string Version, string? Origin, int Users);
 
 // One card of the settings page. Body is HTML.
 internal sealed record SettingsSection(string Id, string Title, string Summary, string Body);
 
-// Pages of the dashboard while dashboard actions are on. No page uses script. Every change is an
-// HTML form post that carries the form token of the signed-in user.
-internal static class DashboardPages
+// Pages of the dashboard in password mode. Every change is an HTML form post that carries the form
+// token of the session. Only passkeys need script, and only the sign-in and profile pages load it.
+internal static partial class DashboardPages
 {
     public static string Certificates(PageView view, IReadOnlyList<CertificateEntry> entries)
     {
-        var html = new StringBuilder("""
-            <div class="sheet list"><table class=certs aria-label="Certificates"><thead><tr>
+        var html = new StringBuilder("<div class=\"sheet list\"><table class=\"certs").Append(view.Actions ? "" : " view").Append("""
+            " aria-label="Certificates"><thead><tr>
             <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Last updated</th>
             <th scope="col">Certificate type</th><th scope="col">Challenge type</th><th scope="col">FastACME version</th>
-            <th scope="col">Client</th><th scope="col">Actions</th>
-            </tr></thead><tbody>
-            """);
+            <th scope="col">Client</th>
+            """).Append(view.Actions ? "<th scope=\"col\">Actions</th></tr></thead><tbody>" : "</tr></thead><tbody>");
         foreach (var entry in entries)
         {
-            Dashboard.AppendCells(html, entry.Row, view.Now, view.StaleAfter)
-                .Append("<td data-label=\"Actions\" class=actions>");
-            AppendRenewal(html, view, entry, hostPage: false);
-            html.Append("</td></tr>");
+            Dashboard.AppendCells(html, entry.Row, view.Now, view.StaleAfter);
+            if (view.Actions)
+            {
+                html.Append("<td data-label=\"Actions\" class=actions>");
+                AppendRenewal(html, view, entry, hostPage: false);
+                html.Append("</td>");
+            }
+            html.Append("</tr>");
         }
         if (entries.Count == 0)
             html.Append("<tr class=empty><td colspan=8>No certificates reported yet.</td></tr>");
@@ -99,8 +104,8 @@ internal static class DashboardPages
         if (waiting > 0)
             html.Append(' ').Append(Count(waiting, "pairing key")).Append(" waiting for ")
                 .Append(waiting == 1 ? "its" : "their").Append(" first report.");
-        html.Append("""
-            </p><a class="btn primary" href="/pair">Pair a host</a></div>
+        html.Append("</p>").Append(view.Actions ? "<a class=\"btn primary\" href=\"/pair\">Pair a host</a>" : "").Append("""
+            </div>
             <div class="sheet list"><table class=hosts aria-label="Hosts"><thead><tr>
             <th scope="col">Host</th><th scope="col">Status</th><th scope="col">Certificates</th>
             <th scope="col">Last report</th><th scope="col">FastACME version</th><th scope="col">Remote renewal</th>
@@ -132,6 +137,11 @@ internal static class DashboardPages
                 html.Append("<td data-label=\"Certificates\">–</td><td data-label=\"Last report\">–</td>")
                     .Append("<td data-label=\"FastACME version\">–</td><td data-label=\"Remote renewal\">–</td>")
                     .Append("<td data-label=\"Actions\" class=actions><span class=\"btn off\" aria-disabled=true>Details</span>");
+            }
+            if (!view.Actions)
+            {
+                html.Append("</td></tr>");
+                continue;
             }
             html.Append("<details class=menu name=row><summary class=\"btn icon\" aria-label=\"More actions for ")
                 .Append(E(host.Label ?? host.Id)).Append("\"><svg aria-hidden=true><use href=#more /></svg></summary><div>");
@@ -173,25 +183,21 @@ internal static class DashboardPages
                 html.Append("<dt>Hidden rows</dt><dd>").Append(host.Hidden)
                     .Append("<span class=hint>Rows with website names that this version does not show</span></dd>");
         }
-        html.Append("</dl></section><section class=card id=label><h3 id=label-title>Label</h3>")
-            .Append("<p id=label-help>Shown with this host's rows. Leave it empty to remove the label.</p>");
-        if (labelError != null)
-            html.Append("<p class=\"warn red\" role=alert>").Append(E(labelError)).Append("</p>");
-        html.Append("<form class=stack method=post action=\"/label\">").Append(Hidden("csrf", view.Token))
-            .Append(Hidden("client", host.Id))
-            .Append("<input type=text name=label aria-labelledby=label-title aria-describedby=label-help maxlength=")
-            .Append(CollectorStore.MaxLabel).Append(" autocomplete=off value=\"").Append(E(label ?? host.Label ?? ""))
-            .Append("\"><div class=row><button class=btn type=submit>Save label</button></div></form></section></div>");
+        html.Append("</dl></section>");
+        if (view.Actions)
+            AppendLabel(html, view, host, labelError, label);
+        html.Append("</div>");
 
         if (host.Paired)
         {
             html.Append("""
                 <h2 class=section>Certificates</h2>
-                <div class="sheet list"><table class=renewals aria-label="Certificates of this host"><thead><tr>
+                <div class="sheet list"><table class="renewals
+                """).Append(view.Actions ? "" : " view").Append("""
+                " aria-label="Certificates of this host"><thead><tr>
                 <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Challenge type</th>
-                <th scope="col">Renewal ID</th><th scope="col">Actions</th>
-                </tr></thead><tbody>
-                """);
+                <th scope="col">Renewal ID</th>
+                """).Append(view.Actions ? "<th scope=\"col\">Actions</th></tr></thead><tbody>" : "</tr></thead><tbody>");
             foreach (var entry in certificates)
             {
                 html.Append("<tr><th scope=row><bdi>").Append(E(entry.Row.Website))
@@ -200,9 +206,14 @@ internal static class DashboardPages
                     .Append("</td><td data-label=\"Challenge type\"><code>").Append(E(entry.Row.ChallengeType))
                     .Append("</code></td><td data-label=\"Renewal ID\">")
                     .Append(entry.RenewalId == null ? "–" : $"<code>{E(entry.RenewalId)}</code>")
-                    .Append("</td><td data-label=\"Actions\" class=actions>");
-                AppendRenewal(html, view, entry, hostPage: true);
-                html.Append("</td></tr>");
+                    .Append("</td>");
+                if (view.Actions)
+                {
+                    html.Append("<td data-label=\"Actions\" class=actions>");
+                    AppendRenewal(html, view, entry, hostPage: true);
+                    html.Append("</td>");
+                }
+                html.Append("</tr>");
             }
             if (certificates.Count == 0)
                 html.Append("<tr class=empty><td colspan=5>This host reports no certificates.</td></tr>");
@@ -216,6 +227,8 @@ internal static class DashboardPages
                 AppendRequests(html, view, host, commands);
         }
 
+        if (!view.Actions)
+            return Page(host.Label ?? "Host", "/hosts", view, html);
         html.Append("<h2 class=section>").Append(host.Paired ? "Revoke" : "Withdraw").Append("</h2><section class=card><p>")
             .Append(host.Paired
                 ? "Revoking removes this host's access, its certificate rows and its requests. The host must be " +
@@ -226,15 +239,29 @@ internal static class DashboardPages
         return Page(host.Label ?? "Host", "/hosts", view, html);
     }
 
+    private static void AppendLabel(StringBuilder html, PageView view, HostView host, string? error, string? label)
+    {
+        html.Append("<section class=card id=label><h3 id=label-title>Label</h3>")
+            .Append("<p id=label-help>Shown with this host's rows. Leave it empty to remove the label.</p>");
+        if (error != null)
+            html.Append("<p class=\"warn red\" role=alert>").Append(E(error)).Append("</p>");
+        html.Append("<form class=stack method=post action=\"/label\">").Append(Hidden("csrf", view.Token))
+            .Append(Hidden("client", host.Id))
+            .Append("<input type=text name=label aria-labelledby=label-title aria-describedby=label-help maxlength=")
+            .Append(CollectorStore.MaxLabel).Append(" autocomplete=off value=\"").Append(E(label ?? host.Label ?? ""))
+            .Append("\"><div class=row><button class=btn type=submit>Save label</button></div></form></section>");
+    }
+
     private static void AppendRequests(StringBuilder html, PageView view, HostView host,
         IReadOnlyList<QueuedCommand> commands)
     {
         html.Append("""
-            <div class="sheet list"><table class=requests aria-label="Requests for this host"><thead><tr>
+            <div class="sheet list"><table class="requests
+            """).Append(view.Actions ? "" : " view").Append("""
+            " aria-label="Requests for this host"><thead><tr>
             <th scope="col">Number</th><th scope="col">Request</th><th scope="col">Certificate</th>
-            <th scope="col">Status</th><th scope="col">Queued</th><th scope="col">Expires</th><th scope="col">Actions</th>
-            </tr></thead><tbody>
-            """);
+            <th scope="col">Status</th><th scope="col">Queued</th><th scope="col">Expires</th>
+            """).Append(view.Actions ? "<th scope=\"col\">Actions</th></tr></thead><tbody>" : "</tr></thead><tbody>");
         foreach (var command in commands.OrderByDescending(c => c.Sequence))
         {
             var sites = host.Certificates.Where(c => c.RenewalId == command.RenewalId).Select(c => c.Website).ToArray();
@@ -256,7 +283,13 @@ internal static class DashboardPages
                     new[] { command.Outcome.Reason, command.Outcome.Message }.Where(text => text != null)))).Append("</span>");
             html.Append("</td><td data-label=\"Queued\">").Append(Stamp(command.IssuedAt))
                 .Append("</td><td data-label=\"Expires\">").Append(Stamp(command.ExpiresAt))
-                .Append("</td><td data-label=\"Actions\" class=actions>");
+                .Append("</td>");
+            if (!view.Actions)
+            {
+                html.Append("</tr>");
+                continue;
+            }
+            html.Append("<td data-label=\"Actions\" class=actions>");
             if (command.Outcome == null)
             {
                 html.Append("<span class=inline>");
@@ -392,7 +425,7 @@ internal static class DashboardPages
     }
 
     // Sections appear in this order. A new section is one more entry.
-    private static IEnumerable<SettingsSection> SettingsSections(SettingsView settings, DateTimeOffset now)
+    private static IEnumerable<SettingsSection> SettingsSections(SettingsView settings, DateTimeOffset now, bool actions)
     {
         var certificate = settings.Certificate;
         int days = (int)Math.Floor((certificate.ExpiresAt - now.UtcDateTime).TotalDays);
@@ -404,12 +437,16 @@ internal static class DashboardPages
             $"</dd><dt>Paired hosts</dt><dd>{settings.PairedHosts} <a href=\"/hosts\">Manage hosts</a></dd>" +
             $"<dt>Stale after</dt><dd>{E(Dashboard.Duration(TimeSpan.FromHours(settings.StaleHours)))}" +
             "<span class=hint>Set with <code>serve --stale-after HOURS</code></span></dd>");
-        yield return new("dashboard", "Dashboard", "This site. Every request needs the dashboard password.",
+        yield return new("dashboard", "Dashboard", "This site. Everyone signs in with an account and a second step.",
             $"<dt>Address</dt><dd><code>{E(settings.Address)}</code></dd>" +
-            "<dt>Access mode</dt><dd>Password, user <code>collector</code>" +
-            "<span class=hint>Rotate the password with <code>dashboard-key</code></span></dd>" +
-            "<dt>Dashboard actions</dt><dd><span class=\"pill ok\">On</span>" +
-            "<span class=hint>Turn off with <code>dashboard-actions off</code></span></dd>");
+            $"<dt>Users</dt><dd>{settings.Users} <a href=\"/settings/users\">Manage users</a></dd>" +
+            "<dt>Passkeys</dt><dd>" + (settings.Origin == null
+                ? "<span class=\"pill none\">Not set up</span><span class=hint>Set the address with <code>dashboard-origin</code>. " +
+                  "It needs a host name and a trusted certificate</span>"
+                : $"<span class=\"pill ok\">On</span><span class=hint>At <code>{E(settings.Origin)}</code></span>") + "</dd>" +
+            "<dt>Dashboard actions</dt><dd>" + (actions
+                ? "<span class=\"pill ok\">On</span><span class=hint>Turn off with <code>dashboard-actions off</code></span>"
+                : "<span class=\"pill none\">Off</span><span class=hint>Turn on with <code>dashboard-actions on</code></span>") + "</dd>");
         yield return new("certificate", "TLS certificate", "Shared by the dashboard and the read-only API.",
             $"<dt>SHA-256 fingerprint</dt><dd><code class=fp>{E(certificate.Fingerprint)}</code></dd>" +
             $"<dt>Expires</dt><dd>{certificate.ExpiresAt.ToString("MMM d, yyyy", CultureInfo.InvariantCulture)} " +
@@ -435,12 +472,24 @@ internal static class DashboardPages
 
     public static string Settings(PageView view, SettingsView settings)
     {
-        var html = new StringBuilder("<div class=grid>");
-        foreach (var section in SettingsSections(settings, view.Now))
+        var html = SettingsTabs(view, "/settings").Append("<div class=grid>");
+        foreach (var section in SettingsSections(settings, view.Now, view.Actions))
             html.Append("<section class=card id=").Append(section.Id).Append("><h2>").Append(E(section.Title))
                 .Append("</h2><p>").Append(E(section.Summary)).Append("</p><dl>").Append(section.Body)
                 .Append("</dl></section>");
         return Page("Settings", "/settings", view, html.Append("</div>"));
+    }
+
+    // The parts of the settings. Viewers have only their own profile.
+    private static StringBuilder SettingsTabs(PageView view, string current)
+    {
+        var html = new StringBuilder();
+        if (!view.Administrator)
+            return html;
+        html.Append("<nav class=tabs aria-label=Settings>");
+        foreach (var (name, path) in new[] { ("General", "/settings"), ("Users", "/settings/users"), ("My profile", "/settings/profile") })
+            html.Append("<a href=\"").Append(path).Append(path == current ? "\" aria-current=page>" : "\">").Append(name).Append("</a>");
+        return html.Append("</nav>");
     }
 
     // A message in place of a page: a missing host, a refused form or a state error.
@@ -512,30 +561,44 @@ internal static class DashboardPages
     private static readonly (string Title, string Path)[] Navigation =
         [("Certificates", "/"), ("Hosts", "/hosts"), ("Settings", "/settings")];
 
-    private static string Page(string title, string current, PageView view, StringBuilder body, string? refresh = null)
+    private static string Page(string title, string current, PageView view, StringBuilder body, string? refresh = null,
+        bool script = false)
     {
-        var html = new StringBuilder(Head.Length + body.Length + 2048)
-            .Append("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
-            .Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>").Append(E(title))
-            .Append(" · FastACME Collector</title>").Append(Dashboard.Icons);
-        // The refresh target drops the query, so a confirmation is shown once.
-        if (refresh != null)
-            html.Append("<meta http-equiv=\"refresh\" content=\"60;url=").Append(refresh).Append("\">");
-        html.Append(Head).Append("<nav aria-label=\"Sections\">");
-        foreach (var (name, path) in Navigation)
-            html.Append("<a href=\"").Append(path).Append(path == current ? "\" aria-current=page>" : "\">").Append(name)
-                .Append("</a>");
-        html.Append("</nav></header>\n<main>");
+        // The refresh target drops the query, so a confirmation is shown once. Its marker keeps an
+        // open page from extending the session.
+        var html = Start(title, script, refresh == null ? "" : $"<meta http-equiv=\"refresh\" content=\"60;url={refresh}?refresh=1\">",
+            body.Length).Append("<header><h1>").Append(Dashboard.Logo).Append("</h1>");
+        if (view.User != null)
+        {
+            html.Append("<div class=who><nav aria-label=\"Sections\">");
+            foreach (var (name, path) in Navigation)
+                html.Append("<a href=\"").Append(path).Append(path == current ? "\" aria-current=page>" : "\">").Append(name)
+                    .Append("</a>");
+            html.Append("</nav><form method=post action=\"/logout\">").Append(Hidden("csrf", view.Token))
+                .Append("<a href=\"/settings/profile\">").Append(E(view.User))
+                .Append("</a><button class=btn type=submit>Sign out</button></form></div>");
+        }
+        html.Append("</header>\n<main>");
         foreach (var notice in view.Notices)
             html.Append("<p class=\"notice ").Append(notice.Tone).Append("\" role=status>").Append(E(notice.Text))
                 .Append("</p>");
         return html.Append(body).Append("</main></body></html>").ToString();
     }
 
-    // Styles, symbols and the heading. The certificate table keeps the look of the read-only page.
-    private const string Head = $$$"""
+    // The document up to the heading.
+    private static StringBuilder Start(string title, bool script, string meta = "", int length = 0)
+    {
+        var html = new StringBuilder(Styles.Length + length + 4096)
+            .Append("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+            .Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>").Append(E(title))
+            .Append(" · FastACME Collector</title>").Append(Dashboard.Icons).Append(meta);
+        if (script)
+            html.Append("<script src=\"/assets/sign-in.js\" defer></script>");
+        return html.Append("\n<style>\n").Append(Styles).Append(AccountStyles).Append("\n</style></head><body>\n").Append(Sprite);
+    }
 
-        <style>
+    // The certificate table keeps the look of the read-only page.
+    private const string Styles = """
         *{box-sizing:border-box} :root{color-scheme:light dark;--back:#f3f6fa;--sheet:#fff;--ink:#11283e;--copy:#344c62;--muted:#50657a;--line:#dce5ed;--head:#f8fafd;--accent:#096c81;--onaccent:#fff;--icon:#738fa6;--code:#edf2f7;--hover:#fafcff;--good:#07644c;--goodbg:#e6f7f0;--soon:#805400;--soonbg:#fff2c8;--red:#a72438;--redbg:#ffe9ec;--shade:0 3px 7px #15355406,0 12px 36px #15355405;--lift:0 4px 10px #1535540f,0 18px 44px #1535541f}
         body{margin:0;background:var(--back);color:var(--copy);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
         header,main{width:min(96%,1400px);margin:auto}main{padding-bottom:30px}
@@ -600,7 +663,7 @@ internal static class DashboardPages
         .hint{display:block;margin-top:4px;color:var(--muted);font-size:12.5px;font-weight:400}
         form.stack{display:grid;gap:16px;margin-top:20px}.card form.stack{margin-top:0}fieldset{display:grid;gap:10px;border:0;margin:0;padding:0;min-width:0}
         label{display:grid;gap:6px;color:var(--ink);font-weight:650}
-        input[type=text],input[type=password],input[type=number]{width:100%;min-height:38px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit}
+        input[type=text],input[type=password],input[type=number],input[type=email]{width:100%;min-height:38px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit}
         .choice{display:flex;gap:10px;align-items:flex-start;font-weight:600;padding:12px 14px;border:1px solid var(--line);border-radius:10px}
         .choice input{margin:3px 0 0;accent-color:var(--accent)}.choice small{font-weight:400;color:var(--muted);font-size:12.5px}
         .row{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px}.row.top{margin-top:20px}
@@ -625,11 +688,15 @@ internal static class DashboardPages
         .empty td{grid-column:1/-1}.empty td:before{content:none}td>*{max-width:100%}
         .grid{grid-template-columns:minmax(0,1fr)}.panel{padding:22px 18px}
         }@media(max-width:325px){.certs td:nth-child(2){flex-direction:column;align-items:start}}
-        </style></head><body>
+        """;
+
+    private const string Sprite = $$$"""
         <svg style="display:none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
         {{{Dashboard.Symbols}}}
           <symbol id="more" viewBox="0 0 20 20"><g fill="currentColor"><circle cx="4.5" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="15.5" cy="10" r="1.6"/></g></symbol>
+          <symbol id="key" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4.5"/><path d="m11.5 11.5 8-8M16 7l3 3M13.5 9.5l2 2"/></g></symbol>
+          <symbol id="phone" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10 6.5h4M9.5 12h1m3 0h1m-5 3.5h1m3 0h1"/></g></symbol>
         </svg>
-        <header><h1>{{{Dashboard.Logo}}}</h1>
+
         """;
 }
