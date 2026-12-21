@@ -13,10 +13,11 @@ namespace FastACME.Collector;
 
 // The request handler of the dashboard. In local mode it serves the certificate table at "/" to
 // this host and nothing else. In password mode people sign in with an account and get host,
-// settings and profile pages. With dashboard actions on, administrators can also pair, label and
-// revoke hosts and queue or cancel renewals.
+// settings and profile pages. Administrators manage users and email alerts. With dashboard actions
+// on, they can also pair, label and revoke hosts and queue or cancel renewals.
 internal sealed partial class DashboardSite(Options options, CollectorStore store, Func<X509Certificate2> certificate,
-    Action<string, string?>? log = null, TimeProvider? clock = null, Action<string, string>? signIns = null)
+    Action<string, string?>? log = null, TimeProvider? clock = null, Action<string, string>? signIns = null,
+    Alerts.IMailTransport? mail = null)
 {
     // The signed-in user of a request.
     private sealed record Visitor(Account Account, Session Session)
@@ -32,7 +33,10 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
         // The profile and user pages, handled by People.
         Profile, Email, Password, App, RemoveApp, AddPasskeyOptions, AddPasskey, RenamePasskey, RemovePasskey,
-        RecoveryCodes, RecoveryFile, EndSessions, Users, AddUser, ChangeUser
+        RecoveryCodes, RecoveryFile, EndSessions, Users, AddUser, ChangeUser,
+        // The email alert pages, handled by GetAlerts and PostAlerts.
+        Alerts, AlertSwitch, AlertRelay, AlertRelayRemove, AlertRules, AlertAdd, AlertRecipient, AlertConfirm,
+        AlertResend, AlertTest, AlertRemove
     }
 
     // Who may open a page. SignIn pages need no account and Setup pages one that is not complete yet.
@@ -71,6 +75,17 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/settings/users"] = new(Route.Users, Audience.Administrators),
         ["/settings/users/add"] = new(Route.AddUser, Audience.Administrators, Post: true),
         ["/settings/users/change"] = new(Route.ChangeUser, Audience.Administrators, Post: true),
+        ["/settings/alerts"] = new(Route.Alerts, Audience.Administrators),
+        ["/settings/alerts/add"] = new(Route.AlertAdd, Audience.Administrators, Post: true),
+        ["/settings/alerts/recipient"] = new(Route.AlertRecipient, Audience.Administrators, Post: true),
+        ["/settings/alerts/switch"] = new(Route.AlertSwitch, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/relay"] = new(Route.AlertRelay, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/relay/remove"] = new(Route.AlertRelayRemove, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/rules"] = new(Route.AlertRules, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/confirm"] = new(Route.AlertConfirm, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/resend"] = new(Route.AlertResend, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/test"] = new(Route.AlertTest, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/remove"] = new(Route.AlertRemove, Audience.Administrators, Get: false, Post: true),
         ["/settings/profile"] = new(Route.Profile, Audience.Everyone),
         ["/settings/profile/email"] = new(Route.Email, Audience.Everyone, Post: true),
         ["/settings/profile/password"] = new(Route.Password, Audience.Everyone, Post: true),
@@ -119,7 +134,18 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["disabled"] = "User disabled and signed out.",
         ["enabled"] = "User enabled.",
         ["signed-out"] = "The user's sessions were signed out.",
-        ["removed"] = "User removed."
+        ["removed"] = "User removed.",
+        ["alerts-on"] = "Email alerts are on. The collector applies the change within a minute.",
+        ["alerts-off"] = "Email alerts are off.",
+        ["relay-saved"] = "Mail relay saved. Send a test message from a recipient's page to check it.",
+        ["relay-removed"] = "Mail relay removed. Email alerts are off.",
+        ["rules-saved"] = "Rules saved.",
+        ["recipient-added"] = "Recipient added. Set a mail relay, then send the confirmation code.",
+        ["code-sent"] = "Confirmation code sent. It is valid for 24 hours.",
+        ["recipient-confirmed"] = "Address confirmed.",
+        ["recipient-saved"] = "Choices saved.",
+        ["recipient-removed"] = "Recipient removed.",
+        ["test-sent"] = "The relay accepted the test message."
     };
 
     private readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -227,7 +253,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             notices.Add(new(expiring));
         view = view with { Notices = notices };
 
-        var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status)) : null;
+        var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status),
+            page.Route is Route.AlertAdd or Route.AlertRecipient ? MaxChoiceBytes : MaxFormBytes) : null;
         if (post && form == null)
             return;
         switch (page.Route)
@@ -250,6 +277,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         if (page.Route is >= Route.Profile and <= Route.ChangeUser ||
             (page.Route == Route.Settings && !visitor.Administrator))
             await People(page.Route, context, view, visitor, form);
+        else if (page.Route is >= Route.Alerts and <= Route.AlertRemove)
+            await (form == null ? GetAlerts(page.Route, context, view) : PostAlerts(page.Route, context, view, visitor, form));
         else if (form == null)
             await Get(page.Route, context, view);
         else
@@ -481,7 +510,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
 
     // Reads a form post after checking that it comes from a page of this dashboard and carries the
     // expected token. A refused post is answered through the callback and null is returned.
-    private async Task<Dictionary<string, string>?> ReadForm(HttpContext context, string token, Func<int, Task> refuse)
+    private async Task<Dictionary<string, string>?> ReadForm(HttpContext context, string token, Func<int, Task> refuse,
+        int maxBytes = MaxFormBytes)
     {
         var request = context.Request;
         string origin = request.Headers.Origin.ToString();
@@ -494,15 +524,16 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return null;
         }
         if (request.ContentType?.Split(';')[0].Trim().Equals("application/x-www-form-urlencoded",
-                StringComparison.OrdinalIgnoreCase) != true || request.ContentLength is not (>= 0 and <= MaxFormBytes))
+                StringComparison.OrdinalIgnoreCase) != true || request.ContentLength is not >= 0 ||
+            request.ContentLength > maxBytes)
         {
-            await refuse(request.ContentLength > MaxFormBytes
+            await refuse(request.ContentLength > maxBytes
                 ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest);
             return null;
         }
         // The listener accepts no request bodies. A form post raises the limit for itself.
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
-            limit.MaxRequestBodySize = MaxFormBytes;
+            limit.MaxRequestBodySize = maxBytes;
         byte[] body = new byte[(int)request.ContentLength.Value];
         try
         {
@@ -598,7 +629,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
             hosts.Sum(OpenRequests), Assembly.GetExecutingAssembly().GetName().Version!.ToString(3), store.Origin,
-            Accounts.List().Count);
+            Accounts.List().Count, AlertSummary());
     }
 
     private static Task Write(HttpContext context, string html, int status = StatusCodes.Status200OK, bool script = false)

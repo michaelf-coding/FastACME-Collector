@@ -20,7 +20,8 @@ internal sealed record HostEntry(HostView Host, int OpenRequests);
 // Values of the settings page. KeyState is "present", "offline" or "missing".
 internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
     int PairedHosts, int StaleHours, string Address, CertificateFacts Certificate, string KeyState,
-    int HostsAllowingRenewal, int OpenRequests, string Version, string? Origin, int Users);
+    int HostsAllowingRenewal, int OpenRequests, string Version, string? Origin, int Users,
+    Alerts.AlertSettings? Alerts);
 
 // One card of the settings page. Body is HTML.
 internal sealed record SettingsSection(string Id, string Title, string Summary, string Body);
@@ -468,6 +469,8 @@ internal static partial class DashboardPages
             $"<dt>Hosts allowing renewal</dt><dd>{settings.HostsAllowingRenewal} of {settings.PairedHosts}</dd>" +
             $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>" +
             $"<dt>Collector version</dt><dd>{E(settings.Version)}</dd>");
+        yield return new("email", "Email alerts", "Mail about certificates, renewals and hosts that need attention.",
+            AlertSummary(settings.Alerts));
     }
 
     public static string Settings(PageView view, SettingsView settings)
@@ -487,7 +490,8 @@ internal static partial class DashboardPages
         if (!view.Administrator)
             return html;
         html.Append("<nav class=tabs aria-label=Settings>");
-        foreach (var (name, path) in new[] { ("General", "/settings"), ("Users", "/settings/users"), ("My profile", "/settings/profile") })
+        foreach (var (name, path) in new[] { ("General", "/settings"), ("Users", "/settings/users"),
+            ("Email alerts", "/settings/alerts"), ("My profile", "/settings/profile") })
             html.Append("<a href=\"").Append(path).Append(path == current ? "\" aria-current=page>" : "\">").Append(name).Append("</a>");
         return html.Append("</nav>");
     }
@@ -632,7 +636,7 @@ internal static partial class DashboardPages
         .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
         .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
         .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:32px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit;font-size:13px;font-weight:650;line-height:1.3;text-decoration:none;cursor:pointer;white-space:nowrap}
-        .btn:hover{border-color:var(--icon)}.btn:focus-visible,summary:focus-visible,a:focus-visible,input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+        .btn:hover{border-color:var(--icon)}.btn:focus-visible,summary:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
         .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--onaccent)}
         .btn.danger{color:var(--red)}.btn.danger.primary{background:var(--red);border-color:var(--red);color:var(--onaccent)}
         .btn.off{color:var(--muted);background:var(--head);cursor:default;border-color:var(--line)}
@@ -663,13 +667,23 @@ internal static partial class DashboardPages
         .hint{display:block;margin-top:4px;color:var(--muted);font-size:12.5px;font-weight:400}
         form.stack{display:grid;gap:16px;margin-top:20px}.card form.stack{margin-top:0}fieldset{display:grid;gap:10px;border:0;margin:0;padding:0;min-width:0}
         label{display:grid;gap:6px;color:var(--ink);font-weight:650}
-        input[type=text],input[type=password],input[type=number],input[type=email]{width:100%;min-height:38px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit}
+        input[type=text],input[type=password],input[type=number],input[type=email],select{width:100%;min-height:38px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit}
         .choice{display:flex;gap:10px;align-items:flex-start;font-weight:600;padding:12px 14px;border:1px solid var(--line);border-radius:10px}
         .choice input{margin:3px 0 0;accent-color:var(--accent)}.choice small{font-weight:400;color:var(--muted);font-size:12.5px}
         .row{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px}.row.top{margin-top:20px}
         .keybox{display:block;padding:12px 14px;border-radius:9px;background:var(--code);font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;color:var(--ink);user-select:all}
         .warn{margin:18px 0 0;padding:12px 14px;border-radius:10px;color:var(--soon);background:var(--soonbg);font-weight:600}
-        .warn.red{color:var(--red);background:var(--redbg)}.card>.warn{margin:0 0 14px}
+        .warn.red{color:var(--red);background:var(--redbg)}.card>.warn{margin:0 0 14px;color:var(--soon)}.card>.warn.red{color:var(--red)}.card .warn a:not(.btn){color:inherit;text-decoration:underline}
+        .bar.section{margin:28px 0 12px}.bar.section h2{margin:0}.bar .row{margin:0}.bar form,.row form{margin:0}h2 .pill{letter-spacing:0;vertical-align:2px;margin-left:6px}
+        .pair{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:12px}
+        .split{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;align-items:start}.split>.choices{grid-column:span 2}.split>.choices:only-child{grid-column:auto;width:min(100%,760px);margin:0 auto}
+        .more{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}.more summary{cursor:pointer;color:var(--red);font-weight:650}.more p{margin:0;color:var(--muted)}.card .more form.stack{margin-top:12px}
+        .presets{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted);font-weight:600}.legend{padding:0;margin-bottom:10px;font-size:15px;font-weight:700;color:var(--ink)}
+        .pick{display:flex;align-items:center;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;padding:9px 0;border-top:1px solid var(--line);color:var(--ink)}h3+.pick{margin-top:8px}
+        .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px}.seg label{display:block;position:relative}.seg input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+        .seg label>span{display:block;padding:6px 13px;font-size:13px;color:var(--muted);border-radius:7px}.seg input:checked+span{background:var(--accent);color:var(--onaccent)}.seg input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
+        .hostlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:4px 16px;max-height:320px;overflow:auto;padding:2px 4px}.tick{display:flex;gap:9px;align-items:center;font-weight:500;padding:5px 0;overflow-wrap:anywhere;min-width:0}.tick input{accent-color:var(--accent);margin:0;flex:none}
+        .recipients thead th:first-child{width:30%}.recipients thead th:last-child{width:calc(104px + 2 * var(--pad))}
         @media(prefers-color-scheme:dark){:root{--back:#0b141e;--sheet:#131f2c;--ink:#ecf3fa;--copy:#c7d7e6;--muted:#acc0d3;--line:#2a394b;--head:#192736;--accent:#70d9d5;--onaccent:#0b141e;--icon:#86a4bc;--code:#243648;--hover:#182b3a;--good:#79e7be;--goodbg:#113931;--soon:#ffdc73;--soonbg:#443518;--red:#ffa0ab;--redbg:#48232f;--lift:0 4px 10px #0006,0 18px 44px #0009}}
         @media(max-width:1180px){.certs thead th:first-child{width:16%}.certs thead th:nth-child(3){width:10%}.certs thead th:nth-child(6){width:8%}}
         @media(max-width:960px){
@@ -686,7 +700,7 @@ internal static partial class DashboardPages
         .certs td:nth-child(2){padding-top:14px}td.actions{padding:12px 14px;border-top:1px solid var(--line);justify-content:flex-end;gap:8px}
         td.actions:before{margin-right:auto}.actions>*+*{margin-left:0}
         .empty td{grid-column:1/-1}.empty td:before{content:none}td>*{max-width:100%}
-        .grid{grid-template-columns:minmax(0,1fr)}.panel{padding:22px 18px}
+        .grid,.split{grid-template-columns:minmax(0,1fr)}.split>.choices{grid-column:auto}.panel{padding:22px 18px}
         }@media(max-width:325px){.certs td:nth-child(2){flex-direction:column;align-items:start}}
         """;
 

@@ -1,6 +1,6 @@
 # Dashboard actions
 
-By default the dashboard only displays certificates. With dashboard actions on, [administrators](sign-in.md#users-and-roles) can also pair, label and revoke hosts and queue or cancel renewal requests from the browser. Everything else stays on the command line.
+By default the dashboard only displays certificates. With dashboard actions on, [administrators](sign-in.md#users-and-roles) can also pair, label and revoke hosts and queue or cancel renewal requests from the browser. [Email alerts](alerts.md#set-up-alerts-in-the-dashboard) and [users](sign-in.md#users-and-roles) are managed in Settings and do not need this option. Everything else stays on the command line.
 
 Dashboard actions are not part of Collector 1.3.0. Use a later release or [build from source](deployment.md#build-from-source).
 
@@ -30,7 +30,7 @@ Actions require [password mode](certificates.md#dashboard-access-mode), so that 
 | Set or clear a label | Host details | Nothing |
 | Revoke a host or withdraw an unused pairing key | Hosts, host details | Nothing |
 
-**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate and the state of remote renewal.
+**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate, the state of remote renewal and a summary of [email alerts](alerts.md#set-up-alerts-in-the-dashboard).
 
 The Hosts and Host details pages are also available to viewers and while actions are off. They then offer no changes. Creating a pairing key, setting a label, revoking and cancelling ask for the password or a passkey again when the last confirmation is older than 15 minutes.
 
@@ -43,14 +43,14 @@ The Hosts and Host details pages are also available to viewers and while actions
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/settings-dark.png">
-  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate and remote renewal." src="screenshots/settings.png">
+  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate, remote renewal and email alerts." src="screenshots/settings.png">
 </picture>
 
 On narrow screens, each table row becomes a card with the same actions.
 
 <img alt="Certificate cards on a phone, with the row menu of one card open." src="screenshots/certificates-mobile.png" width="320"> <img alt="The renewal request form on a phone." src="screenshots/request-renewal-mobile.png" width="320">
 
-These stay on the command line: the dashboard access mode and address, the TLS certificate, [email alerts](alerts.md), reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`.
+These stay on the command line: the dashboard access mode and address, the TLS certificate, reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`.
 
 ## Pair and revoke hosts
 
@@ -133,7 +133,7 @@ If you [sign on a separate machine](management.md#sign-commands-on-another-machi
 - **Sign-in.** Every request needs a session from a [sign-in with a second step](sign-in.md). Without one, known paths lead to the sign-in page, whether actions are on or off.
 - **Forms only.** A change is an HTML form post. These pages contain no script, and the content security policy forbids scripts, external resources and posts to other sites. The sign-in and profile pages load one script from the collector, for passkeys.
 - **Same-origin posts.** Each form carries a token derived from the sign-in and a secret that the process creates at startup. The collector also requires the `Origin` header to match the address the browser used and refuses posts that the browser marks as cross-site. After a restart, reload pages that were open before it.
-- **Small bodies.** A form post is limited to 16 KiB. Other requests may not carry a body.
+- **Small bodies.** A form post is limited to 16 KiB, or 128 KiB for the choices of an alert recipient, which can list every host. Other requests may not carry a body.
 - **Passphrase per renewal.** The management passphrase is sent with each renewal request and is never stored.
 
 With actions on, an administrator account protects more than a view. Whoever controls one can pair and revoke hosts, change labels and cancel requests. Queuing a renewal also needs the management passphrase. Certificate private keys and DNS credentials stay on the hosts, and the collector's own keys are never shown.

@@ -528,6 +528,9 @@ internal sealed partial class DashboardSite
             Route.Cancel => form.GetValueOrDefault("from") == "host" ? $"/host?client={value("client")}" : "/",
             Route.Revoke => $"/revoke?client={value("client")}",
             Route.ChangeUser => $"/settings/users/change?user={value("user")}&do={value("do")}",
+            Route.AlertRecipient or Route.AlertConfirm or Route.AlertResend or Route.AlertTest or Route.AlertRemove =>
+                $"/settings/alerts/recipient?address={value("address")}",
+            Route.AlertSwitch or Route.AlertRelay or Route.AlertRelayRemove or Route.AlertRules => "/settings/alerts",
             Route.RenamePasskey or Route.RemovePasskey => $"{context.Request.Path}?id={value("id")}",
             _ => context.Request.Path
         };

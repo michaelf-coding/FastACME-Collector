@@ -19,7 +19,7 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 **Remote renewal** is optional. Each host administrator decides whether to accept signed requests for existing renewals. [Enable it per host](#request-a-renewal) when you need to trigger a renewal from the collector.
 
-**Dashboard actions** are optional and off by default. [Turn them on](#dashboard-actions) to pair, label and revoke hosts and to request renewals from the browser.
+**Dashboard actions** are optional and off by default. [Turn them on](#dashboard-actions) to pair, label and revoke hosts, request renewals from the browser.
 
 ## Quick start
 
@@ -154,7 +154,7 @@ Collector can email you when a certificate is due for renewal or has expired, a 
 ./FastACME.Collector alerts on
 ```
 
-See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
+Administrators can also manage them in the dashboard under **Settings**, **Email alerts**. See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
 
 ## Dashboard access and TLS
 
@@ -186,7 +186,7 @@ The certificate table gains an Actions column, and the host pages gain the match
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
-  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate and remote renewal." src="docs/screenshots/settings.png">
+  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate, remote renewal and email alerts." src="docs/screenshots/settings.png">
 </picture>
 
 ## Security model
@@ -195,7 +195,7 @@ The first accepted report binds the client ID to the host's signing key. Protect
 
 Collector checks signatures, timestamps and nonces before saving a snapshot and replying. It can send [encrypted refusal reasons](docs/protocol.md#reason-codes). Some requests are dropped without a reply. FastACME 2.8.0 includes the send time in transfer IDs and can adopt a new [reporting key](docs/deployment.md#rotate-the-reporting-key) without pairing again. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
 
-The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. With [dashboard actions](docs/dashboard-actions.md) on, `serve` also signs the renewals that an administrator requests with the passphrase, and an administrator account is enough to pair and revoke hosts. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
+The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. With [dashboard actions](docs/dashboard-actions.md) on, `serve` also signs the renewals that an administrator requests with the passphrase, and an administrator account is enough to pair and revoke hosts. Administrators can also change who receives email alerts. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
 
 To report a vulnerability, follow the [security policy](SECURITY.md).
 

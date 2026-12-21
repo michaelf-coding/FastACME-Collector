@@ -50,6 +50,7 @@ try
     await Test.Section("accounts", () => AccountTests.Run(data.CreateSubdirectory("accounts").FullName));
     await Test.Section("sign-in", () => SignInTests.Run(data.CreateSubdirectory("sign-in").FullName));
     await Test.Section("dashboard actions", () => DashboardActionTests.Run(data.CreateSubdirectory("actions").FullName));
+    await Test.Section("dashboard alert pages", () => DashboardAlertTests.Run(data.CreateSubdirectory("alert-pages").FullName));
     if (OperatingSystem.IsWindows())
         await Test.Section("TLS identity key lifecycle", () => TlsTests.WindowsKeyFiles(data.CreateSubdirectory("keys").FullName));
     await Test.Section("TLS identity", () => TlsTests.Run(data.CreateSubdirectory("tls").FullName));
