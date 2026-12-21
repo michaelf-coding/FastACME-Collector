@@ -86,7 +86,7 @@ Setup performs these steps.
 
 ### Tray icon
 
-The icon shows whether the service is running. Its menu opens the dashboard and starts, stops or restarts the service. **Create pairing key** and **Show status and certificate fingerprint** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
+The icon shows whether the service is running. Windows places a new icon behind the **Show hidden icons** arrow of the taskbar; drag it onto the taskbar to keep it visible. Its menu opens the dashboard and starts, stops or restarts the service. **Create pairing key** and **Show status and certificate fingerprint** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
 
 The dashboard uses a self-signed certificate until you [install another one](certificates.md). Compare the certificate in the browser with the fingerprint from the status before accepting it.
 
