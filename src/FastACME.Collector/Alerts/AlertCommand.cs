@@ -32,8 +32,6 @@ internal static class AlertCommand
     public static async Task RunAsync(string[] args, IMailTransport? transport = null, TimeProvider? clock = null,
         TextWriter? output = null, Func<string, string>? readSecret = null)
     {
-        transport ??= new SmtpTransport();
-        var time = clock ?? TimeProvider.System;
         var write = output ?? Console.Out;
         var flags = new Dictionary<string, string>();
         var switches = new HashSet<string>();
@@ -85,7 +83,7 @@ internal static class AlertCommand
         var store = new CollectorStore(data);
         store.Settings(); // Requires an initialized collector.
         var alerts = new AlertStore(data);
-        var now = time.GetUtcNow();
+        var editor = new AlertEditor(store, alerts, transport ?? new SmtpTransport(), clock ?? TimeProvider.System);
         readSecret ??= prompt => Passphrase.Read(prompt);
 
         switch (action)
@@ -103,12 +101,7 @@ internal static class AlertCommand
                 }
                 return;
             case "on" or "off":
-                var toggled = alerts.Update(s =>
-                {
-                    if (action == "on" && s.Smtp == null)
-                        throw new CollectorException("Set a mail relay with alerts smtp first.");
-                    return s with { Enabled = action == "on" };
-                });
+                var toggled = editor.Switch(action == "on");
                 write.WriteLine(action == "off" ? "Alerts are off." : toggled.Recipients.Any(r => r.Confirmed)
                     ? "Alerts are on. serve applies the change within a minute."
                     : "Alerts are on, but no recipient is confirmed yet. Add one with alerts add.");
@@ -116,178 +109,87 @@ internal static class AlertCommand
             case "smtp":
                 if (switches.Contains("--clear"))
                 {
-                    alerts.Update(s => s with { Smtp = null, Enabled = false });
-                    alerts.SetPassword(null);
+                    editor.ClearRelay();
                     write.WriteLine("Mail relay removed. Alerts are off.");
                     return;
                 }
-                if (!int.TryParse(values[1], NumberStyles.None, CultureInfo.InvariantCulture, out int port))
-                    throw Options.InvalidArguments();
-                var security = values[2] switch
-                {
-                    "starttls" => SmtpSecurity.StartTls,
-                    "tls" => SmtpSecurity.Tls,
-                    "none" => SmtpSecurity.None,
-                    _ => throw Options.InvalidArguments()
-                };
-                var smtp = new SmtpSettings(values[0].ToLowerInvariant(), port, security, flags["--from"],
-                    flags.GetValueOrDefault("--user"), flags.GetValueOrDefault("--pin")?.Replace(":", "").ToUpperInvariant());
-                if (!AlertStore.Valid(AlertSettings.Default with { Smtp = smtp }))
-                    throw new CollectorException(security == SmtpSecurity.None && !AlertStore.IsLoopback(smtp.Host) &&
-                        smtp.Host != "localhost" ? "Use starttls or tls for a relay that is not on this machine."
-                        : "Check the relay host, port, sender address and certificate fingerprint.");
-                string? password = smtp.User == null ? null : readSecret("SMTP password");
-                alerts.Update(s => s with { Smtp = smtp });
-                alerts.SetPassword(password);
+                var smtp = AlertEditor.Relay(values[0], values[1], values[2], flags["--from"],
+                    flags.GetValueOrDefault("--user"), flags.GetValueOrDefault("--pin"));
+                editor.SetRelay(smtp, smtp.User == null ? null : readSecret("SMTP password"));
                 write.WriteLine("Mail relay saved. Check it with alerts test ADDRESS.");
                 return;
             case "rules":
-                var rules = alerts.Update(s => Rules(s, flags));
+                var rules = editor.SetRules(flags.GetValueOrDefault("--due-days"), flags.GetValueOrDefault("--digest-hour"),
+                    OnOff(flags.GetValueOrDefault("--hide-websites")), flags.GetValueOrDefault("--dashboard-url"));
                 write.Write(Status(rules, null, alerts.Password() != null, recipients: false));
                 return;
         }
 
-        string address = AlertStore.NormalizeAddress(values[0])
-            ?? throw new CollectorException("Use a single email address such as alerts@example.net.");
+        string address = AlertEditor.Address(values[0]);
         var settings = alerts.Load();
-        var existing = settings.Recipients.FirstOrDefault(r => string.Equals(r.Address, address,
-            StringComparison.OrdinalIgnoreCase));
+        var existing = AlertEditor.Find(settings, address);
         if (action != "add" && action != "test" && existing == null)
             throw new CollectorException("Unknown recipient. Run alerts status to list them.");
+        string? failure;
 
         switch (action)
         {
             case "add":
-                if (existing != null)
-                    throw new CollectorException("The address is already a recipient. Use alerts set to change it.");
-                var hosts = Hosts(store, flags.GetValueOrDefault("--hosts"));
-                var (added, code) = AlertStore.WithCode(new Recipient(address, false,
-                    Events(AlertCatalog.Defaults(), flags), hosts is { } h ? h.Length == 0 ? null : h : null, null),
-                    now);
-                settings = alerts.Update(s => s.Recipients.Length >= AlertSettings.MaxRecipients
-                    ? throw new CollectorException($"Use at most {AlertSettings.MaxRecipients} recipients.")
-                    : s.Recipients.Any(r => string.Equals(r.Address, address, StringComparison.OrdinalIgnoreCase))
-                        ? throw new CollectorException("The address is already a recipient.")
-                        : s with { Recipients = [.. s.Recipients, added] });
-                await SendConfirmation(settings, alerts, transport, address, code, write);
+                (settings, string code) = editor.Add(address, Events(AlertCatalog.Defaults(), flags),
+                    Hosts(flags.GetValueOrDefault("--hosts")));
+                if (settings.Smtp == null)
+                {
+                    write.WriteLine("Recipient added. Set a mail relay with alerts smtp, then run alerts resend to send " +
+                        "the confirmation code.");
+                    return;
+                }
+                failure = await editor.SendCode(settings, address, code, CancellationToken.None);
+                write.WriteLine(failure == null ? CodeSent(address) : "Recipient added, but the confirmation email " +
+                    $"failed: {failure}. Fix the relay, then run alerts resend.");
                 return;
             case "set":
-                var hostList = Hosts(store, flags.GetValueOrDefault("--hosts"));
-                alerts.Update(s => s with
+                editor.Save(address, r => r with
                 {
-                    Recipients = [.. s.Recipients.Select(r => r.Address != existing!.Address ? r : r with
-                    {
-                        Events = Events(r.Events, flags),
-                        Hosts = hostList == null ? r.Hosts : hostList.Length == 0 ? null : hostList
-                    })]
+                    Events = Events(r.Events, flags),
+                    Hosts = flags.TryGetValue("--hosts", out var hosts) ? Hosts(hosts) : r.Hosts
                 });
-                write.Write(Show(alerts.Load().Recipients.First(r => r.Address == existing!.Address)));
+                write.Write(Show(AlertEditor.Find(alerts.Load(), address)!));
                 return;
             case "show":
                 write.Write(Show(existing!));
                 return;
             case "remove":
-                alerts.Update(s => s with { Recipients = [.. s.Recipients.Where(r => r.Address != existing!.Address)] });
+                editor.Remove(address);
                 write.WriteLine("Recipient removed.");
                 return;
             case "confirm":
-                alerts.Update(s =>
-                {
-                    var current = s.Recipients.FirstOrDefault(r => r.Address == existing!.Address);
-                    if (current == null || current.Confirmed)
-                        throw new CollectorException("The address is already confirmed or was removed.");
-                    if (!AlertStore.Matches(current, values[1], now))
-                        throw new CollectorException("The code does not match or has expired. Run alerts resend.");
-                    return s with
-                    {
-                        Recipients = [.. s.Recipients.Select(r => r != current ? r
-                            : r with { Confirmed = true, CodeHash = null, CodeExpires = null })]
-                    };
-                });
+                editor.Confirm(address, values[1]);
                 write.WriteLine(settings.Enabled ? "Address confirmed. It receives alerts from now on."
                     : "Address confirmed. Turn alerts on with alerts on.");
                 return;
             case "resend":
-                if (existing!.Confirmed)
-                    throw new CollectorException("The address is already confirmed.");
-                var (renewed, fresh) = AlertStore.WithCode(existing, now);
-                settings = alerts.Update(s => s with
-                {
-                    Recipients = [.. s.Recipients.Select(r => r.Address == existing.Address ? renewed : r)]
-                });
-                await SendConfirmation(settings, alerts, transport, address, fresh, write);
-                return;
-            case "test":
                 if (settings.Smtp == null)
                     throw new CollectorException("Set a mail relay with alerts smtp first.");
-                try
-                {
-                    await transport.SendAsync(settings.Smtp, alerts.Password(), AlertMail.Test(settings, address),
-                        CancellationToken.None);
-                }
-                catch (Exception e) when (e is not CollectorException)
-                {
-                    throw new CollectorException($"The relay did not accept the message. {AlertService.Describe(e)}");
-                }
-                write.WriteLine($"Test message accepted by {settings.Smtp.Host} for {address}.");
+                (settings, string fresh) = editor.Renew(address);
+                failure = await editor.SendCode(settings, existing!.Address, fresh, CancellationToken.None);
+                write.WriteLine(failure == null ? CodeSent(existing.Address)
+                    : $"The confirmation email failed: {failure}. Fix the relay, then run alerts resend.");
+                return;
+            case "test":
+                failure = await editor.SendTest(settings, address, CancellationToken.None);
+                if (failure != null)
+                    throw new CollectorException($"The relay did not accept the message. {failure}");
+                write.WriteLine($"Test message accepted by {settings.Smtp!.Host} for {address}.");
                 return;
         }
     }
 
-    private static async Task SendConfirmation(AlertSettings settings, AlertStore alerts, IMailTransport transport,
-        string address, string code, TextWriter write)
-    {
-        if (settings.Smtp == null)
-        {
-            write.WriteLine("Recipient added. Set a mail relay with alerts smtp, then run alerts resend to send " +
-                "the confirmation code.");
-            return;
-        }
-        try
-        {
-            await transport.SendAsync(settings.Smtp, alerts.Password(), AlertMail.Confirmation(settings, address, code),
-                CancellationToken.None);
-            write.WriteLine($"Confirmation code sent to {address}. Run alerts confirm {address} CODE with the code " +
-                "from that email within 24 hours.");
-        }
-        catch (Exception e)
-        {
-            write.WriteLine($"Recipient added, but the confirmation email failed: {AlertService.Describe(e)}. " +
-                "Fix the relay, then run alerts resend.");
-        }
-    }
+    private static string CodeSent(string address) => $"Confirmation code sent to {address}. Run alerts confirm " +
+        $"{address} CODE with the code from that email within 24 hours.";
 
-    private static AlertSettings Rules(AlertSettings s, Dictionary<string, string> flags)
+    private static bool? OnOff(string? value) => value switch
     {
-        if (flags.TryGetValue("--due-days", out var days))
-        {
-            var parsed = days.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-                .Select(d => int.TryParse(d, NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : -1)
-                .Distinct().OrderDescending().ToArray();
-            if (parsed.Length is 0 or > 8 || parsed.Any(d => d is < 1 or > 365))
-                throw new CollectorException("Use 1 to 8 thresholds between 1 and 365 days, such as 30,14,7.");
-            s = s with { DueDays = parsed };
-        }
-        if (flags.TryGetValue("--digest-hour", out var hour))
-            s = s with
-            {
-                DigestHour = int.TryParse(hour, NumberStyles.None, CultureInfo.InvariantCulture, out int h) && h <= 23
-                    ? h : throw new CollectorException("Use an hour from 0 to 23.")
-            };
-        if (flags.TryGetValue("--hide-websites", out var hide))
-            s = s with { HideWebsites = OnOff(hide) };
-        if (flags.TryGetValue("--dashboard-url", out var url))
-            s = s with
-            {
-                DashboardUrl = url == "none" ? null : AlertStore.ValidDashboardUrl(url) ? url.TrimEnd('/') + "/"
-                    : throw new CollectorException("Use an https:// address without a query, such as " +
-                        "https://collector.example.net:9443/.")
-            };
-        return s;
-    }
-
-    private static bool OnOff(string value) => value switch
-    {
+        null => null,
         "on" => true,
         "off" => false,
         _ => throw Options.InvalidArguments()
@@ -302,24 +204,12 @@ internal static class AlertCommand
             if (flags.TryGetValue(flag, out var list))
                 foreach (var id in AlertCatalog.Expand(list))
                     events[id] = delivery;
-        foreach (var off in events.Where(e => e.Value == Delivery.Off).Select(e => e.Key).ToList())
-            events.Remove(off);
         return events;
     }
 
-    // Null leaves the filter unchanged. An empty array means every host.
-    private static string[]? Hosts(CollectorStore store, string? list)
-    {
-        if (list == null)
-            return null;
-        if (list == "all")
-            return [];
-        var ids = list.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct().ToArray();
-        var known = store.ClientViews().Select(v => v.Id).ToHashSet();
-        if (ids.Length == 0 || ids.Any(id => !known.Contains(id)))
-            throw new CollectorException("Use client IDs from status, separated by commas, or all.");
-        return ids;
-    }
+    // Null means every host.
+    private static string[]? Hosts(string? list) => list is null or "all" ? null
+        : [.. list.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct()];
 
     private static string Name(Delivery delivery) => delivery switch
     {

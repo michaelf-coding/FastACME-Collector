@@ -19,7 +19,7 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 **Remote renewal** is optional. Each host administrator decides whether to accept signed requests for existing renewals. [Enable it per host](#request-a-renewal) when you need to trigger a renewal from the collector.
 
-**Dashboard actions** are optional and off by default. [Turn them on](#dashboard-actions) to pair, label and revoke hosts and to request renewals from the browser.
+**Dashboard actions** are optional and off by default. [Turn them on](#dashboard-actions) to pair, label and revoke hosts, request renewals from the browser.
 
 ## Quick start
 
@@ -154,7 +154,7 @@ Collector can email you when a certificate is due for renewal or has expired, a 
 ./FastACME.Collector alerts on
 ```
 
-See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
+Administrators can also manage them in the dashboard under **Settings**, **Email alerts**. See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
 
 ## Update check
 
@@ -162,18 +162,20 @@ Once a day, Collector checks GitHub for newer releases of Collector and FastACME
 
 ## Dashboard access and TLS
 
-By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. The username is `collector`. Save the password printed by `dashboard-key` when you create or rotate it.
+By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. `dashboard-key` prints a setup password for the administrator `collector`. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
 
 ```sh
 ./FastACME.Collector dashboard-key
 ./FastACME.Collector dashboard-auth password
 ```
 
+Administrators can add users, who either administer the dashboard or only view it. Passkeys need a host name that browsers trust. On Linux, an included fail2ban jail blocks addresses that repeatedly fail to sign in. See [sign in to the dashboard](docs/sign-in.md). Collector 1.3.0 has a single password with HTTP Basic authentication instead.
+
 The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports. The API never changes state, and the dashboard does so only with dashboard actions on.
 
 ### Dashboard actions
 
-In password mode you can let signed-in users make changes from the browser. Actions are not part of Collector 1.3.0.
+In password mode you can let administrators make changes from the browser. Actions are not part of Collector 1.3.0.
 
 ```sh
 ./FastACME.Collector dashboard-actions on
@@ -184,11 +186,11 @@ In password mode you can let signed-in users make changes from the browser. Acti
   <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="docs/screenshots/certificates.png">
 </picture>
 
-The certificate table gains an Actions column, and the dashboard adds pages for hosts and settings. Signed-in users can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
+The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
-  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate and remote renewal." src="docs/screenshots/settings.png">
+  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate, remote renewal and email alerts." src="docs/screenshots/settings.png">
 </picture>
 
 ## Security model
@@ -197,7 +199,7 @@ The first accepted report binds the client ID to the host's signing key. Protect
 
 Collector checks signatures, timestamps and nonces before saving a snapshot and replying. It can send [encrypted refusal reasons](docs/protocol.md#reason-codes). Some requests are dropped without a reply. FastACME 2.8.0 includes the send time in transfer IDs and can adopt a new [reporting key](docs/deployment.md#rotate-the-reporting-key) without pairing again. The [protocol](docs/protocol.md) uses P-256, HPKE with HKDF-SHA256 and AES-GCM, and ECDSA signatures. It has **not been independently audited**. Network observers can see endpoints, timing, client IDs and packet sizes. Limit access to the reporting port with a firewall or VPN.
 
-The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. With [dashboard actions](docs/dashboard-actions.md) on, `serve` also signs the renewals that a signed-in user requests with the passphrase, and the dashboard password is enough to pair and revoke hosts. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
+The command line signs requests with a passphrase-protected management key. The `serve` process relays stored commands. With [dashboard actions](docs/dashboard-actions.md) on, `serve` also signs the renewals that an administrator requests with the passphrase, and an administrator account is enough to pair and revoke hosts. Administrators can also change who receives email alerts. Anyone with the key file and passphrase can request the enabled actions on every host that trusts that key. Certificate private keys and DNS credentials stay on the hosts.
 
 To report a vulnerability, follow the [security policy](SECURITY.md).
 
@@ -209,7 +211,8 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | --- | --- |
 | [Release notes](docs/release-notes/1.3.0.md) | Changes in Collector 1.3.0 and upgrade instructions |
 | [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, update check, folder migration, key rotation, backups and recovery |
-| [Access mode and TLS certificate](docs/certificates.md) | Dashboard password, certificate renewal, staging and import |
+| [Sign in to the dashboard](docs/sign-in.md) | Users, passkeys, authenticator apps, recovery, fail2ban and reverse proxies |
+| [Access mode and TLS certificate](docs/certificates.md) | Access mode, certificate renewal, staging and import |
 | [Dashboard actions](docs/dashboard-actions.md) | Pairing, labels, revocation and renewal requests from the browser |
 | [Email alerts](docs/alerts.md) | Mail relay, recipients and the alerts they receive |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |

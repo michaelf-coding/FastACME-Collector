@@ -2,7 +2,7 @@
 
 Collector can send email when a certificate is due for renewal or has expired, when a renewal fails or succeeds, when a host stops reporting, and when other events need attention. Alerts are off by default. The `serve` process evaluates them once a minute and sends mail through an SMTP relay that you configure.
 
-Each recipient chooses which alerts it receives. Every alert can arrive immediately or in a daily summary, or be turned off.
+Each recipient has its own choice of alerts. Every alert can arrive immediately or in a daily summary, or be turned off. Set alerts up [in the dashboard](#set-up-alerts-in-the-dashboard) or with the commands below. Both change the same settings.
 
 ## Alerts
 
@@ -34,6 +34,35 @@ When alerts are turned on, the first evaluation records the current state. It re
 
 FastACME renews certificates well before the first due threshold. A `certificate-due` alert therefore usually means that scheduled renewals are failing on the host, even for reporters that do not send renewal results.
 
+## Set up alerts in the dashboard
+
+In [password mode](certificates.md#dashboard-access-mode), [administrators](sign-in.md#users-and-roles) can manage alerts under **Settings**, **Email alerts**. The page asks for the password or a passkey again when the last confirmation is older than 15 minutes.
+
+1. Under **Mail relay**, enter the server, port, security and sender, and the user name and password if the relay needs them. Choose **Save relay**.
+2. Choose **Add recipient**, enter an address and choose **Off**, **Daily** or **Immediate** for each alert. **Defaults**, **Problems only**, **Everything** and **Nothing** fill in all choices at once. Limit the recipient to selected hosts if needed.
+3. Enter the confirmation code from the email that the address receives.
+4. Choose **Send test message** to check the relay again at any time.
+5. Return to **Email alerts** and choose **Turn alerts on**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/email-alerts-dark.png">
+  <img alt="The Email alerts page with the mail relay form, the rules and a table of three recipients, one of which awaits confirmation." src="screenshots/email-alerts.png">
+</picture>
+
+<img alt="The page of the recipient ops@example.net with a choice of Off, Daily or Immediate for each alert and the hosts to include." src="screenshots/alert-recipient.png">
+
+The relay password is stored on the collector and never shown. It must be entered again when the server, port, security, user name or certificate fingerprint changes, so a saved password is never sent to another relay. The dashboard sends at most 10 confirmation codes and test messages in 10 minutes.
+
+An administrator can change who receives alerts and turn them off. `serve` logs every change with the username and address, for example:
+
+```text
+Dashboard: mail relay set to smtp.example.net:587 by collector from 10.8.0.20.
+Dashboard: alert recipient ops@example.net added by collector from 10.8.0.20.
+Dashboard: email alerts turned on by collector from 10.8.0.20.
+```
+
+Passwords and confirmation codes are never logged. The sections below describe the same settings on the command line.
+
 ## Configure the relay
 
 Run alert commands as the collector account with the same `--data PATH` as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector alerts ...`. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`. On Linux with manually installed units, prefix each command with `sudo -u fastacme-collector` and add `--data /var/lib/fastacme-collector`.
@@ -44,7 +73,7 @@ Run alert commands as the collector account with the same `--data PATH` as `serv
 
 - **Security.** `starttls` requires STARTTLS, usually on port 587. `tls` uses implicit TLS, usually on port 465. `none` sends without encryption and is accepted only for a relay on the same machine (`localhost` or a loopback address).
 - **Relay certificate.** Collector validates the relay certificate against the system trust store. For an internal relay with a private certificate, add `--pin SHA256` with the SHA-256 fingerprint of the relay certificate instead.
-- **Password.** `--user` prompts for the password. It is stored in `alerts/smtp.password`, separate from the settings, with the same file permissions as other collector secrets. It is never shown. Run the `smtp` command again to change it.
+- **Password.** `--user` prompts for the password. It is stored in `alerts/smtp.password`, separate from the settings, with the same file permissions as other collector secrets. It is never shown. Run the `smtp` command again to change it. In the dashboard, leave the password empty to keep the saved one.
 
 Check the relay with a test message, then turn alerts on:
 
@@ -104,8 +133,8 @@ Alert state is kept in the `alerts` folder of the data directory:
 
 | File | Contents | Written by |
 | --- | --- | --- |
-| `settings.json` | Relay, rules and recipients | `alerts` commands |
-| `smtp.password` | Relay password | `alerts smtp` |
+| `settings.json` | Relay, rules and recipients | `alerts` commands, dashboard |
+| `smtp.password` | Relay password | `alerts smtp`, dashboard |
 | `runtime.json` | Last evaluated state, waiting mail and daily summary | `serve` |
 
 `serve` reads the settings at every evaluation, so changes apply within a minute without a restart. Turning alerts off clears `runtime.json`, so turning them on again starts with a new baseline.

@@ -118,8 +118,7 @@ internal static class UpdateCheckTests
         var clock = new TestClock();
         var store = new CollectorStore(directory, clock);
         store.Initialize(0);
-        string password = store.RotatePassword();
-        store.SetDashboardAuth("password");
+        string password = store.Accounts.ResetFirst();
         string id = Report(store, clock, "2.8.0");
         Report(store, clock, "2.9.0");
         bool security = false, fail = false;
@@ -130,68 +129,67 @@ internal static class UpdateCheckTests
         using var cert = store.LoadCertificate();
         var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false);
         var log = new List<string>();
-        await using var app = CollectorServer.Create(options, store, cert, null, (line, _) => log.Add(line), clock, checker);
+        await using var app = CollectorServer.Create(options, store, cert, null, (line, _) => log.Add(line), clock, updates: checker);
         await app.StartAsync();
-        string origin = app.Urls.Single().TrimEnd('/');
-        using var client = new HttpClient(new SocketsHttpHandler
-        {
-            UseProxy = false, AllowAutoRedirect = false,
-            SslOptions = { RemoteCertificateValidationCallback = (_, server, _, _) => cert.Equals(server) }
-        }) { BaseAddress = new Uri(origin) };
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-            Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
-        async Task<(HttpStatusCode Status, string Body, string? Location)> Post(string action, string token)
-        {
-            var request = new HttpRequestMessage(HttpMethod.Post, "/updates")
-            {
-                Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["csrf"] = token, ["action"] = action })
-            };
-            request.Headers.Add("Origin", origin);
-            using var response = await client.SendAsync(request);
-            return (response.StatusCode, await response.Content.ReadAsStringAsync(), response.Headers.Location?.OriginalString);
-        }
+        using var user = new DashboardBrowser(app, cert);
+        async Task<string> Get(string path) => (await user.Get(path)).Body;
+        Task<Answer> Post(string action, string token, DashboardBrowser? browser = null) => (browser ?? user).Post("/settings/updates",
+            new() { ["csrf"] = token, ["action"] = action });
         static int Count(string text, string part) => Regex.Count(text, Regex.Escape(part));
 
-        string page = await client.GetStringAsync("/");
+        string page = await Get("/");
         Check(!page.Contains(" is available") && !page.Contains("class=\"update"), "nothing shown before the first check");
         await checker.CheckAsync(CancellationToken.None);
-        page = await client.GetStringAsync("/");
+        page = await Get("/");
         Check(page.Contains("<p class=\"notice info\" role=status>FastACME Collector 1.4.0 is available. <a href=\"" +
             "https://github.com/michaelf-coding/FastACME-Collector/releases/tag/v1.4.0\">Release notes</a></p>"),
             "collector update on the read-only page");
         Check(Count(page, "<a class=\"update\"") == 1 && page.Contains(">2.9.0 available</a>"), "outdated host on the read-only page");
         Check((await Post("off", "")).Status == HttpStatusCode.NotFound, "no change from the read-only page");
 
-        store.SetDashboardActions(true);
+        store.SetDashboardAuth("password");
         // The stored mode is read again after one second.
         await Task.Delay(1100);
+        await user.SetUp("collector", password, clock);
         foreach (string path in new[] { "/", "/hosts", $"/host?client={id}" })
         {
-            page = await client.GetStringAsync(path);
+            page = await Get(path);
             Check(page.Contains("Collector 1.4.0 is available.") && Count(page, "<a class=\"update\"") == 1, "updates on " + path);
         }
-        page = await client.GetStringAsync("/settings");
+        page = await Get("/settings");
         Check(page.Contains("1 host on an older version") && page.Contains("value=off>Turn off") && page.Contains("1.3.0"),
             "settings section");
         string token = Regex.Match(page, "name=csrf value=\"([^\"]+)\"").Groups[1].Value;
+        var invited = await user.Submit("/settings/users/add", "/settings/users/add", ("username", "viewer"), ("email", ""), ("role", "viewer"));
+        using (var viewer = new DashboardBrowser(app, cert))
+        {
+            await viewer.SetUp("viewer", Regex.Match(invited.Body, ">([A-Za-z0-9_-]{43})<").Groups[1].Value, clock);
+            Check((await viewer.Get("/hosts")).Body.Contains(">2.9.0 available</a>"), "viewers see updates");
+            Check((await Post("off", await viewer.Token("/settings/profile"), viewer)).Status == HttpStatusCode.Forbidden &&
+                store.Updates().Enabled, "administrators only");
+        }
         Check((await Post("off", "wrong")).Status == HttpStatusCode.Forbidden && store.Updates().Enabled, "form token required");
         Check((await Post("other", token)).Status == HttpStatusCode.BadRequest, "unknown action");
 
         security = true;
         Check(await Post("check", token) is { Status: HttpStatusCode.SeeOther, Location: "/settings?done=updates-checked" },
             "check from the settings page");
-        page = await client.GetStringAsync("/");
+        page = await Get("/");
         Check(page.Contains("<p class=\"notice\" role=status>FastACME Collector 1.4.0 (security release) is available.") &&
             page.Contains("<a class=\"update security\"") && page.Contains(">2.9.0 security update</a>"), "security release marked");
+        clock.UtcNow += TimeSpan.FromMinutes(16);
+        Check(await Post("off", token) is { Location: "/confirm?next=%2Fsettings" } && store.Updates().Enabled &&
+            (await Post("check", token)).Location == "/settings?done=updates-checked", "only a change needs a recent sign-in");
+        await user.Submit("/confirm", "/confirm", ("password", DashboardBrowser.Password), ("next", "/settings"));
         fail = true;
         Check(await Post("check", token) is { Status: HttpStatusCode.OK } failed && Count(failed.Body, "notice failed") == 2 &&
             failed.Body.Contains("&lt;offline&gt;"), "failed check shown");
 
         Check(await Post("off", token) is { Location: "/settings?done=updates-off" } && !store.Updates().Enabled &&
             log.Any(line => line.StartsWith("Dashboard: update check turned off by collector from ")), "turned off");
-        page = await client.GetStringAsync("/");
+        page = await Get("/");
         Check(!page.Contains(" is available") && !page.Contains("class=\"update"), "nothing shown while off");
-        Check((await client.GetStringAsync("/settings?done=updates-off")).Contains("value=on>Turn on"), "can be turned on again");
+        Check((await Get("/settings?done=updates-off")).Contains("value=on>Turn on"), "can be turned on again");
         Check(await Post("on", token) is { Location: "/settings?done=updates-on" } && store.Updates().Enabled, "turned on");
     }
 

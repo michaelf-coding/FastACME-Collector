@@ -38,6 +38,11 @@ if [ "$1" = configure ]; then
         else
             deb-systemd-invoke start "$unit" >/dev/null || true
         fi
+        # Loads the filter and jail for dashboard sign-ins.
+        if systemctl is-active --quiet fail2ban.service; then
+            systemctl reload fail2ban.service >/dev/null 2>&1 ||
+                deb-systemd-invoke restart fail2ban.service >/dev/null || true
+        fi
     fi
 
     if [ -e /etc/systemd/system/$unit ]; then

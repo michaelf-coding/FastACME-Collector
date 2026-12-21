@@ -84,20 +84,27 @@ internal sealed class AlertStore(string data)
         return Encoding.UTF8.GetString(files.Read(PasswordFile));
     }
 
-    public void SetPassword(string? password)
+    // Replaces or removes the relay together with its password. Removing it turns alerts off. The
+    // old password is deleted before a new relay is stored, so it is never sent to that relay.
+    public void SetRelay(SmtpSettings? relay, string? password)
     {
         files.Create();
         files.Check();
         using var guard = files.Lock();
-        if (password == null)
-        {
-            if (files.Exists(PasswordFile))
-                files.Delete(PasswordFile);
-        }
-        else
-        {
-            files.Write(PasswordFile, Encoding.UTF8.GetBytes(password));
-        }
+        var settings = Load();
+        bool keep = relay?.User != null && password == null && settings.Smtp is { } current &&
+            relay with { From = current.From } == current && files.Exists(PasswordFile);
+        if (relay?.User != null && string.IsNullOrEmpty(password) && !keep)
+            throw new AlertInputException("Enter the relay password. It is required again when the server, port, " +
+                "security, user name or certificate fingerprint changes.");
+        var updated = settings with { Smtp = relay, Enabled = relay != null && settings.Enabled };
+        if (!Valid(updated))
+            throw new CollectorException("The alert settings are not valid.");
+        if (!keep && files.Exists(PasswordFile))
+            files.Delete(PasswordFile);
+        files.Write(SettingsFile, JsonSerializer.SerializeToUtf8Bytes(updated, Json));
+        if (!keep && relay?.User != null)
+            files.Write(PasswordFile, Encoding.UTF8.GetBytes(password!));
     }
 
     // Creates a confirmation code for an address and stores its hash. Returns the code.

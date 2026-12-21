@@ -9,7 +9,7 @@ These commands do not affect reporters. The reporting key and all pairings stay 
 | Mode | Behavior |
 | --- | --- |
 | `local` | Default. Loopback requests need no password. Requests from other addresses receive `404`. |
-| `password` | Every request needs HTTP Basic authentication, including loopback requests. The username is `collector`. |
+| `password` | Everyone [signs in](sign-in.md) with an account and a second step, including on loopback. |
 
 ```sh
 ./FastACME.Collector dashboard-key
@@ -17,13 +17,13 @@ These commands do not affect reporters. The reporting key and all pairings stay 
 ./FastACME.Collector dashboard-auth local
 ```
 
-`dashboard-key` prints a new password once and invalidates the previous one. `dashboard-auth password` is refused until a password exists. `status` shows the stored mode.
+`dashboard-key` creates or resets the administrator `collector` and prints a setup password for the first sign-in. `dashboard-auth password` is refused until an administrator exists. `status` shows the stored mode. See [sign in to the dashboard](sign-in.md) for users, passkeys and recovery.
 
-The dashboard is read-only in both modes. In password mode, `dashboard-actions on` lets signed-in users make changes from the browser, and `dashboard-auth local` is then refused until `dashboard-actions off`. See [dashboard actions](dashboard-actions.md).
+The dashboard is read-only in both modes. In password mode, `dashboard-actions on` lets administrators make changes from the browser, and `dashboard-auth local` is then refused until `dashboard-actions off`. See [dashboard actions](dashboard-actions.md).
 
 `serve --remote-dashboard` still forces password mode for that process, whatever the stored mode is. A non-loopback `--web-listen` address requires password mode, stored or forced, and `serve` refuses to start otherwise. If the mode changes to `local` while `serve` listens on a non-loopback address, remote requests receive `404` until the mode changes back.
 
-A local reverse proxy makes remote users appear local. Use password mode behind a proxy and on shared hosts. If the stored mode cannot be read, the dashboard requires the password.
+A local reverse proxy makes remote users appear local. Use password mode behind a proxy and on shared hosts. If the stored mode cannot be read, the dashboard requires a sign-in.
 
 ## Self-signed certificate
 

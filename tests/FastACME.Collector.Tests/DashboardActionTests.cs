@@ -1,6 +1,5 @@
 using System.Buffers.Text;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -27,7 +26,7 @@ internal static class DashboardActionTests
         Check(!store.DashboardActions() && !store.ActionsMode && store.Status().Contains("Dashboard actions: off"),
             "actions off by default");
         Reject(() => store.SetDashboardActions(true), "actions need password mode");
-        store.RotatePassword();
+        store.Accounts.ResetFirst();
         Reject(() => store.SetDashboardActions(true), "actions need the stored password mode");
         store.SetDashboardAuth("password");
         store.SetDashboardActions(true);
@@ -63,7 +62,7 @@ internal static class DashboardActionTests
         var clock = new TestClock();
         var store = new CollectorStore(directory, clock);
         store.Initialize(0);
-        string password = store.RotatePassword();
+        string setup = store.Accounts.ResetFirst();
         store.SetDashboardAuth("password");
         store.CreateManagementKey(Passphrase);
         byte[] managementKey = File.ReadAllBytes(Path.Combine(directory, "management", "management.pub"));
@@ -107,64 +106,33 @@ internal static class DashboardActionTests
             (line, _) => { lock (log) log.Add(line); }, clock);
         await app.StartAsync();
         string origin = app.Urls.Single().TrimEnd('/');
-        HttpClient Client(bool signedIn = true)
-        {
-            var client = new HttpClient(new SocketsHttpHandler
-            {
-                UseProxy = false,
-                AllowAutoRedirect = false,
-                SslOptions = { RemoteCertificateValidationCallback = (_, server, _, _) => cert.Equals(server) }
-            }) { BaseAddress = new Uri(origin) };
-            if (signedIn)
-                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-                    Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
-            return client;
-        }
-        using var user = Client();
-        using var guest = Client(signedIn: false);
-        async Task<(HttpStatusCode Status, string Body, HttpResponseMessage Response)> Get(HttpClient client, string path)
-        {
-            var response = await client.GetAsync(path);
-            return (response.StatusCode, await response.Content.ReadAsStringAsync(), response);
-        }
-        // Sends a form the way a browser does. Null header values leave the header out.
-        async Task<(HttpStatusCode Status, string Body, string? Location)> Post(string path,
-            Dictionary<string, string> fields, string? from = "", string? site = "same-origin",
-            string type = "application/x-www-form-urlencoded", HttpClient? client = null)
-        {
-            var request = new HttpRequestMessage(HttpMethod.Post, path)
-            {
-                Content = new ByteArrayContent(Encoding.UTF8.GetBytes(string.Join('&', fields.Select(field =>
-                    $"{Uri.EscapeDataString(field.Key)}={Uri.EscapeDataString(field.Value)}"))))
-            };
-            request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(type);
-            // The server closes a connection whose request body it did not read.
-            request.Headers.ConnectionClose = true;
-            if (from != null)
-                request.Headers.TryAddWithoutValidation("Origin", from.Length == 0 ? origin : from);
-            if (site != null)
-                request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", site);
-            using var response = await (client ?? user).SendAsync(request);
-            return (response.StatusCode, await response.Content.ReadAsStringAsync(),
-                response.Headers.Location?.OriginalString);
-        }
+        using var user = new DashboardBrowser(app, cert);
+        using var guest = new DashboardBrowser(app, cert);
+        await user.SetUp("collector", setup, clock);
+        Task<Answer> Get(DashboardBrowser client, string path) => client.Get(path);
+        Task<Answer> Post(string path, Dictionary<string, string> fields, string? from = "", string? site = "same-origin",
+            string type = "application/x-www-form-urlencoded", DashboardBrowser? client = null) =>
+            (client ?? user).Post(path, fields, from, site, type);
 
-        // Read-only by default: one page, two icons and no forms.
+        // Read-only by default: the host pages offer no changes.
         var page = await Get(user, "/");
-        Check(page.Status == HttpStatusCode.OK && !page.Body.Contains("Actions") && !page.Body.Contains("<form") &&
+        Check(page.Status == HttpStatusCode.OK && !page.Body.Contains(">Actions<") && !page.Body.Contains("/renew") &&
             page.Body.Contains("a.example") && page.Body.Contains("rel=\"icon\" href=\"/favicon.ico\""),
             "read-only page without actions");
-        Check(Policy(page.Response).Contains("form-action 'none'") && Policy(page.Response).Contains("img-src 'self'") &&
-            page.Response.Headers.GetValues("Referrer-Policy").Single() == "no-referrer", "read-only page policy");
-        foreach (string path in new[] { "/hosts", "/settings", "/pair", "/host?client=" + managed, "/revoke?client=" + managed })
+        Check(Policy(page.Response).Contains("img-src 'self'") && !Policy(page.Response).Contains("script"), "page policy");
+        foreach (string path in new[] { "/hosts", "/settings", "/host?client=" + managed })
+            Check(await Get(user, path) is { Status: HttpStatusCode.OK } answer && !answer.Body.Contains("/revoke") && !answer.Body.Contains("/pair") &&
+                !answer.Body.Contains("action=\"/label\""), "no actions while they are off: " + path);
+        foreach (string path in new[] { "/pair", "/revoke?client=" + managed, $"/renew?client={managed}&renewal=renewal-a" })
         {
-            Check((await Get(user, path)).Status == HttpStatusCode.NotFound, "no action page while actions are off: " + path);
-            Check((await Get(guest, path)).Status == HttpStatusCode.Unauthorized, "known path asks for the password: " + path);
+            Check(await Get(user, path) is { Status: HttpStatusCode.NotFound } answer && answer.Body.Contains("Dashboard actions are off"),
+                "no action page while actions are off: " + path);
+            Check((await Get(guest, path)).Location == "/login?next=" + Uri.EscapeDataString(path), "known path asks to sign in: " + path);
         }
         Check((await Get(guest, "/unknown")).Status == HttpStatusCode.NotFound, "unknown path");
         Check((await Post("/revoke", new() { ["client"] = plain, ["csrf"] = "x" })).Status == HttpStatusCode.NotFound &&
             store.Host(plain) != null, "no form posts while actions are off");
-        var icon = await guest.GetAsync("/favicon.ico");
+        var icon = (await guest.Get("/favicon.ico")).Response;
         byte[] iconBytes = await icon.Content.ReadAsByteArrayAsync();
         Check(icon.IsSuccessStatusCode && icon.Content.Headers.ContentType?.MediaType == "image/x-icon" &&
             iconBytes.AsSpan(0, 4).SequenceEqual<byte>([0, 0, 1, 0]) && icon.Headers.CacheControl?.MaxAge > TimeSpan.Zero,
@@ -172,7 +140,7 @@ internal static class DashboardActionTests
         var image = await Get(guest, "/favicon.svg");
         Check(image.Status == HttpStatusCode.OK && image.Body.StartsWith("<svg ", StringComparison.Ordinal) &&
             image.Response.Content.Headers.ContentType?.MediaType == "image/svg+xml", "vector icon");
-        Check((await user.SendAsync(new(HttpMethod.Put, "/favicon.ico"))).StatusCode == HttpStatusCode.NotFound,
+        Check((await user.Send(new(HttpMethod.Put, "/favicon.ico"))).Status == HttpStatusCode.NotFound,
             "other methods");
 
         // Another instance stands for the command line. The running server follows within a second.
@@ -187,9 +155,9 @@ internal static class DashboardActionTests
         Check(Policy(page.Response).Contains("form-action 'self'") && !Policy(page.Response).Contains("script") &&
             page.Response.Headers.GetValues("Referrer-Policy").Single() == "same-origin" &&
             page.Response.Headers.CacheControl?.NoStore == true && !page.Body.Contains("<script"), "action page policy");
-        Check((await Get(guest, "/hosts")).Status == HttpStatusCode.Unauthorized &&
-            (await Post("/revoke", new() { ["client"] = plain }, client: guest)).Status == HttpStatusCode.Unauthorized,
-            "action pages and posts need the password");
+        Check((await Get(guest, "/hosts")).Location == "/login?next=%2Fhosts" &&
+            (await Post("/revoke", new() { ["client"] = plain }, client: guest)).Location == "/login" && store.Host(plain) != null,
+            "action pages and posts need a sign-in");
 
         var hosts = await Get(user, "/hosts");
         Check(hosts.Status == HttpStatusCode.OK && hosts.Body.Contains("2 hosts paired. 1 pairing key waiting") &&
@@ -241,7 +209,7 @@ internal static class DashboardActionTests
         bool refused;
         try
         {
-            refused = (await Post("/label", Form(("client", managed), ("label", new string('x', 9000))))).Status ==
+            refused = (await Post("/label", Form(("client", managed), ("label", new string('x', 17_000))))).Status ==
                 HttpStatusCode.RequestEntityTooLarge;
         }
         catch (HttpRequestException)
@@ -302,7 +270,7 @@ internal static class DashboardActionTests
             command.ExpiresAt - command.IssuedAt == TimeSpan.FromHours(24), "renewal queued");
         page = await Get(user, queued.Location!);
         Check(page.Body.Contains("Renewal request queued.") && page.Body.Contains("<span class=\"pill wait\">Queued</span>") &&
-            page.Body.Contains("action=\"/cancel\"") && page.Body.Contains("content=\"60;url=/\""), "queued renewal shown");
+            page.Body.Contains("action=\"/cancel\"") && page.Body.Contains("content=\"60;url=/?refresh=1\""), "queued renewal shown");
         Check((await Post("/renew", Renewal("renewal-a", Passphrase))).Status == HttpStatusCode.Conflict &&
             store.Commands(managed)!.Count == 1, "one open renewal per certificate");
         var delivered = Send("poll").Commands.Single();
@@ -377,7 +345,7 @@ internal static class DashboardActionTests
                 log.Any(line => line.Contains("form token mismatch")) &&
                 log.Any(line => line.Contains("not sent by this dashboard")), "changes and refusals logged");
             Check(log.All(line => line.StartsWith("Dashboard: ", StringComparison.Ordinal)) &&
-                !log.Any(line => line.Contains(Passphrase) || line.Contains(password) || line.Contains(token)),
+                !log.Any(line => line.Contains(Passphrase) || line.Contains(DashboardBrowser.Password) || line.Contains(token)),
                 "log lines carry no secrets");
         }
 
@@ -385,8 +353,8 @@ internal static class DashboardActionTests
         new CollectorStore(directory).SetDashboardActions(false);
         await Task.Delay(1100);
         Check((await Post("/label", Form(("client", managed), ("label", "Late")))).Status == HttpStatusCode.NotFound &&
-            (await Get(user, "/hosts")).Status == HttpStatusCode.NotFound && store.Host(managed)!.Label == "Web <prod>" &&
-            !(await Get(user, "/")).Body.Contains("Actions"), "actions off again");
+            !(await Get(user, "/hosts")).Body.Contains("/pair") && store.Host(managed)!.Label == "Web <prod>" &&
+            !(await Get(user, "/")).Body.Contains(">Actions<"), "actions off again");
         await app.StopAsync();
     }
 

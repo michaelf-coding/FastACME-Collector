@@ -168,7 +168,7 @@ The package performs these steps.
 3. Creates the collector keys with a random UDP reporting port, unless the directory already holds a collector.
 4. Enables and starts `fastacme-collector.service`. The [unit](../deploy/fastacme-collector.service) restricts the process and keeps the dashboard on `127.0.0.1:9443`.
 
-The installation prints the dashboard address and the reporting port. The package leaves the firewall unchanged. Allow the UDP port from your reporter networks.
+The installation prints the dashboard address and the reporting port. The package leaves the firewall unchanged. Allow the UDP port from your reporter networks. With fail2ban, which apt installs as a recommended package, a [jail](sign-in.md#fail2ban) blocks addresses that repeatedly fail to sign in to the dashboard.
 
 ### Run commands with fastacme-collector
 
@@ -257,7 +257,7 @@ Use the same drop-in for the API unit when its `--listen` address is on the tunn
 
 ### Logs
 
-`serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads, storage warnings and [changes made from the dashboard](dashboard-actions.md#logs). Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
+`serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads, storage warnings and [changes made from the dashboard](dashboard-actions.md#logs) and [sign-ins](sign-in.md#logs). Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Sign-in entries are counted separately. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
 
 If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.3.0/` directory.
 
@@ -275,7 +275,7 @@ If you need the API, [authorize a reader](api.md#authorize-one-reader) before en
 ./FastACME.Collector update-check on
 ```
 
-Without `on` or `off`, `update-check` checks immediately and prints the result, even while the daily check is off. A running `serve` follows the setting within five minutes and needs no restart. With [dashboard actions](dashboard-actions.md) on, the Settings page has the same controls.
+Without `on` or `off`, `update-check` checks immediately and prints the result, even while the daily check is off. A running `serve` follows the setting within five minutes and needs no restart. In password mode, administrators have the same controls on the Settings page.
 
 The check needs outbound HTTPS to `github.com` and to the `githubusercontent.com` hosts that GitHub redirects downloads to. It downloads the [signed manifest](update-manifest.md) of the latest release and ignores it when the signature is not valid. The request contains the collector version in the `User-Agent` header and nothing about the hosts or certificates. Without internet access, turn the check off to keep the failed attempts out of the log.
 
@@ -285,7 +285,7 @@ FastACME has its own daily check on each host. See [update notifications](https:
 
 Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.
 
-Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and then `dashboard-auth password`. Password mode requires HTTP Basic authentication on every dashboard request, including loopback. The username is `collector`. The generated password is printed once. Rerunning `dashboard-key` rotates it immediately. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
+Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and then `dashboard-auth password`. In password mode everyone [signs in](sign-in.md) with an account and a second step, including on loopback. `dashboard-key` prints the setup password for the first administrator, `collector`. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
 
 The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The systemd unit and the Windows service cannot read the management key, so renewals from the browser also need [access to it](dashboard-actions.md#let-the-service-read-the-management-key).
 
@@ -304,6 +304,7 @@ For direct access over a VPN, also set `--web-listen` to the private interface I
 | `management` | Management public key and, for local signing, the encrypted private key |
 | `rows` | Certificate rows that `serve` publishes for the read API |
 | `alerts` | [Email alert](alerts.md) settings, the mail relay password and delivery state |
+| `accounts` | [Dashboard users](sign-in.md) with their password hashes, passkeys and authenticator app secrets |
 
 **Before running the new binary**, review `command list` if you use management, cancel unwanted requests and let active renewals finish. Pause the reporters and back up their state, binaries and service settings with permissions intact. Stop the optional API and the collector. Prevent scheduled tasks or service wrappers from restarting them. Make and verify an encrypted backup of the **whole data directory**. Keep the previous binaries, service definitions and local overrides with that backup. Use the same account and data directory throughout the upgrade. Skip `init` on existing installations.
 
@@ -414,6 +415,6 @@ Collector reserves the `.tmp-` prefix for temporary files and removes abandoned 
 
 To roll back, stop both processes and restore the previous binaries, unit or task settings and matching pre-upgrade data together. Keep the newer data separate. **Collector 1.2.0 rejects client records rewritten by 1.3.0** and can show `missing or invalid client state` with no dashboard rows for the affected clients. Versions before 1.2.0 also expect a different folder layout. Collector 1.0 can reject records written by 1.1, even on reporting-only installations. Reconcile any changes since the backup before reopening access.
 
-Without `--data`, the data directory is the value of the `FASTACME_COLLECTOR_DATA` environment variable or, when the variable is not set, `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management`, `rows` and `alerts` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux. On Windows, the owner must be the collector account, the collector service account, SYSTEM, Administrators or TrustedInstaller, and no other account may have access. The collector refuses to run with a folder that fails these checks and names the folder in the error. After restoring a backup for the Windows service, run `service-access` from an elevated prompt to apply the access rules of the [installer](#windows-installer) again.
+Without `--data`, the data directory is the value of the `FASTACME_COLLECTOR_DATA` environment variable or, when the variable is not set, `FastACME-Collector` in the account's local application data directory. With `--data PATH`, it is `PATH`. The `state`, `clients`, `management`, `rows`, `alerts` and `accounts` folders inside it are described in [the folder layout](#upgrade-to-the-separated-folder-layout). Keep them on a local disk. Preserve the private Windows ACL or Linux mode `0700`. Each folder must be owned by root or the collector account on Linux. On Windows, the owner must be the collector account, the collector service account, SYSTEM, Administrators or TrustedInstaller, and no other account may have access. The collector refuses to run with a folder that fails these checks and names the folder in the error. After restoring a backup for the Windows service, run `service-access` from an elevated prompt to apply the access rules of the [installer](#windows-installer) again.
 
-Stop both processes before making a consistent, encrypted backup of the whole data directory. Restore it with the original account permissions. A restored backup can bring back revoked clients and older replay state. Review `status` and repeat any affected revocations before reopening access. Review `command list` and cancel restored commands that should not run, including completed work that is back in the queue. On each managed host, verify the restored consent and allowed actions. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery. If the restored TLS certificate has expired, run `renew-cert`.
+Stop both processes before making a consistent, encrypted backup of the whole data directory. Restore it with the original account permissions. A restored backup can bring back revoked clients, older replay state, removed dashboard users and used recovery codes. Review `status` and repeat any affected revocations before reopening access. Review `command list` and cancel restored commands that should not run, including completed work that is back in the queue. On each managed host, verify the restored consent and allowed actions. Loss of the reporting identity requires fresh pairings. Verify the TLS fingerprint again after recovery. If the restored TLS certificate has expired, run `renew-cert`.

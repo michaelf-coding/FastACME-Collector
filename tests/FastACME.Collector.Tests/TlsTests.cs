@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -117,7 +116,7 @@ internal static class TlsTests
         Reject(() => store.SetDashboardAuth("password"), "password mode without a password");
         Check(store.DashboardAuth() == "local", "rejected mode change leaves the mode");
 
-        string password = store.RotatePassword();
+        string password = store.Accounts.ResetFirst();
         using var source = new CertificateSource(store);
         await using var app = CollectorServer.Create(local, store, source.Leaf, source);
         await app.StartAsync();
@@ -128,11 +127,10 @@ internal static class TlsTests
         new CollectorStore(directory).SetDashboardAuth("password");
         Check(store.DashboardAuth() == "password" && store.Status().Contains("Dashboard auth mode: password"), "mode stored");
         await Task.Delay(1100);
-        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.Unauthorized, "password mode applies without restart");
-        using var authenticated = Client(app);
-        authenticated.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-            Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
-        Check((await authenticated.GetAsync("/")).IsSuccessStatusCode, "password accepted");
+        using var user = new DashboardBrowser(app);
+        Check((await user.Get("/")).Location == "/login", "password mode applies without restart");
+        await user.SetUp("collector", password);
+        Check((await user.Get("/")).Status == HttpStatusCode.OK, "signed in");
         CollectorServer.CheckListener(exposed, store);
 
         File.WriteAllText(Path.Combine(directory, "state", "settings.json"), "{");

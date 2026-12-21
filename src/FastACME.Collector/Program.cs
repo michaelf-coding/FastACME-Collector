@@ -25,6 +25,15 @@ internal static class Program
           dashboard-auth local|password [--data PATH]
                                                    Select the dashboard access mode
           dashboard-actions on|off [--data PATH]   Allow or stop changes from the dashboard (password mode only)
+          dashboard-origin URL|--clear [--data PATH]
+                                                   Set the dashboard address that passkeys belong to,
+                                                   such as https://collector.example.net:9443
+          dashboard-user ACTION ... [--data PATH]  Manage the people who can sign in to the dashboard:
+                list
+                add NAME [--role administrator|viewer] [--email ADDRESS]
+                reset NAME                         Clear the sign-in and print a new setup password
+                disable|enable|remove NAME
+                sign-out NAME|--all
           update-check [--data PATH]               Check for new FastACME and Collector releases now
           update-check on|off [--data PATH]        Turn the daily check in serve on or off (default on)
           key [--label TEXT] [--data PATH]         Print a single-use client key valid for 15 minutes
@@ -33,7 +42,8 @@ internal static class Program
           rotate-reporting-key [--data PATH]       Create a new reporting key and keep accepting the old one
           rotate-reporting-key --retire [--force] [--data PATH]
                                                    Stop accepting the previous reporting key
-          dashboard-key [--data PATH]              Set or rotate the password for username collector
+          dashboard-key [--data PATH]              Create or reset the administrator collector and
+                                                   print the setup password
           manage-key [--data PATH]                 Create or show the key that signs host commands
           show ID [--data PATH]                    Show renewals, management state and commands of a client
           csr ID RENEWAL [--data PATH]             Print the signing request a host created for a renewal
@@ -52,7 +62,8 @@ internal static class Program
           import-signature --in FILE --signature FILE [--data PATH]
                                                    Queue an exported command with its signature
           serve [--data PATH] [--listen IP] [--port N]
-                [--web-listen IP] [--web-port N] [--remote-dashboard] [--stale-after HOURS]
+                [--web-listen IP] [--web-port N] [--remote-dashboard] [--trusted-proxy IP]
+                [--stale-after HOURS]
           api --readers PATH [--data PATH] [--listen IP] [--port N] (default 127.0.0.1:49743)
           service-access [--data PATH]             Windows: let the installed service and administrators
                                                    use the data directory
@@ -66,11 +77,14 @@ internal static class Program
         UDP reporting defaults to all IPv4 interfaces. The HTTPS dashboard at
         https://127.0.0.1:9443 accepts only local requests in local mode.
         Password mode, set with dashboard-auth password or forced by
-        --remote-dashboard, requires the password from dashboard-key for
-        every dashboard request, including local requests. Running
-        processes load a renewed or imported certificate within a second.
-        The dashboard is read-only unless dashboard-actions on allows signed-in
-        users to pair, label and revoke hosts and to queue or cancel renewals.
+        --remote-dashboard, requires a sign-in for every request, including
+        local requests. The first sign-in uses the setup password from
+        dashboard-key or dashboard-user, which is valid for 7 days, and asks
+        for a new password and a second step. Running processes load a renewed
+        or imported certificate within a second. The dashboard is read-only
+        unless dashboard-actions on allows administrators to pair, label and
+        revoke hosts and to queue or cancel renewals. With --trusted-proxy, the
+        client address comes from the X-Forwarded-For header of that proxy.
         Once a day serve downloads the signed release information of FastACME and
         FastACME Collector from github.com. It never installs an update.
         The dashboard marks hosts that have not reported for 48 hours, or for
@@ -190,14 +204,14 @@ internal static class Program
                 case "dashboard-auth":
                     store.SetDashboardAuth(options.Arguments[0]);
                     Console.WriteLine(options.Arguments[0] == "password"
-                        ? "Password mode. Every dashboard request needs the password from dashboard-key."
+                        ? "Password mode. Everyone signs in to the dashboard with an account and a second step."
                         : "Local mode. Loopback clients need no password. A local reverse proxy makes remote " +
                           "users appear local, so keep password mode behind a proxy.");
                     break;
                 case "dashboard-actions":
                     store.SetDashboardActions(options.Arguments[0] == "on");
                     Console.WriteLine(options.Arguments[0] == "on"
-                        ? "Dashboard actions on. Signed-in users can pair, label and revoke hosts and queue or " +
+                        ? "Dashboard actions on. Administrators can pair, label and revoke hosts and queue or " +
                           "cancel renewals. Queuing a renewal also needs the management passphrase."
                         : "Dashboard actions off. The dashboard is read-only.");
                     break;
@@ -217,7 +231,20 @@ internal static class Program
                             "keys use the new key. See docs/deployment.md for moving existing hosts.");
                     break;
                 case "dashboard-key":
-                    Console.WriteLine(store.RotatePassword());
+                    string setup = store.Accounts.ResetFirst();
+                    store.Accounts.Note(AccountStore.FirstAccount, "user-reset", CommandLine);
+                    PrintSetup(AccountStore.FirstAccount, setup);
+                    break;
+                case "dashboard-user":
+                    ManageUsers(options, store.Accounts);
+                    break;
+                case "dashboard-origin":
+                    string? origin = store.SetDashboardOrigin(options.Clear ? null : options.Arguments[0]);
+                    Console.WriteLine(origin == null ? "Address cleared. Passkeys work only on this host at https://localhost."
+                        : $"Passkeys work at {origin}. Browsers must trust the certificate for this name.");
+                    if (store.Accounts.List().Any(account => account.Passkeys.Length > 0))
+                        Console.Error.WriteLine("Passkeys created for another host name no longer work. Users can sign in " +
+                            "with their password and an authenticator app or recovery code, or be reset with dashboard-user reset.");
                     break;
                 case "revoke":
                     store.Revoke(options.Id!);
@@ -384,6 +411,55 @@ internal static class Program
         }
     }
 
+    // The place of a change that was not made in a browser.
+    private const string CommandLine = "command line";
+
+    private static void ManageUsers(Options options, AccountStore accounts)
+    {
+        string name = options.Arguments.FirstOrDefault() ?? "";
+        switch (options.Action)
+        {
+            case "list":
+                Console.Write(accounts.Describe());
+                return;
+            case "add":
+                string password = accounts.Add(name, options.Role ?? Account.ViewerRole, options.Email);
+                accounts.Note(name, "user-added", CommandLine);
+                PrintSetup(name, password);
+                return;
+            case "reset":
+                password = accounts.Reset(name);
+                accounts.Note(name, "user-reset", CommandLine);
+                PrintSetup(name, password);
+                return;
+            case "remove":
+                accounts.Remove(name);
+                Console.WriteLine($"User {name} removed.");
+                return;
+            case "sign-out":
+                foreach (var user in options.All ? accounts.List().Select(account => account.Name) : [name])
+                {
+                    accounts.SignOut(user);
+                    accounts.Note(user, "user-signed-out", CommandLine);
+                }
+                Console.WriteLine(options.All ? "All users signed out." : $"User {name} signed out.");
+                return;
+            default:
+                bool disable = options.Action == "disable";
+                accounts.SetDisabled(name, disable);
+                accounts.Note(name, disable ? "user-disabled" : "user-enabled", CommandLine);
+                Console.WriteLine($"User {name} {(disable ? "disabled and signed out" : "enabled")}.");
+                return;
+        }
+    }
+
+    // The password is the only line on standard output, so a script can read it.
+    private static void PrintSetup(string name, string password)
+    {
+        Console.WriteLine(password);
+        Console.Error.WriteLine($"Setup password for user {name}, valid for one sign-in within 7 days.");
+    }
+
     private static void RunCommand(Options options, CollectorStore store)
     {
         var arguments = options.Arguments;
@@ -428,16 +504,17 @@ internal static class Program
     private static async Task ServeAsync(Options options, CollectorStore store)
     {
         var (port, pkcs8) = store.Settings();
+        store.Upgrade(moveManagementKey: false);
         CollectorServer.CheckListener(options, store);
         store.ReportingKeys();
-        store.Upgrade(moveManagementKey: false);
         store.PublishAll();
         foreach (var warning in store.ExposureWarnings(api: false))
             EventLog.Write(warning);
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
         var updates = new UpdateChecker(store, TimeProvider.System, EventLog.Write);
-        await using var app = CollectorServer.Create(options, store, source.Leaf, source, EventLog.Write, updates: updates);
+        await using var app = CollectorServer.Create(options, store, source.Leaf, source, EventLog.Write,
+            signIns: EventLog.SignIn, updates: updates);
         using var stop = WindowsService.Stopping.Register(app.Lifetime.StopApplication);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
@@ -483,7 +560,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     int Days = CollectorStore.DefaultDays, string[]? Names = null, bool Stage = false, bool Activate = false,
     string? Key = null, string? Pfx = null, bool Staged = false, string? Export = null, string? Input = null,
     string? Output = null, string? Signature = null, string? Label = null, bool Clear = false, bool Retire = false,
-    int StaleHours = Dashboard.DefaultStaleHours, bool WindowsService = false)
+    int StaleHours = Dashboard.DefaultStaleHours, bool WindowsService = false, IPAddress? TrustedProxy = null,
+    string? Role = null, string? Email = null, bool All = false)
 {
     // Selects the data directory when --data is absent. Installers set it for the service data directory.
     public const string DataVariable = "FASTACME_COLLECTOR_DATA";
@@ -493,7 +571,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
         "sign-command", "import-signature", "label", "rotate-reporting-key", "dashboard-actions", "service-access",
-        "update-check"
+        "dashboard-user", "dashboard-origin", "update-check"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -503,6 +581,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
         ["cancel"] = 1, ["list"] = 0
     };
 
+    private static readonly string[] UserActions = ["list", "add", "reset", "disable", "enable", "remove", "sign-out"];
+
     // Positional values after the client ID.
     public string[] Arguments => Values ?? [];
 
@@ -510,6 +590,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     {
         string? command = null, data = null, readers = null, certificate = null, key = null, pfx = null;
         string? export = null, input = null, output = null, signature = null, label = null;
+        string? role = null, email = null;
+        IPAddress? proxy = null;
         IPAddress listen = IPAddress.Any, webListen = IPAddress.Loopback;
         int port = 0, webPort = 9443, hours = 48, days = CollectorStore.DefaultDays, stale = Dashboard.DefaultStaleHours;
         var flags = new HashSet<string>();
@@ -522,7 +604,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             bool flag = arg is "--data" or "--readers" or "--listen" or "--port" or "--web-listen" or "--web-port"
                 or "--remote-dashboard" or "--force" or "--cert" or "--ttl" or "--days" or "--name" or "--stage"
                 or "--activate" or "--key" or "--pfx" or "--staged" or "--export" or "--in" or "--out" or "--signature"
-                or "--label" or "--clear" or "--retire" or "--stale-after" or "--windows-service";
+                or "--label" or "--clear" or "--retire" or "--stale-after" or "--windows-service"
+                or "--trusted-proxy" or "--role" or "--email" or "--all";
             if (flag && !flags.Add(arg) && arg != "--name")
                 throw InvalidArguments();
             switch (arg)
@@ -569,6 +652,22 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                         throw InvalidArguments();
                     label = args[i];
                     break;
+                case "--role" when ++i < args.Length:
+                    role = args[i];
+                    if (role is not (Account.AdministratorRole or Account.ViewerRole))
+                        throw InvalidArguments();
+                    break;
+                case "--email" when ++i < args.Length:
+                    if (string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
+                        throw InvalidArguments();
+                    email = args[i];
+                    break;
+                case "--trusted-proxy" when ++i < args.Length:
+                    if (!IPAddress.TryParse(args[i], out proxy))
+                        throw InvalidArguments();
+                    if (proxy.IsIPv4MappedToIPv6)
+                        proxy = proxy.MapToIPv4();
+                    break;
                 case "--stale-after" when ++i < args.Length:
                     if (!int.TryParse(args[i], out stale) || stale is < 1 or > 8760)
                         throw InvalidArguments();
@@ -605,13 +704,14 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                         throw InvalidArguments();
                     break;
                 case "--remote-dashboard" or "--force" or "--stage" or "--activate" or "--staged" or "--clear" or "--retire"
-                    or "--windows-service":
+                    or "--windows-service" or "--all":
                     break;
                 case var _ when !flag && command is null && Commands.Contains(arg):
                     command = arg;
                     break;
                 case var _ when !flag && command is "revoke" or "show" or "csr" or "command" or "dashboard-auth" or "label"
-                    or "dashboard-actions" or "update-check":
+                    or "dashboard-actions" or "dashboard-user" or "dashboard-origin"
+                    or "update-check":
                     values.Add(arg);
                     break;
                 default:
@@ -628,7 +728,14 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             action = values[0];
             values.RemoveAt(0);
         }
-        if (command is "revoke" or "show" or "csr" or "label" || (action != null && action != "list"))
+        if (command == "dashboard-user")
+        {
+            if (values.Count == 0 || !UserActions.Contains(values[0]))
+                throw InvalidArguments();
+            action = values[0];
+            values.RemoveAt(0);
+        }
+        else if (command is "revoke" or "show" or "csr" or "label" || (action != null && action != "list"))
         {
             if (values.Count == 0 || Protocol.Decode(values[0], 16) == null)
                 throw InvalidArguments();
@@ -636,7 +743,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             values.RemoveAt(0);
         }
         int expected = command is "csr" or "dashboard-auth" or "dashboard-actions" ? 1
-            : command == "label" ? (flags.Contains("--clear") ? 0 : 1)
+            : command is "label" or "dashboard-origin" ? (flags.Contains("--clear") ? 0 : 1)
+            : command == "dashboard-user" ? (action == "list" || flags.Contains("--all") ? 0 : 1)
             : command == "update-check" ? Math.Min(values.Count, 1)
             : action != null ? Actions[action] : 0;
         if (values.Count != expected || values.Any(value => !Protocol.IsValid(value, 128)) ||
@@ -648,22 +756,25 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
 
         if (command is null ||
             ((command == "api") != (readers != null)) ||
-            (command != "serve" && flags.Any(s => s is "--web-listen" or "--web-port" or "--remote-dashboard")) ||
+            (command != "serve" && flags.Any(s => s is "--web-listen" or "--web-port" or "--remote-dashboard"
+                or "--trusted-proxy")) ||
             (command is not ("serve" or "api") && flags.Contains("--listen")) ||
             (command is not ("serve" or "api" or "init") && flags.Contains("--port")) ||
             (command != "init" && flags.Contains("--port") && port == 0) ||
             (action != "renew" && command != "rotate-reporting-key" && flags.Contains("--force")) ||
             (command == "rotate-reporting-key" && flags.Contains("--force") && !flags.Contains("--retire")) ||
             (command != "rotate-reporting-key" && flags.Contains("--retire")) ||
-            (command != "key" && label != null) || (command != "label" && flags.Contains("--clear")) ||
+            (command != "key" && label != null) || (command is not ("label" or "dashboard-origin") && flags.Contains("--clear")) ||
             (command != "serve" && flags.Contains("--stale-after")) ||
+            ((command != "dashboard-user" || action != "add") && (role != null || email != null)) ||
+            ((command != "dashboard-user" || action != "sign-out") && flags.Contains("--all")) ||
             (command is not ("serve" or "api") && flags.Contains("--windows-service")) ||
             ((action == "install-certificate") != (certificate != null) && command != "import-cert") ||
             (command == "import-cert" && (certificate != null) == (pfx != null)) ||
             (command != "import-cert" && pfx != null) || (key != null && pfx != null) ||
             (command is not ("import-cert" or "sign-command") && key != null) ||
             (command == "sign-command" && (key == null || key == "-")) ||
-            (export != null && (action is null or "list" or "cancel")) ||
+            (export != null && (command != "command" || action is "list" or "cancel")) ||
             (command == "import-signature" && (input == null || signature == null)) ||
             (command != "import-signature" && signature != null) ||
             (command is not ("sign-command" or "import-signature") && input != null) ||
@@ -675,7 +786,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             (command != "server-cert" && flags.Contains("--staged")) ||
             (flags.Contains("--activate") && (command != "renew-cert" || flags.Contains("--days") ||
                 names.Count > 0 || flags.Contains("--stage"))) ||
-            (action is null or "list" or "cancel" && flags.Contains("--ttl")))
+            ((command != "command" || action is "list" or "cancel") && flags.Contains("--ttl")))
             throw InvalidArguments();
 
         if (command == "api")
@@ -694,7 +805,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             flags.Contains("--remote-dashboard"), readers, action, [.. values], flags.Contains("--force"),
             certificate, hours, days, names.Count == 0 ? null : [.. names], flags.Contains("--stage"),
             flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature,
-            label, flags.Contains("--clear"), flags.Contains("--retire"), stale, flags.Contains("--windows-service"));
+            label, flags.Contains("--clear"), flags.Contains("--retire"), stale, flags.Contains("--windows-service"), proxy,
+            role, email, flags.Contains("--all"));
     }
 
     public static string DefaultData()

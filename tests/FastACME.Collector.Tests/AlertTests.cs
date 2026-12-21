@@ -296,7 +296,7 @@ internal static class AlertTests
                 new("new@example.net", false, all, null, new byte[32], clock.UtcNow.AddDays(1)),
             ]
         });
-        alerts.SetPassword("relay password");
+        alerts.SetRelay(smtp, "relay password");
         await service.TickAsync(CancellationToken.None);
         Check(transport.Sent.Count == 1 && transport.Sent[0].To == "ops@example.net" &&
             transport.Text(0).Contains("example.org"), "instant alert to confirmed recipient with matching hosts");

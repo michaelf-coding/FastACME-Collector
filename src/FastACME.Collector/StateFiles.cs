@@ -8,14 +8,16 @@ namespace FastACME.Collector;
 
 // A private folder under the data directory. The state folder holds the collector identity,
 // the TLS identity and command queues. Separate folders hold the management key, client
-// secrets and the published certificate rows, so that each process unit can be given access
-// to only the folders it needs. A Windows service also keeps its log in a folder of its own.
+// secrets, dashboard accounts and the published certificate rows, so that each process unit can
+// be given access to only the folders it needs. A Windows service also keeps its log in a folder
+// of its own.
 internal sealed class StateFiles(string data, string name = StateFiles.State)
 {
     public const string State = "state";
     public const string Management = "management";
     public const string Clients = "clients";
     public const string Published = "rows";
+    public const string Accounts = "accounts";
     public const string Logs = "logs";
     public const string Alerts = "alerts";
 
@@ -138,6 +140,7 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         Management => "Management key directory",
         Clients => "Client directory",
         Published => "Published rows directory",
+        Accounts => "Account directory",
         Logs => "Log directory",
         Alerts => "Alert directory",
         _ => "State directory"
