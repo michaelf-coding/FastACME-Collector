@@ -69,6 +69,15 @@ internal sealed partial class CollectorStore
     // The address that passkeys belong to, such as https://collector.example.net:9443, or null.
     public string? Origin => Modes().Origin;
 
+    // True while nobody has chosen an access mode, neither with a command nor with the setup.
+    public bool ModeUndecided => !files.Exists(PreferencesFile);
+
+    // Reads the stored mode again at the next request instead of within a second.
+    public void RefreshModes()
+    {
+        lock (cacheLock) nextModeRefresh = 0;
+    }
+
     private (bool Password, bool Actions, string? Origin) Modes()
     {
         lock (cacheLock)
@@ -90,12 +99,29 @@ internal sealed partial class CollectorStore
         ReadIdentity();
         using var guard = files.Lock();
         if (mode == "password" && !Accounts.HasAdministrator())
-            throw new CollectorException("Run dashboard-key before selecting password mode.");
+            throw new CollectorException("Run setup to create the first administrator before selecting password mode.");
         var current = ReadPreferences();
         if (mode == "local" && current.DashboardActions)
             throw new CollectorException("Dashboard actions need password mode. Run dashboard-actions off first.");
         files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardAuth = mode }));
         lock (cacheLock) nextModeRefresh = 0;
+    }
+
+    // Turns on password mode and dashboard actions for a collector without an administrator and returns
+    // the link that creates the account. Otherwise only turns on password mode and returns the address.
+    public (string Address, string? User) SetUpDashboard()
+    {
+        ReadIdentity();
+        string address = Origin ?? DashboardAddress() ?? DefaultDashboardAddress;
+        if (!Accounts.NeedsSetup())
+        {
+            SetDashboardAuth("password");
+            return (address + "/", null);
+        }
+        var (user, key) = Accounts.NewSetupLink();
+        SetDashboardAuth("password");
+        SetDashboardActions(true);
+        return ($"{address}{DashboardSite.SetupLinkPath}?key={key}", user);
     }
 
     // Lets the dashboard change state: pair, label and revoke hosts, and queue or cancel commands.
@@ -106,7 +132,7 @@ internal sealed partial class CollectorStore
         var current = ReadPreferences();
         if (enabled && (current.DashboardAuth != "password" || !Accounts.HasAdministrator()))
             throw new CollectorException(
-                "Dashboard actions need password mode. Run dashboard-key, then dashboard-auth password.");
+                "Dashboard actions need password mode and an administrator. Run setup first.");
         files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardActions = enabled }));
         lock (cacheLock) nextModeRefresh = 0;
     }

@@ -115,11 +115,33 @@ Check ($LASTEXITCODE -eq 0) 'alerts command without --data'
 Check (((icacls (Join-Path $data 'alerts')) -join "`n") -match [regex]::Escape("NT SERVICE\$service")) 'service can use the alert folder'
 Remove-Item Env:FASTACME_COLLECTOR_DATA
 
+Write-Host '== Sign-in setup'
+Check ($page.Content.Contains('choose Set up sign-in in the menu of the tray icon')) 'dashboard explains the setup'
+& $collector setup --check --data $data | Out-Null
+Check ($LASTEXITCODE -eq 3) 'administrator missing'
+$link = & $collector setup --data $data 2>$null
+Check ($LASTEXITCODE -eq 0 -and "$link".StartsWith('https://127.0.0.1:9443/setup/start?key=')) 'setup link'
+# The service reads the account and the link that an administrator created.
+$start = Invoke-WebRequest -Uri "$link" -SkipCertificateCheck -SkipHttpErrorCheck -TimeoutSec 10
+Check ($start.StatusCode -eq 200 -and $start.Content.Contains('Create your administrator account')) 'service accepts the setup link'
+Check ((Get-Dashboard).Content.Contains('Sign in')) 'dashboard asks to sign in'
+$management = Join-Path $data 'management'
+$grant = [regex]::Escape("NT SERVICE\${service}:(OI)(CI)(RX)")
+& $collector service-access --management on --data $data | Out-Null
+Check ($LASTEXITCODE -eq 0 -and ((icacls $management) -join "`n") -match $grant) 'service can read the management folder'
+& $collector service-access --management off --data $data | Out-Null
+Check ($LASTEXITCODE -eq 0 -and ((icacls $management) -join "`n") -notmatch [regex]::Escape("NT SERVICE\$service")) 'service cannot read the management folder'
+
 Write-Host '== Tray'
 Start-Process -FilePath $tray
 Check (Wait-Until { $null -ne (Get-Process -Name 'FastACME.Collector.Tray' -ErrorAction SilentlyContinue) } 10) 'tray starts'
 Start-Sleep -Seconds 3
 Check ($null -ne (Get-Process -Name 'FastACME.Collector.Tray' -ErrorAction SilentlyContinue)) 'tray keeps running'
+$linkFile = Join-Path $data 'accounts\setup-link.json'
+$before = Get-Content -Raw -LiteralPath $linkFile
+$setup = Start-Process -FilePath $tray -ArgumentList '--setup' -PassThru
+Check ($setup.WaitForExit(30000) -and $setup.ExitCode -eq 0) 'tray passes a setup link'
+Check ((Get-Content -Raw -LiteralPath $linkFile) -ne $before) 'tray creates a new setup link'
 $exit = Start-Process -FilePath $tray -ArgumentList '--exit' -Wait -PassThru
 Check ($exit.ExitCode -eq 0) 'tray accepts the exit request'
 Check (Wait-Until { $null -eq (Get-Process -Name 'FastACME.Collector.Tray' -ErrorAction SilentlyContinue) } 10) 'tray exits'
@@ -130,7 +152,7 @@ Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'servic
 Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after restart'
 
 Write-Host '== Upgrade'
-icacls (Join-Path $data 'management') /grant "NT SERVICE\${service}:(OI)(CI)RX" /q | Out-Null
+& $collector service-access --management on --data $data | Out-Null
 Check ((Invoke-Setup $Installer 'upgrade.log') -eq 0) 'second installation exit code'
 Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'service running after upgrade'
 Check ((Get-Port) -eq $port) 'reporting identity kept'

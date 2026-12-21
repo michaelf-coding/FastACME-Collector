@@ -518,7 +518,7 @@ internal static class TlsTests
             result.Output.Contains("names: localhost, collector.example, 127.0.0.1, ::1") &&
             result.Output.Contains("issuer: self-signed"), "CLI status");
         result = await Execute(null, "dashboard-auth", "password");
-        Check(result.Code == 1 && result.Error.Contains("dashboard-key"), "CLI password mode needs a password");
+        Check(result.Code == 1 && result.Error.Contains("Run setup"), "CLI password mode needs an administrator");
         Check((await Execute(null, "dashboard-key")).Code == 0 && (await Execute(null, "dashboard-auth", "password")).Code == 0 &&
             (await Execute(null, "status")).Output.Contains("Dashboard auth mode: password"), "CLI password mode");
 

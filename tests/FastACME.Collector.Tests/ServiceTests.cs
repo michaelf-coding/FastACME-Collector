@@ -10,7 +10,7 @@ internal static class ServiceTests
 {
     public static void Run(string directory)
     {
-        Names();
+        Names(directory);
         Arguments(directory);
         Log(Directory.CreateDirectory(Path.Combine(directory, "logs")).FullName);
         if (OperatingSystem.IsWindows())
@@ -27,7 +27,7 @@ internal static class ServiceTests
         return new StreamReader(stream).ReadToEnd();
     }
 
-    private static void Names()
+    private static void Names(string directory)
     {
         // Windows derives a service account identifier from the SHA-1 hash of the upper-case name.
         byte[] hash = SHA1.HashData(Encoding.Unicode.GetBytes(FolderTrust.ServiceName.ToUpperInvariant()));
@@ -38,6 +38,9 @@ internal static class ServiceTests
         Check(installer.Contains($"#define ServiceName \"{FolderTrust.ServiceName}\"") &&
             installer.Contains("--windows-service") && installer.Contains("service-access --data") &&
             installer.Contains($"ValueName: \"{Options.DataVariable}\""), "installer uses the collector's names");
+        Check(installer.Contains("#define SetupNeededExitCode \"3\"") && installer.Contains("setup --check --data") &&
+            Resource("debian-postinst").Contains("setup --check --data") && Resource("tray-actions.cs").Contains($"\"{DashboardSite.SetupLinkPath}\"") &&
+            Options.Parse(["setup", "--check", "--data", directory]).Check, "installers and tray use the setup command");
         Check(Resource("tray-service.cs").Contains($"Name = \"{FolderTrust.ServiceName}\""), "tray service name");
         Check(Resource("tray-actions.cs").Contains(Options.DataVariable), "tray data directory variable");
         Check(Resource("debian-command").Contains(Options.DataVariable) &&

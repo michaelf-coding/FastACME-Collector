@@ -11,6 +11,10 @@ namespace FastACME.Collector;
 // A generated password that only opens the first sign-in. Hash is SHA-256 over "name:password".
 internal sealed record SetupPassword(byte[] Hash, DateTimeOffset? ExpiresAt);
 
+// The digest of the link that starts the first sign-in without a setup password. A password change or a
+// reset replaces the epoch of the account, which ends the link.
+internal sealed record SetupLink(string User, string Epoch, byte[] Hash, DateTimeOffset ExpiresAt);
+
 internal sealed record AuthenticatorApp(byte[] Secret, DateTimeOffset AddedAt, long LastStep);
 
 internal sealed record Passkey(byte[] Id, byte[] PublicKey, uint SignCount, string[] Transports, bool Synced,
@@ -68,7 +72,10 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
     private const int MaxActivity = 20;
     // The password file of versions without accounts. Its content is the setup hash of the first account.
     private const string LegacyPasswordFile = "dashboard.sha256";
+    // Kept apart from the account, so that an earlier version can still read the account file.
+    private const string SetupLinkFile = "setup-link.json";
     public static readonly TimeSpan SetupLifetime = TimeSpan.FromDays(7);
+    public static readonly TimeSpan SetupLinkLifetime = TimeSpan.FromMinutes(15);
 
     public static bool IsName(string? name) => name is { Length: >= 1 and <= 32 } &&
         name.AsSpan().IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789._-") < 0 && name[0] is not ('.' or '-');
@@ -125,6 +132,57 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
 
     // Password mode needs at least one account that can administer the dashboard.
     public bool HasAdministrator() => List().Any(account => account is { Administrator: true, Disabled: false });
+
+    // True until an administrator has completed the first sign-in. A damaged account file counts as an
+    // account, because it can be restored from a backup.
+    public bool NeedsSetup()
+    {
+        var accounts = List();
+        return !accounts.Any(account => account is { Administrator: true, Disabled: false, Complete: true }) &&
+            accounts.Count == Names().Count();
+    }
+
+    // Creates the first administrator if there is none and returns its name and the key of a new setup
+    // link. An earlier link stops working, and an unused setup password stays valid.
+    public (string User, string Key) NewSetupLink()
+    {
+        files.Create();
+        using var guard = files.Lock();
+        if (!NeedsSetup())
+            throw new CollectorException("An administrator account already exists. Run dashboard-key to reset the account " +
+                $"{FirstAccount} if nobody can sign in.");
+        var account = List().Where(account => account is { Administrator: true, Disabled: false })
+            .OrderByDescending(account => account.Name == FirstAccount).FirstOrDefault();
+        if (account == null)
+        {
+            if (files.Exists(FileName(FirstAccount)))
+                throw new CollectorException($"The account {FirstAccount} is not an active administrator. Run dashboard-key to reset it.");
+            account = New(FirstAccount, Account.AdministratorRole);
+            Save(account);
+        }
+        string key = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+        files.Write(SetupLinkFile, JsonSerializer.SerializeToUtf8Bytes(
+            new SetupLink(account.Name, account.Epoch, SetupHash(account.Name, key), time.GetUtcNow() + SetupLinkLifetime)));
+        return (account.Name, key);
+    }
+
+    // The account that a setup link opens, or null when the link has expired or was used.
+    public Account? FindBySetupLink(string key)
+    {
+        try
+        {
+            return files.Exists(SetupLinkFile) &&
+                JsonSerializer.Deserialize<SetupLink>(files.Read(SetupLinkFile), JsonSerializerOptions.Strict) is { } link &&
+                link.ExpiresAt > time.GetUtcNow() &&
+                CryptographicOperations.FixedTimeEquals(link.Hash, SetupHash(link.User, key)) &&
+                Find(link.User) is { Administrator: true, Disabled: false, Complete: false } account && account.Epoch == link.Epoch
+                    ? account : null;
+        }
+        catch (Exception e) when (e is JsonException or IOException or CollectorException)
+        {
+            return null;
+        }
+    }
 
     // Adds an account and returns its setup password.
     public string Add(string name, string role, string? email)
@@ -289,7 +347,7 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
         }
         foreach (var name in Names().Order(StringComparer.Ordinal).Except(List().Select(account => account.Name)))
             text.AppendLine($"{name}  invalid account file, restore it from backup or remove the user");
-        return text.Length == 0 ? "No users. Run dashboard-key to create the first administrator." + Environment.NewLine
+        return text.Length == 0 ? "No users. Run setup to create the first administrator." + Environment.NewLine
             : text.ToString();
     }
 

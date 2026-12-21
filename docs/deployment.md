@@ -87,9 +87,11 @@ Setup performs these steps.
 6. Starts the tray icon for every user at sign-in, unless you clear that task.
 7. Registers the **FastACME Collector Update** service, named `FastACMECollectorUpdate`. It runs as SYSTEM, starts only on request and [installs updates](#install-an-update). Administrators and the collector service may start it.
 
+If the dashboard has no administrator yet, the last page offers **Create the administrator account in the browser**. It opens a link that works once, where you choose a password and a [second step](sign-in.md#set-up-the-first-administrator). An unattended installation skips this. Choose **Set up sign-in** in the menu of the tray icon afterwards. Collector 1.4.0 does not include this step.
+
 ### Tray icon
 
-The icon shows whether the service is running. Windows places a new icon behind the **Show hidden icons** arrow of the taskbar; drag it onto the taskbar to keep it visible. Its menu opens the dashboard and starts, stops or restarts the service. **Create pairing key**, **Show status and certificate fingerprint** and **Check for updates** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
+The icon shows whether the service is running. Windows places a new icon behind the **Show hidden icons** arrow of the taskbar; drag it onto the taskbar to keep it visible. Its menu opens the dashboard and starts, stops or restarts the service. **Set up sign-in** creates the [first administrator](sign-in.md#set-up-the-first-administrator), and **Allow renewals from the browser** lets the service [use the management key](dashboard-actions.md#windows-service). **Create pairing key**, **Show status and certificate fingerprint** and **Check for updates** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
 
 The dashboard uses a self-signed certificate until you [install another one](certificates.md). Compare the certificate in the browser with the fingerprint from the status before accepting it.
 
@@ -124,7 +126,7 @@ For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` t
 
 ### Upgrade or remove the Windows installation
 
-[Install an update](#install-an-update) from the dashboard, the tray icon or the command line. To upgrade with a downloaded installer instead, complete the [backup](#upgrade-to-the-separated-folder-layout), then run the newer installer. It stops the service, replaces the program files and starts the service again. The data, the service command line and the firewall rule are kept.
+[Install an update](#install-an-update) from the dashboard, the tray icon or the command line. To upgrade with a downloaded installer instead, complete the [backup](#upgrade-to-the-separated-folder-layout), then run the newer installer. It shows the installed version that it detected, stops the service, replaces the program files and starts the service again. The data, the service command line and the firewall rule are kept. If the dashboard has no administrator yet, the last page offers to create the account.
 
 Remove the collector under **Installed apps** in the Windows settings. Removal deletes both services, the firewall rule and the program files. It keeps `C:\ProgramData\FastACME-Collector` unless you confirm that the data should be deleted too.
 
@@ -172,7 +174,7 @@ The package performs these steps.
 4. Enables and starts `fastacme-collector.service`. The [unit](../deploy/fastacme-collector.service) restricts the process and keeps the dashboard on `127.0.0.1:9443`.
 5. Enables `fastacme-collector-update.path`, which starts the update service when an administrator [installs an update](#install-an-update), and `fastacme-collector-update-recovery.service`, which undoes an interrupted update when the system starts.
 
-The installation prints the dashboard address and the reporting port. The package leaves the firewall unchanged. Allow the UDP port from your reporter networks. With fail2ban, which apt installs as a recommended package, a [jail](sign-in.md#fail2ban) blocks addresses that repeatedly fail to sign in to the dashboard.
+The installation prints the dashboard address and the reporting port. Run `sudo fastacme-collector setup` to [create the first administrator](sign-in.md#set-up-the-first-administrator); Collector 1.4.0 uses `dashboard-key` instead. The package leaves the firewall unchanged. Allow the UDP port from your reporter networks. With fail2ban, which apt installs as a recommended package, a [jail](sign-in.md#fail2ban) blocks addresses that repeatedly fail to sign in to the dashboard.
 
 ### Run commands with fastacme-collector
 
@@ -338,7 +340,7 @@ Environment=HTTPS_PROXY=http://proxy.example.net:3128
 
 Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.
 
-Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and then `dashboard-auth password`. In password mode everyone [signs in](sign-in.md) with an account and a second step, including on loopback. `dashboard-key` prints the setup password for the first administrator, `collector`. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
+Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `setup`, which turns on password mode and prints a link that creates the first administrator, `collector`. In password mode everyone [signs in](sign-in.md) with an account and a second step, including on loopback. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
 
 The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The systemd unit and the Windows service cannot read the management key, so renewals and updates of hosts from the browser also need [access to it](dashboard-actions.md#let-the-service-read-the-management-key).
 

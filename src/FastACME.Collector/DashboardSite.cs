@@ -31,7 +31,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     {
         Certificates, Hosts, Host, Settings, Renew, HostUpdates, Rollback, Revoke, Pair, Label, Cancel, Updates, Update,
         SignIn, Code, Recovery, PasskeyOptions, PasskeySignIn, SignOut, Confirm, ConfirmPasskeyOptions, ConfirmPasskey,
-        Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
+        SetupLink, Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
         // The profile and user pages, handled by People.
         Profile, Email, ConfirmEmail, EmailCode, MyAlerts, Password, App, RemoveApp, AddPasskeyOptions, AddPasskey, RenamePasskey, RemovePasskey,
         RecoveryCodes, RecoveryFile, EndSessions, Users, AddUser, ChangeUser,
@@ -63,6 +63,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/login/passkey/options"] = new(Route.PasskeyOptions, Audience.SignIn, Get: false, Post: true),
         ["/login/passkey"] = new(Route.PasskeySignIn, Audience.SignIn, Get: false, Post: true),
         ["/logout"] = new(Route.SignOut, Audience.SignIn, Get: false, Post: true),
+        [SetupLinkPath] = new(Route.SetupLink, Audience.SignIn, Post: true),
         ["/setup"] = new(Route.Setup, Audience.Setup),
         ["/setup/password"] = new(Route.SetupPassword, Audience.Setup, Post: true),
         ["/setup/second-step"] = new(Route.SetupSecondStep, Audience.Setup),
@@ -107,6 +108,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/settings/profile/recovery-codes.txt"] = new(Route.RecoveryFile, Audience.Everyone),
         ["/settings/profile/sessions"] = new(Route.EndSessions, Audience.Everyone, Get: false, Post: true)
     };
+
+    // The page that the link of the setup command opens.
+    public const string SetupLinkPath = "/setup/start";
 
     private const int MaxFormBytes = 16_384;
     private const int MaxPassphraseFailures = 5;
@@ -177,6 +181,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         var request = context.Request;
         var response = context.Response;
         // The launch flag forces password mode. Otherwise the stored mode applies.
+        // The setup command turns password mode on just before its link is opened.
+        if (request.Path == SetupLinkPath)
+            store.RefreshModes();
         bool password = options.RemoteDashboard || store.PasswordMode;
         response.Headers.CacheControl = "no-store";
         response.Headers.Pragma = "no-cache";
@@ -210,7 +217,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 response.StatusCode = StatusCodes.Status404NotFound;
             else
                 await Write(context, Dashboard.Render(store.Rows(), now, CertificateNotice(), options.StaleHours,
-                    updates?.Current(), updates?.Current()?.For(UpdateManifest.Collector, updates.Installed)));
+                    updates?.Current(), updates?.Current()?.For(UpdateManifest.Collector, updates.Installed),
+                    store.ModeUndecided ? DashboardPages.SetupHint(PackageInstallation.Current?.Kind) : null));
             return;
         }
         if (!post && await WellKnown(context, path))

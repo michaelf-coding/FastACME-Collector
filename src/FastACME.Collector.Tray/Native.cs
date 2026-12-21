@@ -6,6 +6,7 @@ namespace FastACME.Collector.Tray;
 internal static class Native
 {
     public const int WmDestroy = 0x0002, WmClose = 0x0010, WmNull = 0x0000, WmTimer = 0x0113, WmApp = 0x8000;
+    public const int WmCopyData = 0x004A;
     public const int WmContextMenu = 0x007B, WmLeftButtonUp = 0x0202, NinSelect = 0x0400, NinKeySelect = 0x0401;
     public const int NimAdd = 0, NimModify = 1, NimDelete = 2, NimSetVersion = 4;
     public const int NifMessage = 1, NifIcon = 2, NifTip = 4, NifShowTip = 0x80, NotifyIconVersion4 = 4;
@@ -57,6 +58,14 @@ internal static class Native
         public uint Time;
         public Point Location;
         public uint Private;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CopyData
+    {
+        public nuint Kind;
+        public int Size;
+        public nint Content;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -135,6 +144,9 @@ internal static class Native
 
     [DllImport("user32.dll", ExactSpelling = true)]
     public static extern bool PostMessageW(nint window, uint message, nuint wParam, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern nint SendMessageW(nint window, uint message, nuint wParam, ref CopyData data);
 
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     public static extern uint RegisterWindowMessageW(string name);

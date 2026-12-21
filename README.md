@@ -175,12 +175,13 @@ Hosts with FastACME 2.9.0 or later that allow it can be updated from the collect
 
 ## Dashboard access and TLS
 
-By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. `dashboard-key` prints a setup password for the administrator `collector`. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
+By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. `setup` turns it on together with [dashboard actions](#dashboard-actions) and prints a link that creates the administrator `collector`. The Windows installer opens the link on its last page. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
 
 ```sh
-./FastACME.Collector dashboard-key
-./FastACME.Collector dashboard-auth password
+./FastACME.Collector setup
 ```
+
+`setup` is not part of Collector 1.4.0. There, use `dashboard-key` and `dashboard-auth password` as described in [set up the first administrator](docs/sign-in.md#set-up-the-first-administrator).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sign-in-dark.png">

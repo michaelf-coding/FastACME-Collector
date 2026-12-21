@@ -14,13 +14,20 @@ Accounts are available from Collector 1.4.0. Earlier versions have a single pass
 Run these commands under the collector account with the same `--data` directory as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector` as the command. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`.
 
 ```sh
-./FastACME.Collector dashboard-key
-./FastACME.Collector dashboard-auth password
+./FastACME.Collector setup
 ```
 
-`dashboard-key` creates the administrator `collector` and prints a setup password. It is valid for one sign-in within 7 days. If you plan to use passkeys, [set the dashboard address](#passkeys) first.
+`setup` turns on password mode and [dashboard actions](dashboard-actions.md), creates the administrator `collector` and prints a link. Open the link in a browser on the collector machine. It works once and for 15 minutes, and running `setup` again replaces it. Anyone with the link can create the account, so do not share it. If you plan to use passkeys, [set the dashboard address](#passkeys) first.
 
-Open the dashboard and sign in as `collector` with the setup password. The first sign-in has three steps, and no other page opens until they are complete.
+- **Windows installer.** Setup offers **Create the administrator account in the browser** on its last page and opens the link itself. Later, choose **Set up sign-in** in the menu of the tray icon.
+- **Linux without a browser.** Forward the port from your computer with `ssh -L 9443:127.0.0.1:9443 USER@HOST`, then open the link there.
+- **Existing administrator.** `setup` only turns on password mode and prints the dashboard address. It changes no account. `setup --check` changes nothing and ends with exit code 3 if no administrator has completed the first sign-in.
+
+`setup` is not part of Collector 1.4.0. There, run `dashboard-key`, `dashboard-auth password` and `dashboard-actions on`, and sign in as `collector` with the setup password that `dashboard-key` prints. The setup password is valid for one sign-in within 7 days and also works in later versions.
+
+Until an access mode is chosen, a notice above the certificates explains how to set up the sign-in. To keep the dashboard without a sign-in and hide the notice, run `dashboard-auth local`.
+
+The first sign-in has three steps, and no other page opens until they are complete.
 
 1. **New password.** Use at least 12 characters. Common, repetitive and guessable passwords are refused.
 2. **Second step.** Create a passkey, which is recommended, or scan the QR code with an authenticator app and enter its 6-digit code.
@@ -178,13 +185,13 @@ auth: failure client=10.8.0.20 reason=password user=-
 auth: change client=10.8.0.20 user=collector event=user-added target=dana
 ```
 
-The method is `password`, `setup-password`, `code`, `recovery`, `passkey` or `setup`. The reason is `password`, `code`, `recovery`, `passkey` or `throttled`. Sign-in entries have their own limits of 20 lines a minute for each address and 600 in total, so other entries cannot crowd them out.
+The method is `password`, `setup-password`, `setup-link`, `code`, `recovery`, `passkey` or `setup`. The reason is `password`, `code`, `recovery`, `passkey` or `throttled`. Sign-in entries have their own limits of 20 lines a minute for each address and 600 in total, so other entries cannot crowd them out.
 
 ## Stored data
 
 Accounts are in the `accounts` folder of the data directory, one private file for each user. Include the folder in [backups](deployment.md#state-and-recovery) and protect them like the collector keys.
 
-- Passwords are stored as PBKDF2-HMAC-SHA256 hashes with 600,000 iterations and a random salt. Setup passwords and recovery codes are random and stored as SHA-256 digests.
+- Passwords are stored as PBKDF2-HMAC-SHA256 hashes with 600,000 iterations and a random salt. Setup passwords and recovery codes are random and stored as SHA-256 digests, as is the key of the latest setup link.
 - The authenticator app secret must be readable to check codes. It relies on the permissions of the folder.
 - For passkeys, only the public key is stored.
 - Sessions exist only in the memory of `serve`.

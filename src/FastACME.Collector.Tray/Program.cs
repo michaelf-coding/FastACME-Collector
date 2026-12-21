@@ -10,6 +10,8 @@ internal static class Program
     //   --exit                           ask the running instance to exit
     //   --prompt                         open an elevated command prompt for the collector
     //   --control start|stop|restart     change the service state (requires elevation)
+    //   --setup                          create a setup link and open it from the running instance
+    //                                    (requires elevation)
     [STAThread]
     private static int Main(string[] args)
     {
@@ -30,6 +32,9 @@ internal static class Program
                     return 0;
                 case ["--control", "start" or "stop" or "restart"]:
                     CollectorService.Control(args[1]);
+                    return 0;
+                case ["--setup"]:
+                    Tray.Send(Actions.CreateSetupLink(CollectorService.Query()));
                     return 0;
                 default:
                     return 2;

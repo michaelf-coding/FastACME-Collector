@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using FastACME.Updates;
 
 namespace FastACME.Collector;
 
@@ -141,14 +142,37 @@ internal static partial class DashboardPages
         return html.Append("</ol>");
     }
 
-    public static string NewPassword(string token, string user, bool setup, string? error)
+    // How to create a setup link, for the kind of installation that serves the page.
+    private static string SetupCommand(string? installation) => installation switch
     {
-        var html = (setup ? Progress(0) : new StringBuilder()).Append("<h2>Choose a new password</h2><p>").Append(setup
-            ? "The setup password works only until you choose your own. Your password manager can generate and save the new one."
+        PackageInstallation.Windows => "choose Set up sign-in in the menu of the tray icon",
+        PackageInstallation.Debian => "run sudo fastacme-collector setup",
+        _ => "run the setup command of the collector"
+    };
+
+    // Shown above the certificates while nobody has set up the sign-in.
+    public static string SetupHint(string? installation) =>
+        $"Sign-in is not set up, so this page only shows certificates. To add hosts, settings and email alerts, {SetupCommand(installation)}.";
+
+    // The answer to a setup link that has expired or was used.
+    public static string SetupLinkEnded(bool needed, string? installation) => Box("Setup link", new StringBuilder(needed
+        ? "<h2>This setup link no longer works</h2><p>A link works once and for 15 minutes. To get a new one, " +
+          E(SetupCommand(installation)) + ".</p>"
+        : "<h2>The dashboard is already set up</h2><p>Sign in with your account.</p>" +
+          "<div class=\"row top\"><a class=\"btn primary\" href=\"/login\">Sign in</a></div>"), script: false);
+
+    // The key belongs to a setup link, which replaces the setup password.
+    public static string NewPassword(string token, string user, bool setup, string? error, string? key = null)
+    {
+        var html = (setup ? Progress(0) : new StringBuilder()).Append("<h2>").Append(key == null ? "Choose a new password" : "Create your administrator account")
+            .Append("</h2><p>").Append(key != null
+            ? "Choose the password for this dashboard. Your password manager can generate and save it."
+            : setup ? "The setup password works only until you choose your own. Your password manager can generate and save the new one."
             : "Your other sessions are signed out after the change. Your second step stays the same.").Append("</p>");
         AppendError(html, error);
-        html.Append("<form class=stack method=post action=\"").Append(setup ? "/setup/password" : "/settings/profile/password")
-            .Append("\">").Append(Hidden("csrf", token))
+        html.Append("<form class=stack method=post action=\"").Append(key != null ? DashboardSite.SetupLinkPath
+                : setup ? "/setup/password" : "/settings/profile/password")
+            .Append("\">").Append(Hidden("csrf", token)).Append(key == null ? "" : Hidden("key", key))
             .Append("<div class=field><label for=username>Username</label><input type=text id=username name=username ")
             .Append("autocomplete=username readonly value=\"").Append(E(user)).Append("\"></div>")
             .Append(CultureInfo.InvariantCulture, $"<div class=field><label for=new-password>New password</label><input type=password id=new-password name=new-password autocomplete=new-password minlength={PasswordRules.MinLength} maxlength={PasswordRules.MaxLength} ")

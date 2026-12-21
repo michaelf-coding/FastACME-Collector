@@ -7,6 +7,8 @@
 #define ServiceAccountSid "S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320"
 #define FirewallRule "FastACME Collector reports"
 #define ServiceFailedExitCode "10"
+#define SetupNeededExitCode "3"
+#define AppGuid "{B1C9A3D4-5E7F-4A26-9D30-6F2C8E41A7B5}"
 #define Repository "https://github.com/michaelf-coding/FastACME-Collector"
 
 #ifndef AppVersion
@@ -26,7 +28,7 @@
 #endif
 
 [Setup]
-AppId={{B1C9A3D4-5E7F-4A26-9D30-6F2C8E41A7B5}
+AppId={{#AppGuid}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
@@ -79,7 +81,7 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\FastACME.Collector.Tray.exe"; Flags: nowait runasoriginaluser skipifsilent; Tasks: tray
-Filename: "{app}\FastACME.Collector.Tray.exe"; Parameters: "--open"; Description: "Open the dashboard"; Flags: postinstall nowait runasoriginaluser skipifsilent
+Filename: "{app}\FastACME.Collector.Tray.exe"; Parameters: "--open"; Description: "Open the dashboard"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: not SetupNeeded
 
 [UninstallDelete]
 ; Downloaded packages and a copy of the program.
@@ -91,11 +93,63 @@ const
   ServiceName = '{#ServiceName}';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\{#ServiceName}';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppGuid}_is1';
 
 var
   UninstallData: String;
   DeleteData: Boolean;
   ServiceFailed: Boolean;
+  InstalledVersion: String;
+  DetectedPage: TOutputMsgWizardPage;
+  CreateAccount: TNewCheckBox;
+
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  if not RegQueryStringValue(HKLM, UninstallKey, 'DisplayVersion', InstalledVersion) then
+    InstalledVersion := '';
+end;
+
+// Compares this version with the installed one. Text that is not a version number counts as an update.
+function CompareInstalled: Integer;
+var
+  Installed, Current: Int64;
+begin
+  if InstalledVersion = '{#AppVersion}' then
+    Result := 0
+  else if StrToVersion(InstalledVersion, Installed) and StrToVersion('{#AppVersion}', Current) then
+    Result := ComparePackedVersion(Current, Installed)
+  else
+    Result := 1;
+end;
+
+function DetectedText: String;
+begin
+  Result := 'Detected {#AppName} v' + InstalledVersion;
+  if CompareInstalled > 0 then
+    Result := Result + ', updating to v{#AppVersion}'
+  else if CompareInstalled = 0 then
+    Result := Result + ', installing it again'
+  else
+    Result := Result + ', replacing it with v{#AppVersion}';
+end;
+
+procedure InitializeWizard;
+begin
+  DetectedPage := CreateOutputMsgPage(wpWelcome, 'Existing installation', DetectedText,
+    'Your pairings, settings, certificates and accounts are kept.' + #13#10#13#10 +
+    'The collector stops while its files are replaced and starts again afterwards. Hosts do not need any change.');
+  CreateAccount := TNewCheckBox.Create(WizardForm);
+  CreateAccount.Parent := WizardForm.FinishedPage;
+  CreateAccount.Caption := 'Create the administrator account in the browser';
+  CreateAccount.Checked := True;
+  CreateAccount.Visible := False;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = DetectedPage.ID) and (InstalledVersion = '');
+end;
 
 // The data directory of an installed service is kept. A new installation uses the common application data folder.
 function DataDirectory(Param: String): String;
@@ -242,6 +296,76 @@ begin
   ConfigureUpdateService(Collector);
   ConfigureFirewall(Collector);
   Require(RunTool(System32('net.exe'), 'start ' + ServiceName), 'start the service');
+end;
+
+// True if the dashboard has no administrator yet.
+function SetupNeeded: Boolean;
+begin
+  Result := not ServiceFailed and (RunTool(ExpandConstant('{app}\FastACME.Collector.exe'),
+    'setup --check --data "' + DataDirectory('') + '"') = {#SetupNeededExitCode});
+end;
+
+procedure ShowFinishedPage;
+var
+  Text: TNewStaticText;
+begin
+  Text := WizardForm.FinishedLabel;
+  if InstalledVersion <> '' then
+  begin
+    Text.Caption := 'Setup has updated {#AppName} from v' + InstalledVersion + ' to v{#AppVersion}. The collector is running again.';
+    if CompareInstalled <= 0 then
+      Text.Caption := 'Setup has installed {#AppName} v{#AppVersion} again and the collector is running.';
+    if ServiceFailed then
+      Text.Caption := 'Setup has installed {#AppName} v{#AppVersion}, but the collector needs attention. ' +
+        'The setup log in your temporary folder has the details.';
+    WizardForm.RunList.Top := WizardForm.RunList.Top + Text.AdjustHeight;
+  end;
+  if SetupNeeded then
+  begin
+    Text.Caption := Text.Caption + #13#10#13#10 +
+      'The dashboard has no administrator yet. Create the account in your browser to finish.';
+    Text.AdjustHeight;
+    CreateAccount.SetBounds(Text.Left, Text.Top + Text.Height + ScaleY(12), Text.Width, ScaleY(17));
+    CreateAccount.Visible := True;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if WizardSilent then
+    Exit;
+  if (CurPageID = wpInstalling) and (InstalledVersion <> '') then
+    WizardForm.PageDescriptionLabel.Caption := DetectedText + '.';
+  if CurPageID = wpFinished then
+    ShowFinishedPage;
+end;
+
+// Turns on the dashboard sign-in and opens the link that creates the first administrator. The link is
+// a secret, so it is not written to the setup log.
+procedure OpenSetupLink;
+var
+  Output: TExecOutput;
+  ExitCode: Integer;
+  Link: String;
+begin
+  Link := '';
+  try
+    if ExecAndCaptureOutput(ExpandConstant('{app}\FastACME.Collector.exe'), 'setup --data "' + DataDirectory('') + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) and (ExitCode = 0) and (GetArrayLength(Output.StdOut) > 0) then
+      Link := Trim(Output.StdOut[0]);
+  except
+    Log(GetExceptionMessage);
+  end;
+  if (Pos('https://', Link) <> 1) or not ShellExecAsOriginalUser('open', Link, '', '', SW_SHOWNORMAL, ewNoWait, ExitCode) then
+    MsgBox('Setup could not open the page that creates the administrator account. ' +
+      'Choose Set up sign-in in the menu of the tray icon.', mbError, MB_OK);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = wpFinished) and not WizardSilent and CreateAccount.Visible and CreateAccount.Checked then
+    OpenSetupLink;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

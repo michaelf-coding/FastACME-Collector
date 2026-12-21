@@ -85,10 +85,12 @@ check "update command" sh -c 'fastacme-collector update --status | grep -q "No u
 check "pairing key command" sh -c 'fastacme-collector key | grep -q "^fac1\."'
 check "dashboard answers" eventually dashboard
 check "service log" sh -c "journalctl -u $unit --no-pager | grep -q 'Reporting on UDP'"
+check "administrator missing" sh -c 'fastacme-collector setup --check; [ $? -eq 3 ]'
 check "private data directory" test "$(stat -c '%a %U' "$data")" = "700 fastacme-collector"
 
 echo "== Upgrade"
-check "apt reinstall" apt-get install -y --reinstall "$package"
+check "apt reinstall" sh -c "apt-get install -y --reinstall '$package' > /tmp/fastacme-collector-test.log"
+check "setup command offered" grep -q 'sudo fastacme-collector setup' /tmp/fastacme-collector-test.log
 check "service running after upgrade" eventually systemctl is-active --quiet "$unit"
 check "reporting identity kept" test "$(port)" = "$first"
 check "dashboard answers after upgrade" eventually dashboard
@@ -99,9 +101,10 @@ if [ "$failed" -ne 0 ]; then
 fi
 
 echo "== Sign-in and fail2ban"
+link=$(fastacme-collector setup 2>/dev/null)
+check "setup link" sh -c "curl -sk --noproxy '*' '$link' | grep -q 'Create your administrator account'"
 check "fail2ban jail loaded" eventually fail2ban-client status fastacme-collector
 check "setup password command" sh -c 'fastacme-collector dashboard-key | grep -Eq "^[A-Za-z0-9_-]{43}$"'
-check "password mode" fastacme-collector dashboard-auth password
 check "dashboard asks to sign in" eventually sh -c \
     "curl -sk --noproxy '*' -o /dev/null -w '%{redirect_url}' https://127.0.0.1:9443/ | grep -q '/login$'"
 for attempt in 1 2 3 4 5; do
@@ -134,6 +137,6 @@ check "update data removed" test ! -e /var/lib/fastacme-collector-update
 check "fail2ban files removed" sh -c '! ls /etc/fail2ban/*/fastacme-collector.conf'
 check "fail2ban jail removed" sh -c '! fail2ban-client status fastacme-collector'
 
-rm -f /tmp/fastacme-collector-test.html "$cookies"
+rm -f /tmp/fastacme-collector-test.html /tmp/fastacme-collector-test.log "$cookies"
 [ "$failed" -eq 0 ] && echo "All checks passed." || echo "Some checks failed."
 exit "$failed"

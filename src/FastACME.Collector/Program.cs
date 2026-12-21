@@ -22,6 +22,9 @@ internal static class Program
           import-cert --pfx FILE [--stage] [--data PATH]
                                                    Install a CA-issued TLS certificate after validation.
                                                    Without --key, the key from new-csr is used.
+          setup [--check] [--data PATH]            Turn on the dashboard sign-in and print a link that creates the
+                                                   first administrator. The link works once within 15 minutes.
+                                                   With --check, exit with code 3 if there is no administrator.
           dashboard-auth local|password [--data PATH]
                                                    Select the dashboard access mode
           dashboard-actions on|off [--data PATH]   Allow or stop changes from the dashboard (password mode only)
@@ -68,8 +71,10 @@ internal static class Program
                 [--web-listen IP] [--web-port N] [--remote-dashboard] [--trusted-proxy IP]
                 [--stale-after HOURS]
           api --readers PATH [--data PATH] [--listen IP] [--port N] (default 127.0.0.1:49743)
-          service-access [--data PATH]             Windows: let the installed service and administrators
-                                                   use the data directory
+          service-access [--management on|off] [--data PATH]
+                                                   Windows: let the installed service and administrators
+                                                   use the data directory. With --management on, the service
+                                                   can also use the management key for dashboard actions.
         {{Alerts.AlertCommand.Usage}}
           --version
 
@@ -81,9 +86,9 @@ internal static class Program
         https://127.0.0.1:9443 accepts only local requests in local mode.
         Password mode, set with dashboard-auth password or forced by
         --remote-dashboard, requires a sign-in for every request, including
-        local requests. The first sign-in uses the setup password from
-        dashboard-key or dashboard-user, which is valid for 7 days, and asks
-        for a new password and a second step. Running processes load a renewed
+        local requests. The setup command turns it on. The first sign-in uses the
+        link from setup or the setup password from dashboard-key or dashboard-user,
+        which is valid for 7 days, and asks for a new password and a second step. Running processes load a renewed
         or imported certificate within a second. The dashboard is read-only
         unless dashboard-actions on allows administrators to pair, label and
         revoke hosts and to queue or cancel requests. With --trusted-proxy, the
@@ -208,6 +213,8 @@ internal static class Program
                     Console.WriteLine(options.Stage ? "Staged. Run renew-cert --activate to switch."
                         : "Active. Clients must trust the issuer of this certificate.");
                     break;
+                case "setup":
+                    return SetUp(options, store);
                 case "dashboard-auth":
                     store.SetDashboardAuth(options.Arguments[0]);
                     Console.WriteLine(options.Arguments[0] == "password"
@@ -282,13 +289,18 @@ internal static class Program
                 case "service-access":
                     if (!OperatingSystem.IsWindows())
                         throw new CollectorException("The service-access command requires Windows.");
-                    store.GrantServiceAccess();
+                    bool? management = options.Management == null ? null : options.Management == "on";
+                    store.GrantServiceAccess(management);
                     // A file that the upgrade moves keeps the access inherited from its previous
                     // folder, so access is applied again afterwards.
                     store.Upgrade(moveManagementKey: true);
                     store.GrantServiceAccess();
-                    Console.WriteLine("The collector service and administrators can use the data directory. " +
-                        "The management folder stays hidden from the service.");
+                    Console.WriteLine("The collector service and administrators can use the data directory. " + management switch
+                    {
+                        true => "The service can use the management key.",
+                        false => "The management folder is hidden from the service.",
+                        null => "Access to the management folder is unchanged."
+                    });
                     break;
                 case "api":
                     foreach (var warning in store.ExposureWarnings(api: true))
@@ -346,6 +358,32 @@ internal static class Program
         foreach (var problem in problems)
             Console.Error.WriteLine(problem);
         return problems.Count == 0 ? 0 : 1;
+    }
+
+    // The address that a browser on this machine uses for a listener.
+    private static IPAddress Reachable(IPAddress listener) =>
+        listener.Equals(IPAddress.Any) ? IPAddress.Loopback : listener.Equals(IPAddress.IPv6Any) ? IPAddress.IPv6Loopback : listener;
+
+    // The exit code of setup --check when no administrator exists. Installers read it.
+    private const int SetupNeeded = 3;
+
+    // The link or address is the only line on standard output, so an installer can open it.
+    private static int SetUp(Options options, CollectorStore store)
+    {
+        if (options.Check)
+        {
+            bool needed = store.Accounts.NeedsSetup();
+            Console.WriteLine(needed ? "The dashboard has no administrator yet. Run setup." : "The dashboard has an administrator.");
+            return needed ? SetupNeeded : 0;
+        }
+        var (address, user) = store.SetUpDashboard();
+        Console.WriteLine(address);
+        Console.Error.WriteLine(user == null
+            ? "An administrator already exists. Sign in at this address."
+            : $"Open this link within 15 minutes to create the administrator {user}. It works once.");
+        if (!OperatingSystem.IsWindows() && new Uri(address) is { IsLoopback: true, Port: var port })
+            Console.Error.WriteLine($"From another computer, forward the port first: ssh -L {port}:127.0.0.1:{port} USER@THIS-HOST");
+        return 0;
     }
 
     // Writes the message for an expected failure. Returns false for an exception that is not handled here.
@@ -544,7 +582,7 @@ internal static class Program
             {
                 Console.WriteLine($"Reporting on UDP {endpoint}");
                 Console.WriteLine($"Dashboard at https://{new IPEndPoint(options.WebListen, options.WebPort)}");
-                store.ReportRunning(updates.Installed);
+                store.ReportRunning(updates.Installed, $"https://{new IPEndPoint(Reachable(options.WebListen), options.WebPort)}");
                 WindowsService.Started();
             }
             await listener;
@@ -573,7 +611,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     string? Key = null, string? Pfx = null, bool Staged = false, string? Export = null, string? Input = null,
     string? Output = null, string? Signature = null, string? Label = null, bool Clear = false, bool Retire = false,
     int StaleHours = Dashboard.DefaultStaleHours, bool WindowsService = false, IPAddress? TrustedProxy = null,
-    string? Role = null, string? Email = null, bool All = false)
+    string? Role = null, string? Email = null, bool All = false, bool Check = false, string? Management = null)
 {
     // Selects the data directory when --data is absent. Installers set it for the service data directory.
     public const string DataVariable = "FASTACME_COLLECTOR_DATA";
@@ -583,7 +621,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
         "sign-command", "import-signature", "label", "rotate-reporting-key", "dashboard-actions", "service-access",
-        "dashboard-user", "dashboard-origin", "update-check"
+        "dashboard-user", "dashboard-origin", "update-check", "setup"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -602,7 +640,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     {
         string? command = null, data = null, readers = null, certificate = null, key = null, pfx = null;
         string? export = null, input = null, output = null, signature = null, label = null;
-        string? role = null, email = null;
+        string? role = null, email = null, management = null;
         IPAddress? proxy = null;
         IPAddress listen = IPAddress.Any, webListen = IPAddress.Loopback;
         int port = 0, webPort = 9443, hours = 48, days = CollectorStore.DefaultDays, stale = Dashboard.DefaultStaleHours;
@@ -617,7 +655,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                 or "--remote-dashboard" or "--force" or "--cert" or "--ttl" or "--days" or "--name" or "--stage"
                 or "--activate" or "--key" or "--pfx" or "--staged" or "--export" or "--in" or "--out" or "--signature"
                 or "--label" or "--clear" or "--retire" or "--stale-after" or "--windows-service"
-                or "--trusted-proxy" or "--role" or "--email" or "--all";
+                or "--trusted-proxy" or "--role" or "--email" or "--all" or "--check" or "--management";
             if (flag && !flags.Add(arg) && arg != "--name")
                 throw InvalidArguments();
             switch (arg)
@@ -674,6 +712,11 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                         throw InvalidArguments();
                     email = args[i];
                     break;
+                case "--management" when ++i < args.Length:
+                    management = args[i];
+                    if (management is not ("on" or "off"))
+                        throw InvalidArguments();
+                    break;
                 case "--trusted-proxy" when ++i < args.Length:
                     if (!IPAddress.TryParse(args[i], out proxy))
                         throw InvalidArguments();
@@ -716,7 +759,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                         throw InvalidArguments();
                     break;
                 case "--remote-dashboard" or "--force" or "--stage" or "--activate" or "--staged" or "--clear" or "--retire"
-                    or "--windows-service" or "--all":
+                    or "--windows-service" or "--all" or "--check":
                     break;
                 case var _ when !flag && command is null && Commands.Contains(arg):
                     command = arg;
@@ -780,6 +823,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             (command != "serve" && flags.Contains("--stale-after")) ||
             ((command != "dashboard-user" || action != "add") && (role != null || email != null)) ||
             ((command != "dashboard-user" || action != "sign-out") && flags.Contains("--all")) ||
+            (command != "setup" && flags.Contains("--check")) || (command != "service-access" && management != null) ||
             (command is not ("serve" or "api") && flags.Contains("--windows-service")) ||
             ((action == "install-certificate") != (certificate != null) && command != "import-cert") ||
             (command == "import-cert" && (certificate != null) == (pfx != null)) ||
@@ -818,7 +862,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             certificate, hours, days, names.Count == 0 ? null : [.. names], flags.Contains("--stage"),
             flags.Contains("--activate"), key, pfx, flags.Contains("--staged"), export, input, output, signature,
             label, flags.Contains("--clear"), flags.Contains("--retire"), stale, flags.Contains("--windows-service"), proxy,
-            role, email, flags.Contains("--all"));
+            role, email, flags.Contains("--all"), flags.Contains("--check"), management);
     }
 
     public static string DefaultData()
