@@ -6,7 +6,7 @@ namespace FastACME.Collector;
 // Form values as text, so that a refused form is shown again as it was entered.
 internal sealed record RelayForm(string Host, string Port, string Security, string From, string User, string Pin);
 
-internal sealed record RulesForm(string DueDays, string Hour, bool HideWebsites, string DashboardUrl, bool UpdateCheck);
+internal sealed record RulesForm(string DueDays, string Hour, bool HideWebsites, string DashboardUrl);
 
 internal sealed record AlertsView(AlertSettings Settings, AlertRuntime Runtime, bool HasPassword, RelayForm Relay,
     RulesForm Rules, int StaleHours, int Users, string? RelayError = null, string? RulesError = null);
@@ -138,8 +138,6 @@ internal static partial class DashboardPages
             "The https:// address of this dashboard.", "https://collector.example.net:9443/");
         html.Append("<label class=choice><input type=checkbox name=hide value=1").Append(rules.HideWebsites ? " checked" : "")
             .Append("><span>Hide website names<small>Emails contain host names and counts only.</small></span></label>")
-            .Append("<label class=choice><input type=checkbox name=updates value=1").Append(rules.UpdateCheck ? " checked" : "")
-            .Append("><span>Check for Collector updates<small>Asks GitHub once a day for the latest release.</small></span></label>")
             .Append("<p class=quiet>A host counts as stopped after ")
             .Append(E(Dashboard.Duration(TimeSpan.FromHours(alerts.StaleHours))))
             .Append(" without a report. Set with <code>serve --stale-after HOURS</code>.</p>")

@@ -170,10 +170,10 @@ internal static class DashboardAlertTests
         (string, string)[] Rules(string due = "30, 7", string hour = "6", string url = "", params (string, string)[] more) =>
             [("due", due), ("hour", hour), ("url", url), .. more];
         Check((await Post("/settings/alerts/rules", Rules(url: "https://collector.example.net:9443", more: [("hide", "1")]))).Location ==
-            "/settings/alerts?done=rules-saved" && alerts.Load() is { DigestHour: 6, HideWebsites: true, UpdateCheck: false,
+            "/settings/alerts?done=rules-saved" && alerts.Load() is { DigestHour: 6, HideWebsites: true,
                 DashboardUrl: "https://collector.example.net:9443/" } saved && saved.DueDays.SequenceEqual([30, 7]), "rules saved");
-        Check((await Post("/settings/alerts/rules", Rules(more: [("updates", "1")]))).Status == 303 &&
-            alerts.Load() is { HideWebsites: false, UpdateCheck: true, DashboardUrl: null }, "unchecked and empty rules");
+        Check((await Post("/settings/alerts/rules", Rules())).Status == 303 &&
+            alerts.Load() is { HideWebsites: false, DashboardUrl: null }, "unchecked and empty rules");
         foreach (var bad in new[] { Rules(due: "0"), Rules(due: ""), Rules(hour: "24"), Rules(hour: ""), Rules(url: "http://x.example/") })
             Check((await Post("/settings/alerts/rules", bad)).Status == 400, "refused rules " + string.Join(' ', bad));
         Check((await Post("/settings/alerts/rules", Rules(due: "<i>"))).Body.Contains("value=\"&lt;i&gt;\"") &&

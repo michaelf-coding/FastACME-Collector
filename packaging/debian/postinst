@@ -56,5 +56,7 @@ if [ "$1" = configure ]; then
         echo "  Reports:       UDP port $port"
         echo "  Fingerprint:   sudo fastacme-collector status"
         echo "  Pair a host:   sudo fastacme-collector key"
+        echo "The collector checks github.com for new releases once a day."
+        echo "  Turn off:      sudo fastacme-collector update-check off"
     fi
 fi

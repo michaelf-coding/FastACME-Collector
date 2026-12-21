@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using FastACME.Updates;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using System.Net.Security;
@@ -80,7 +81,7 @@ internal static class CollectorServer
     // receives a message and the client address for every sign-in event.
     public static WebApplication Create(Options options, CollectorStore store, X509Certificate2 certificate,
         CertificateSource? source = null, Action<string, string?>? log = null, TimeProvider? clock = null,
-        Action<string, string>? signIns = null, Alerts.IMailTransport? mail = null)
+        Action<string, string>? signIns = null, Alerts.IMailTransport? mail = null, UpdateChecker? updates = null)
     {
         var builder = Builder();
         var fixedContext = source == null ? SslStreamCertificateContext.Create(certificate, null, offline: true) : null;
@@ -99,7 +100,7 @@ internal static class CollectorServer
         }));
 
         var app = builder.Build();
-        app.Run(new DashboardSite(options, store, () => source?.Leaf ?? certificate, log, clock, signIns, mail).Handle);
+        app.Run(new DashboardSite(options, store, () => source?.Leaf ?? certificate, log, clock, signIns, mail, updates).Handle);
         return app;
     }
 

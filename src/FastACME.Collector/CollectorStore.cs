@@ -177,6 +177,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         text.AppendLine($"Dashboard actions: {(DashboardActions() ? "on" : "off")}");
         text.AppendLine($"Dashboard address for passkeys: {ReadPreferences().DashboardOrigin ?? "not set"}");
         text.AppendLine($"Dashboard users: {Accounts.List().Count}");
+        text.Append(DescribeUpdates(Updates(), FastACME.Updates.UpdateState.InstalledCollector));
         text.Append(CertificateStatus());
         if (HasManagementKey)
             text.AppendLine("Management key: present (run manage-key to show it)");

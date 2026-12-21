@@ -1,16 +1,17 @@
 using System.Globalization;
+using FastACME.Updates;
 
 namespace FastACME.Collector.Alerts;
 
 // One alert. Summary names the website, Hidden replaces it for relays outside the organization.
 internal sealed record AlertEvent(string Type, string? ClientId, string Summary, string Hidden, string Detail,
-    DateTimeOffset At);
+    DateTimeOffset At, bool Security = false);
 
 // Everything the monitor remembers between evaluations, so that each change is reported once,
 // including across restarts.
 internal sealed record MonitorState(bool Baselined, Dictionary<string, HostState> Hosts,
     string? CollectorCertificate = null, int[]? CollectorSent = null, string? LatestVersion = null,
-    Dictionary<string, DateTimeOffset>? RefusalAlerts = null)
+    Dictionary<string, DateTimeOffset>? RefusalAlerts = null, string? LatestFastAcme = null)
 {
     public static MonitorState Empty => new(false, []);
 }
@@ -36,7 +37,7 @@ internal static class AlertMonitor
     public static (List<AlertEvent> Events, MonitorState State) Evaluate(MonitorState previous,
         IReadOnlyList<ClientView> views, DateTimeOffset now, TimeSpan staleAfter, int[] dueDays,
         CollectorCertificateView? collector = null, IReadOnlyDictionary<string, int>? refusals = null,
-        string? latestVersion = null, string? currentVersion = null)
+        UpdateState? updates = null, string? currentVersion = null)
     {
         var events = new List<AlertEvent>();
         bool baseline = !previous.Baselined;
@@ -224,18 +225,36 @@ internal static class AlertMonitor
         }
 
         string? latest = previous.LatestVersion;
-        if (latestVersion != null && currentVersion != null && latestVersion != latest &&
-            Version.TryParse(latestVersion, out var offered) && Version.TryParse(currentVersion, out var running) &&
-            offered > running)
+        if (updates?.For(UpdateManifest.Collector, currentVersion) is { } collectorUpdate &&
+            collectorUpdate.Version.ToString() != latest)
         {
-            latest = latestVersion;
-            events.Add(new("update-available", null, $"FastACME Collector {latestVersion} is available",
-                $"FastACME Collector {latestVersion} is available",
-                $"This collector runs {currentVersion}. Read the release notes and upgrade instructions before " +
-                "installing the new version.", now));
+            latest = collectorUpdate.Version.ToString();
+            events.Add(new("update-available", null, $"{collectorUpdate.Title} is available",
+                $"{collectorUpdate.Title} is available",
+                $"This collector runs {currentVersion}. Read the release notes before installing the new version: " +
+                collectorUpdate.Notes, now, collectorUpdate.Security));
         }
 
-        return (events, new(true, hosts, collectorThumbprint, collectorSent, latest, refusalAlerts));
+        // One alert for all hosts. It counts hosts by version and does not name them, because it also
+        // reaches recipients that receive alerts for selected hosts only.
+        string? latestFastAcme = previous.LatestFastAcme;
+        var outdated = views.Where(v => v.Paired)
+            .Select(v => (v.FastAcmeVersion, Update: updates?.For(UpdateManifest.FastAcme, v.FastAcmeVersion)))
+            .Where(v => v.Update != null).ToArray();
+        if (outdated.Length > 0 && outdated[0].Update!.Version.ToString() != latestFastAcme)
+        {
+            // One host that misses a security release makes this a security alert.
+            var update = outdated.Select(v => v.Update!).MaxBy(u => u.Security)!;
+            latestFastAcme = update.Version.ToString();
+            string versions = string.Join(", ", outdated.CountBy(v => v.FastAcmeVersion!)
+                .OrderBy(v => v.Key, StringComparer.Ordinal)
+                .Select(v => $"{Count(v.Value, "host")} on {Protocol.Printable(v.Key)}"));
+            string summary = $"{update.Title} is available for {Count(outdated.Length, "host")}";
+            events.Add(new("update-available", null, summary, summary,
+                $"Installed versions: {versions}. Release notes: {update.Notes}", now, update.Security));
+        }
+
+        return (events, new(true, hosts, collectorThumbprint, collectorSent, latest, refusalAlerts, latestFastAcme));
     }
 
     internal static string GroupKey(CertificateRow row) =>

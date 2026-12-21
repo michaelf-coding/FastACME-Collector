@@ -531,6 +531,7 @@ internal sealed partial class DashboardSite
             Route.AlertRecipient or Route.AlertConfirm or Route.AlertResend or Route.AlertTest or Route.AlertRemove =>
                 $"/settings/alerts/recipient?address={value("address")}",
             Route.AlertSwitch or Route.AlertRelay or Route.AlertRelayRemove or Route.AlertRules => "/settings/alerts",
+            Route.Updates => "/settings",
             Route.RenamePasskey or Route.RemovePasskey => $"{context.Request.Path}?id={value("id")}",
             _ => context.Request.Path
         };

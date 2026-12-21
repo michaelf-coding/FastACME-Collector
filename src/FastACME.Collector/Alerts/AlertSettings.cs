@@ -20,12 +20,12 @@ internal sealed record Recipient(string Address, bool Confirmed, Dictionary<stri
     string[]? Hosts = null, byte[]? CodeHash = null, DateTimeOffset? CodeExpires = null);
 
 internal sealed record AlertSettings(bool Enabled, SmtpSettings? Smtp, int[] DueDays, int DigestHour,
-    bool HideWebsites, string? DashboardUrl, bool UpdateCheck, Recipient[] Recipients)
+    bool HideWebsites, string? DashboardUrl, Recipient[] Recipients)
 {
     public static readonly int[] DefaultDueDays = [30, 14, 7, 3, 1];
     public const int MaxRecipients = 64;
 
-    public static AlertSettings Default => new(false, null, DefaultDueDays, 8, false, null, false, []);
+    public static AlertSettings Default => new(false, null, DefaultDueDays, 8, false, null, []);
 }
 
 // The alerts folder holds settings, the relay password and the runtime state of serve. The read

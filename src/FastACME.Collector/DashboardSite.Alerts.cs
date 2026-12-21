@@ -67,7 +67,7 @@ internal sealed partial class DashboardSite
                     Redirect(context, "/settings/alerts?done=relay-removed");
                     return;
                 case Route.AlertRules:
-                    editor.SetRules(Field("due"), Field("hour"), Field("hide") == "1", Field("url"), Field("updates") == "1");
+                    editor.SetRules(Field("due"), Field("hour"), Field("hide") == "1", Field("url"));
                     log?.Invoke($"Dashboard: alert rules changed {by}.", null);
                     Redirect(context, "/settings/alerts?done=rules-saved");
                     return;
@@ -154,7 +154,7 @@ internal sealed partial class DashboardSite
                     Field("port"), Field("security"), Field("from"), Field("user"), Field("pin")) });
             else if (route == Route.AlertRules)
                 html = DashboardPages.Alerts(view, Alerts() with { RulesError = error, Rules = new(Field("due"),
-                    Field("hour"), Field("hide") == "1", Field("url"), Field("updates") == "1") });
+                    Field("hour"), Field("hide") == "1", Field("url")) });
             else if (route == Route.AlertAdd)
                 html = DashboardPages.AlertRecipient(view, new(null, address, Events(form), Hosts(form),
                     HostNames(Hosts(form)), error), alerts.Load());
@@ -237,7 +237,7 @@ internal sealed partial class DashboardSite
                 smtp.Security switch { SmtpSecurity.StartTls => "starttls", SmtpSecurity.Tls => "tls", _ => "none" },
                 smtp.From, smtp.User ?? "", smtp.PinnedCertificate ?? ""),
             new(string.Join(", ", settings.DueDays), $"{settings.DigestHour}", settings.HideWebsites,
-                settings.DashboardUrl ?? "", settings.UpdateCheck), options.StaleHours,
+                settings.DashboardUrl ?? ""), options.StaleHours,
             Accounts.List().Count(AlertService.WantsAlerts));
     }
 

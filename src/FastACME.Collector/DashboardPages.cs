@@ -1,15 +1,17 @@
 using System.Globalization;
 using System.Text;
+using FastACME.Updates;
 
 namespace FastACME.Collector;
 
-// A message above the page content. Tone is "" for a warning, "done" or "failed".
-internal sealed record Notice(string Text, string Tone = "");
+// A message above the page content. Tone is "" for a warning, "info", "done" or "failed".
+internal sealed record Notice(string Text, string Tone = "", string? Link = null);
 
 // What every page needs: the form token of the session, the current time, the notices and who reads it.
-// User is null before the sign-in is complete. Actions is true when the reader may change hosts.
+// User is null before the sign-in is complete. Actions is true when the reader may change hosts. Updates
+// is the result of the update check, or null while the check is off.
 internal sealed record PageView(string Token, DateTimeOffset Now, TimeSpan StaleAfter, IReadOnlyList<Notice> Notices,
-    string? User = null, bool Administrator = false, bool Actions = false);
+    string? User = null, bool Administrator = false, bool Actions = false, UpdateState? Updates = null);
 
 // One certificate row with the state of its renewal: the open request, or the reason why the
 // dashboard cannot queue one.
@@ -21,10 +23,10 @@ internal sealed record HostEntry(HostView Host, int OpenRequests);
 internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
     int PairedHosts, int StaleHours, string Address, CertificateFacts Certificate, string KeyState,
     int HostsAllowingRenewal, int OpenRequests, string Version, string? Origin, int Users,
-    Alerts.AlertSettings? Alerts);
+    Alerts.AlertSettings? Alerts, UpdateState Updates, int OutdatedHosts);
 
-// One card of the settings page. Body is HTML.
-internal sealed record SettingsSection(string Id, string Title, string Summary, string Body);
+// One card of the settings page. Body and Actions are HTML.
+internal sealed record SettingsSection(string Id, string Title, string Summary, string Body, string Actions = "");
 
 // Pages of the dashboard in password mode. Every change is an HTML form post that carries the form
 // token of the session. Only passkeys need script, and only the sign-in and profile pages load it.
@@ -40,7 +42,7 @@ internal static partial class DashboardPages
             """).Append(view.Actions ? "<th scope=\"col\">Actions</th></tr></thead><tbody>" : "</tr></thead><tbody>");
         foreach (var entry in entries)
         {
-            Dashboard.AppendCells(html, entry.Row, view.Now, view.StaleAfter);
+            Dashboard.AppendCells(html, entry.Row, view.Now, view.StaleAfter, view.Updates);
             if (view.Actions)
             {
                 html.Append("<td data-label=\"Actions\" class=actions>");
@@ -125,8 +127,9 @@ internal static partial class DashboardPages
                 if (host.Hidden > 0)
                     html.Append("<span class=hint>").Append(host.Hidden).Append(" hidden</span>");
                 html.Append("</td><td data-label=\"Last report\">");
-                AppendReported(html, view, host).Append("</td><td data-label=\"FastACME version\"><bdi>")
-                    .Append(E(host.FastAcmeVersion ?? "")).Append("</bdi></td><td data-label=\"Remote renewal\">");
+                AppendReported(html, view, host).Append("</td><td data-label=\"FastACME version\">");
+                Dashboard.AppendVersion(html, host.FastAcmeVersion, view.Updates)
+                    .Append("</td><td data-label=\"Remote renewal\">");
                 AppendManagement(html, host);
                 if (open > 0)
                     html.Append(" <span class=\"pill wait\">").Append(open).Append(" open</span>");
@@ -171,8 +174,8 @@ internal static partial class DashboardPages
             AppendReported(html, view, host).Append("</dd>");
             if (host.SeenAt is { } seen)
                 html.Append("<dt>Last contact</dt><dd>").Append(Stamp(seen)).Append("</dd>");
-            html.Append("<dt>FastACME version</dt><dd><bdi>").Append(E(host.FastAcmeVersion ?? "")).Append("</bdi></dd>")
-                .Append("<dt>Remote renewal</dt><dd>");
+            html.Append("<dt>FastACME version</dt><dd>");
+            Dashboard.AppendVersion(html, host.FastAcmeVersion, view.Updates).Append("</dd><dt>Remote renewal</dt><dd>");
             AppendManagement(html, host);
             html.Append("<span class=hint>").Append(host.Allows("renew")
                     ? "Turn off on the host with <code>wacs --collector manage --off</code>"
@@ -426,10 +429,10 @@ internal static partial class DashboardPages
     }
 
     // Sections appear in this order. A new section is one more entry.
-    private static IEnumerable<SettingsSection> SettingsSections(SettingsView settings, DateTimeOffset now, bool actions)
+    private static IEnumerable<SettingsSection> SettingsSections(SettingsView settings, PageView view)
     {
         var certificate = settings.Certificate;
-        int days = (int)Math.Floor((certificate.ExpiresAt - now.UtcDateTime).TotalDays);
+        int days = (int)Math.Floor((certificate.ExpiresAt - view.Now.UtcDateTime).TotalDays);
         yield return new("reporting", "Reporting", "Paired hosts send signed, encrypted reports to this UDP endpoint.",
             $"<dt>Listening on</dt><dd><code>{E(settings.ReportingEndpoint)}</code> UDP</dd>" +
             $"<dt>Reporting key SHA-256</dt><dd><code class=fp>{E(settings.ReportingKey)}</code>" +
@@ -445,7 +448,7 @@ internal static partial class DashboardPages
                 ? "<span class=\"pill none\">Not set up</span><span class=hint>Set the address with <code>dashboard-origin</code>. " +
                   "It needs a host name and a trusted certificate</span>"
                 : $"<span class=\"pill ok\">On</span><span class=hint>At <code>{E(settings.Origin)}</code></span>") + "</dd>" +
-            "<dt>Dashboard actions</dt><dd>" + (actions
+            "<dt>Dashboard actions</dt><dd>" + (view.Actions
                 ? "<span class=\"pill ok\">On</span><span class=hint>Turn off with <code>dashboard-actions off</code></span>"
                 : "<span class=\"pill none\">Off</span><span class=hint>Turn on with <code>dashboard-actions on</code></span>") + "</dd>");
         yield return new("certificate", "TLS certificate", "Shared by the dashboard and the read-only API.",
@@ -467,8 +470,23 @@ internal static partial class DashboardPages
                     "<code>manage-key</code>, or let the service read it. See docs/dashboard-actions.md</span>"
             } + "</dd>" +
             $"<dt>Hosts allowing renewal</dt><dd>{settings.HostsAllowingRenewal} of {settings.PairedHosts}</dd>" +
-            $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>" +
-            $"<dt>Collector version</dt><dd>{E(settings.Version)}</dd>");
+            $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>");
+        var updates = settings.Updates;
+        yield return new("updates", "Updates",
+            "Once a day the collector downloads signed release information from github.com. It does not install updates.",
+            "<dt>Daily check</dt><dd>" + (updates.Enabled ? "<span class=\"pill ok\">On</span>"
+                : "<span class=\"pill none\">Off</span>") + "</dd><dt>Last check</dt><dd>" +
+            (updates.AttemptedAt is { } last ? Stamp(last) : "Not run yet") + "</dd>" +
+            $"<dt>Collector version</dt><dd>{E(settings.Version)}" +
+            (updates.For(UpdateManifest.Collector, settings.Version) is { } update
+                ? $"<span class=hint>{E(update.Title)} is available. <a href=\"{E(update.Notes)}\">Release notes</a></span>"
+                : updates.Collector?.Latest != null ? "<span class=hint>Up to date</span>" : "") + "</dd>" +
+            "<dt>Latest FastACME</dt><dd>" + (updates.FastAcme?.Latest is { } latest
+                ? $"{E(latest)}<span class=hint>{Count(settings.OutdatedHosts, "host")} on an older version</span>" : "Unknown") +
+            "</dd>",
+            "<form class=row method=post action=\"/settings/updates\">" + Hidden("csrf", view.Token) +
+            $"<button class=btn type=submit name=action value={(updates.Enabled ? "off>Turn off" : "on>Turn on")}</button>" +
+            "<button class=btn type=submit name=action value=check>Check now</button></form>");
         yield return new("email", "Email alerts", "Mail about certificates, renewals and hosts that need attention.",
             AlertSummary(settings.Alerts));
     }
@@ -476,10 +494,10 @@ internal static partial class DashboardPages
     public static string Settings(PageView view, SettingsView settings)
     {
         var html = SettingsTabs(view, "/settings").Append("<div class=grid>");
-        foreach (var section in SettingsSections(settings, view.Now, view.Actions))
+        foreach (var section in SettingsSections(settings, view))
             html.Append("<section class=card id=").Append(section.Id).Append("><h2>").Append(E(section.Title))
                 .Append("</h2><p>").Append(E(section.Summary)).Append("</p><dl>").Append(section.Body)
-                .Append("</dl></section>");
+                .Append("</dl>").Append(section.Actions).Append("</section>");
         return Page("Settings", "/settings", view, html.Append("</div>"));
     }
 
@@ -584,8 +602,7 @@ internal static partial class DashboardPages
         }
         html.Append("</header>\n<main>");
         foreach (var notice in view.Notices)
-            html.Append("<p class=\"notice ").Append(notice.Tone).Append("\" role=status>").Append(E(notice.Text))
-                .Append("</p>");
+            Dashboard.AppendNotice(html, notice);
         return html.Append(body).Append("</main></body></html>").ToString();
     }
 
@@ -633,6 +650,7 @@ internal static partial class DashboardPages
         .label{display:block;font-weight:600;color:var(--ink);margin-bottom:4px}
         .notice{margin:0 0 18px;padding:12px 16px;border-radius:10px;font-weight:600;color:var(--soon);background:var(--soonbg)}
         .notice.done{color:var(--good);background:var(--goodbg)}.notice.failed{color:var(--red);background:var(--redbg)}
+        {{{Dashboard.UpdateStyles}}}
         .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
         .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
         .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:32px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit;font-size:13px;font-weight:650;line-height:1.3;text-decoration:none;cursor:pointer;white-space:nowrap}

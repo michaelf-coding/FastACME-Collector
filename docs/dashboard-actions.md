@@ -30,7 +30,7 @@ Actions require [password mode](certificates.md#dashboard-access-mode), so that 
 | Set or clear a label | Host details | Nothing |
 | Revoke a host or withdraw an unused pairing key | Hosts, host details | Nothing |
 
-**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate, the state of remote renewal and a summary of [email alerts](alerts.md#set-up-alerts-in-the-dashboard).
+**Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate, the state of remote renewal, the update check and a summary of [email alerts](alerts.md#set-up-alerts-in-the-dashboard).
 
 The Hosts and Host details pages are also available to viewers and while actions are off. They then offer no changes. Creating a pairing key, setting a label, revoking and cancelling ask for the password or a passkey again when the last confirmation is older than 15 minutes.
 
