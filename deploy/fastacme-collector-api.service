@@ -21,6 +21,8 @@ InaccessiblePaths=-/var/lib/fastacme-collector/clients
 InaccessiblePaths=-/var/lib/fastacme-collector/management
 # Alert settings and the mail relay password are used only by serve and the command line.
 InaccessiblePaths=-/var/lib/fastacme-collector/alerts
+# Dashboard accounts are used only by serve and the command line.
+InaccessiblePaths=-/var/lib/fastacme-collector/accounts
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 PrivateTmp=yes

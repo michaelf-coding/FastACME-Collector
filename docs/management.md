@@ -7,7 +7,7 @@ Management is off by default on every host. A host that has not enabled it behav
 ## Security model
 
 - **Local opt-in.** The host administrator pins the collector's management key and enables individual capabilities. The host checks each command against its current local settings.
-- **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and by default only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them. With [dashboard actions](dashboard-actions.md) on and the key readable by the service, `serve` also signs the renewals that a signed-in user requests with the passphrase.
+- **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and by default only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them. With [dashboard actions](dashboard-actions.md) on and the key readable by the service, `serve` also signs the renewals that an administrator requests with the passphrase.
 - **No secrets and no free-form input.** A command names a renewal and, where needed, a profile that the host already defines or a public certificate chain. It never carries a path, a script, a credential or a private key.
 - **Limits on the host.** The host runs each command at most once, enforces its own renewal rate limit and checks an installed certificate against its own pending key and trust store.
 

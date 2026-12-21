@@ -35,6 +35,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private readonly StateFiles management = new(data, StateFiles.Management);
     private readonly StateFiles clients = new(data, StateFiles.Clients);
     private readonly StateFiles published = new(data, StateFiles.Published);
+    private readonly StateFiles accountFiles = new(data, StateFiles.Accounts);
     private readonly StateFiles alerts = new(data, StateFiles.Alerts);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly object cacheLock = new();
@@ -56,7 +57,9 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private const string IdentityFile = "identity.json";
     private const string PreviousIdentityFile = "identity-previous.json";
     private const string CertificateFile = "dashboard.pfx";
-    private const string PasswordFile = "dashboard.sha256";
+
+    // The people who can sign in to the dashboard.
+    public AccountStore Accounts => field ??= new(files, accountFiles, time);
 
     public int Initialize(int port, int days = DefaultDays, string[]? names = null)
     {
@@ -64,6 +67,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         management.Create();
         clients.Create();
         published.Create();
+        accountFiles.Create();
         alerts.Create();
         using var guard = files.Lock();
         if (files.Exists(IdentityFile) || files.ClientFiles().Any() || clients.ClientFiles().Any())
@@ -171,6 +175,8 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             text.AppendLine($"Previous reporting key SHA256: {keyring[1].Fingerprint} (accepted until retired)");
         text.AppendLine($"Dashboard auth mode: {DashboardAuth()}");
         text.AppendLine($"Dashboard actions: {(DashboardActions() ? "on" : "off")}");
+        text.AppendLine($"Dashboard address for passkeys: {ReadPreferences().DashboardOrigin ?? "not set"}");
+        text.AppendLine($"Dashboard users: {Accounts.List().Count}");
         text.Append(CertificateStatus());
         if (HasManagementKey)
             text.AppendLine("Management key: present (run manage-key to show it)");
@@ -207,34 +213,6 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             text.AppendLine($"{client.Id}  {status}");
         }
         return text.ToString();
-    }
-
-    public string RotatePassword()
-    {
-        ReadIdentity();
-        using var guard = files.Lock();
-        var password = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
-        files.Write(PasswordFile, SHA256.HashData(Encoding.ASCII.GetBytes($"collector:{password}")));
-        return password;
-    }
-
-    public bool HasPassword => files.Exists(PasswordFile);
-
-    public bool Authenticate(string authorization)
-    {
-        if (!authorization.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
-            return false;
-        Span<byte> credentials = stackalloc byte[53]; // "collector:" plus a 43-character password
-        try
-        {
-            return Convert.TryFromBase64String(authorization[6..], credentials, out int count) &&
-                count == credentials.Length && CryptographicOperations.FixedTimeEquals(
-                    SHA256.HashData(credentials), files.Read(PasswordFile));
-        }
-        catch (FileNotFoundException)
-        {
-            return false; // Password mode without a password admits nobody.
-        }
     }
 
     // Random UDP packets never cause a file lookup using a caller-supplied path.
@@ -556,6 +534,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             files.MoveTo(ManagementPublicFile, management);
             files.MoveTo(ManagementKeyFile, management);
         }
+        Accounts.Upgrade();
     }
 
     // Rewrites the published rows of every client and removes rows of removed clients.
@@ -581,11 +560,11 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
                 "such as status, to move it, then restart the services. See docs/deployment.md.";
         if (management.CanRead(ManagementKeyFile))
             yield return !api && DashboardActions()
-                ? "Dashboard actions are on and the management key is readable by this process, so signed-in " +
+                ? "Dashboard actions are on and the management key is readable by this process, so " +
                   "users who know the management passphrase can queue renewals. See docs/dashboard-actions.md."
                 : "The management key is readable by this process. See docs/deployment.md to restrict access.";
         else if (!api && DashboardActions())
-            yield return "Dashboard actions are on. Signed-in users can pair, label and revoke hosts and cancel " +
+            yield return "Dashboard actions are on. Administrators can pair, label and revoke hosts and cancel " +
                 "commands. See docs/dashboard-actions.md.";
         if (api && clients.HasReadableClients())
             yield return "Client secrets are readable by the API process. See docs/deployment.md to restrict access.";
