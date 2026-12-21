@@ -131,7 +131,7 @@ Use the same drop-in for the API unit when its `--listen` address is on the tunn
 
 ### Logs
 
-`serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads and storage warnings. Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
+`serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads, storage warnings and [changes made from the dashboard](dashboard-actions.md#logs). Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
 
 If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.3.0/` directory.
 
@@ -140,6 +140,8 @@ If you need the API, [authorize a reader](api.md#authorize-one-reader) before en
 Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.
 
 Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and then `dashboard-auth password`. Password mode requires HTTP Basic authentication on every dashboard request, including loopback. The username is `collector`. The generated password is printed once. Rerunning `dashboard-key` rotates it immediately. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
+
+The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The supplied unit hides the management key from the service, so renewals from the browser also need a [drop-in](dashboard-actions.md#let-the-service-read-the-management-key).
 
 Both HTTPS listeners accept HTTP/1.1 only and at most 8 concurrent connections from one client address. Idle connections close after 30 seconds, and request headers must arrive within 10 seconds and stay under 8 KiB. The dashboard sends `Strict-Transport-Security`.
 

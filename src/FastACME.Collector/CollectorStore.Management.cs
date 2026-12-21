@@ -131,7 +131,7 @@ internal sealed partial class CollectorStore
         catch (Exception e) when (e is CryptographicException or ArgumentException)
         {
             signer.Dispose();
-            throw new CollectorException("Incorrect management passphrase or not a management key file.");
+            throw new PassphraseException();
         }
     }
 

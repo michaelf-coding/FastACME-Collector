@@ -23,6 +23,7 @@ internal static class Program
                                                    Without --key, the key from new-csr is used.
           dashboard-auth local|password [--data PATH]
                                                    Select the dashboard access mode
+          dashboard-actions on|off [--data PATH]   Allow or stop changes from the dashboard (password mode only)
           key [--label TEXT] [--data PATH]         Print a single-use client key valid for 15 minutes
           label ID TEXT|--clear [--data PATH]      Set or clear the label shown with a client's rows
           revoke ID [--data PATH]                  Remove a client key and its snapshot
@@ -59,6 +60,8 @@ internal static class Program
         --remote-dashboard, requires the password from dashboard-key for
         every dashboard request, including local requests. Running
         processes load a renewed or imported certificate within a second.
+        The dashboard is read-only unless dashboard-actions on allows signed-in
+        users to pair, label and revoke hosts and to queue or cancel renewals.
         The dashboard marks hosts that have not reported for 48 hours, or for
         the number of hours set with --stale-after.
 
@@ -141,6 +144,13 @@ internal static class Program
                         ? "Password mode. Every dashboard request needs the password from dashboard-key."
                         : "Local mode. Loopback clients need no password. A local reverse proxy makes remote " +
                           "users appear local, so keep password mode behind a proxy.");
+                    break;
+                case "dashboard-actions":
+                    store.SetDashboardActions(options.Arguments[0] == "on");
+                    Console.WriteLine(options.Arguments[0] == "on"
+                        ? "Dashboard actions on. Signed-in users can pair, label and revoke hosts and queue or " +
+                          "cancel renewals. Queuing a renewal also needs the management passphrase."
+                        : "Dashboard actions off. The dashboard is read-only.");
                     break;
                 case "key":
                     Console.WriteLine(store.IssueKey(options.Label));
@@ -334,7 +344,7 @@ internal static class Program
             EventLog.Write(warning);
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
-        await using var app = CollectorServer.Create(options, store, source.Leaf, source);
+        await using var app = CollectorServer.Create(options, store, source.Leaf, source, EventLog.Write);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
         string version = Assembly.GetExecutingAssembly().GetName().Version!.ToString(3);
@@ -366,7 +376,11 @@ internal static class Program
     }
 }
 
-internal sealed class CollectorException(string message) : Exception(message);
+internal class CollectorException(string message) : Exception(message);
+
+// A wrong management passphrase. The dashboard counts these to pause repeated attempts.
+internal sealed class PassphraseException()
+    : CollectorException("Incorrect management passphrase or not a management key file.");
 
 internal sealed record Options(string Command, string? Data, string? Id, IPAddress Listen, int Port,
     IPAddress WebListen, int WebPort, bool RemoteDashboard, string? Readers = null, string? Action = null,
@@ -380,7 +394,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
     [
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
-        "sign-command", "import-signature", "label", "rotate-reporting-key"
+        "sign-command", "import-signature", "label", "rotate-reporting-key", "dashboard-actions"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -496,7 +510,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                 case var _ when !flag && command is null && Commands.Contains(arg):
                     command = arg;
                     break;
-                case var _ when !flag && command is "revoke" or "show" or "csr" or "command" or "dashboard-auth" or "label":
+                case var _ when !flag && command is "revoke" or "show" or "csr" or "command" or "dashboard-auth" or "label"
+                    or "dashboard-actions":
                     values.Add(arg);
                     break;
                 default:
@@ -520,10 +535,12 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             id = values[0];
             values.RemoveAt(0);
         }
-        int expected = command is "csr" or "dashboard-auth" ? 1 : command == "label" ? (flags.Contains("--clear") ? 0 : 1)
+        int expected = command is "csr" or "dashboard-auth" or "dashboard-actions" ? 1
+            : command == "label" ? (flags.Contains("--clear") ? 0 : 1)
             : action != null ? Actions[action] : 0;
         if (values.Count != expected || values.Any(value => !Protocol.IsValid(value, 128)) ||
             (command == "dashboard-auth" && values[0] is not ("local" or "password")) ||
+            (command == "dashboard-actions" && values[0] is not ("on" or "off")) ||
             (action == "cancel" && (!ulong.TryParse(values[0], out ulong sequence) || sequence == 0)))
             throw InvalidArguments();
 

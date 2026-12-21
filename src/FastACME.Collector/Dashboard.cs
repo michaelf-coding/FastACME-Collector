@@ -16,49 +16,79 @@ internal static class Dashboard
     {
         now = now.ToUniversalTime();
         var staleAfter = TimeSpan.FromHours(staleHours);
+        var notices = Notices(rows, now, notice, staleAfter);
+        var html = new StringBuilder(notices.Count == 0 ? Template : Template.Replace("<main>",
+            string.Concat(notices.Select(n => $"<p class=notice role=status>{E(n)}</p>")) + "<main>"));
+        foreach (var row in Ordered(rows))
+            AppendCells(html, row, now, staleAfter).Append("</tr>");
+        if (rows.Count == 0)
+            html.Append("<tr class=empty><td colspan=7>No certificates reported yet.</td></tr>");
+        return html.Append("</tbody></table></main></body></html>").ToString();
+    }
+
+    // The caller's notice, then a count of the hosts whose latest report is older than the limit.
+    internal static List<string> Notices(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice,
+        TimeSpan staleAfter)
+    {
         int quiet = rows.Where(r => now - r.LastUpdated > staleAfter).Select(r => r.ClientId).Distinct().Count();
         var notices = new List<string>();
         if (notice != null) notices.Add(notice);
         if (quiet > 0)
             notices.Add($"{quiet} {(quiet == 1 ? "host has" : "hosts have")} not reported for more than " +
                 $"{Duration(staleAfter)}. Their rows may be out of date.");
-        var html = new StringBuilder(notices.Count == 0 ? Template : Template.Replace("<main>",
-            string.Concat(notices.Select(n => $"<p class=notice role=status>{E(n)}</p>")) + "<main>"));
-        foreach (var row in rows.OrderBy(r => r.ExpiresAt).ThenBy(r => r.Website, StringComparer.OrdinalIgnoreCase))
-        {
-            var expiry = row.ExpiresAt.ToUniversalTime();
-            var (tone, label, symbol) = expiry <= now ? ("expired", "Expired", "cross") :
-                expiry <= now.AddMonths(1) ? ("soon", "Expires within one month", "clock") :
-                ("valid", "Valid", "check");
-            var age = now - row.LastUpdated;
-            bool stale = age > staleAfter;
-            html.Append("<tr><th scope=row><svg class=site aria-hidden=true><use href=#globe /></svg><bdi>")
-                .Append(E(row.Website)).Append("</bdi></th>");
-            html.Append("<td data-label=\"SSL cert expiry\"><span class=\"expiry ").Append(tone)
-                .Append("\" title=\"").Append(label).Append("\"><svg aria-hidden=true><use href=#")
-                .Append(symbol).Append(" /></svg><span class=sr>").Append(label).Append(", </span>")
-                .Append("<time datetime=\"").Append(Iso(expiry)).Append("\">")
-                .Append(expiry.ToString("MMM d, yyyy", CultureInfo.InvariantCulture))
-                .Append("<small>").Append(expiry.ToString("HH:mm 'UTC'", CultureInfo.InvariantCulture))
-                .Append("</small></time></span></td>");
-            html.Append("<td data-label=\"Last updated\">");
-            if (stale)
-                html.Append("<span class=\"age stale\" title=\"Not updated for more than ").Append(Duration(staleAfter))
-                    .Append("\"><svg aria-hidden=true><use href=#alert /></svg><span class=sr>Stale, </span>");
-            html.Append("<time datetime=\"").Append(Iso(row.LastUpdated))
-                .Append("\" title=\"").Append(Iso(row.LastUpdated)).Append("\">").Append(Age(age)).Append("</time>");
-            html.Append(stale ? "</span></td>" : "</td>");
-            html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
-                .Append("<td data-label=\"Challenge type\"><code>").Append(E(row.ChallengeType)).Append("</code></td>")
-                .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td>")
-                .Append("<td data-label=\"Client\">");
-            if (row.ClientLabel != null)
-                html.Append("<bdi class=label>").Append(E(row.ClientLabel)).Append("</bdi>");
-            html.Append("<code>").Append(E(row.ClientId)).Append("</code></td></tr>");
-        }
-        if (rows.Count == 0)
-            html.Append("<tr class=empty><td colspan=7>No certificates reported yet.</td></tr>");
-        return html.Append("</tbody></table></main></body></html>").ToString();
+        return notices;
+    }
+
+    // Soonest expiry first.
+    internal static IEnumerable<DashboardRow> Ordered(IEnumerable<DashboardRow> rows) =>
+        rows.OrderBy(r => r.ExpiresAt).ThenBy(r => r.Website, StringComparer.OrdinalIgnoreCase);
+
+    // Opens a table row and writes its seven data cells. The caller closes the row.
+    internal static StringBuilder AppendCells(StringBuilder html, DashboardRow row, DateTimeOffset now,
+        TimeSpan staleAfter)
+    {
+        var age = now - row.LastUpdated;
+        html.Append("<tr><th scope=row><svg class=site aria-hidden=true><use href=#globe /></svg><bdi>")
+            .Append(E(row.Website)).Append("</bdi></th>");
+        html.Append("<td data-label=\"SSL cert expiry\">");
+        AppendExpiry(html, row.ExpiresAt, now).Append("</td>");
+        html.Append("<td data-label=\"Last updated\">");
+        AppendAge(html, row.LastUpdated, age, age > staleAfter ? staleAfter : null).Append("</td>");
+        html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
+            .Append("<td data-label=\"Challenge type\"><code>").Append(E(row.ChallengeType)).Append("</code></td>")
+            .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td>")
+            .Append("<td data-label=\"Client\">");
+        if (row.ClientLabel != null)
+            html.Append("<bdi class=label>").Append(E(row.ClientLabel)).Append("</bdi>");
+        return html.Append("<code>").Append(E(row.ClientId)).Append("</code></td>");
+    }
+
+    // The expiry date with a status color, symbol and text.
+    internal static StringBuilder AppendExpiry(StringBuilder html, DateTimeOffset expiresAt, DateTimeOffset now)
+    {
+        var expiry = expiresAt.ToUniversalTime();
+        var (tone, label, symbol) = expiry <= now ? ("expired", "Expired", "cross") :
+            expiry <= now.AddMonths(1) ? ("soon", "Expires within one month", "clock") :
+            ("valid", "Valid", "check");
+        return html.Append("<span class=\"expiry ").Append(tone)
+            .Append("\" title=\"").Append(label).Append("\"><svg aria-hidden=true><use href=#")
+            .Append(symbol).Append(" /></svg><span class=sr>").Append(label).Append(", </span>")
+            .Append("<time datetime=\"").Append(Iso(expiry)).Append("\">")
+            .Append(expiry.ToString("MMM d, yyyy", CultureInfo.InvariantCulture))
+            .Append("<small>").Append(expiry.ToString("HH:mm 'UTC'", CultureInfo.InvariantCulture))
+            .Append("</small></time></span>");
+    }
+
+    // The age of a report. With a limit, the age is marked as stale.
+    internal static StringBuilder AppendAge(StringBuilder html, DateTimeOffset updated, TimeSpan age,
+        TimeSpan? staleAfter = null)
+    {
+        if (staleAfter is { } limit)
+            html.Append("<span class=\"age stale\" title=\"Not updated for more than ").Append(Duration(limit))
+                .Append("\"><svg aria-hidden=true><use href=#alert /></svg><span class=sr>Stale, </span>");
+        html.Append("<time datetime=\"").Append(Iso(updated))
+            .Append("\" title=\"").Append(Iso(updated)).Append("\">").Append(Age(age)).Append("</time>");
+        return staleAfter == null ? html : html.Append("</span>");
     }
 
     // Minutes below one hour, hours and minutes below two days, then days and hours.
@@ -70,17 +100,40 @@ internal static class Dashboard
             : $"{minutes / (24 * 60)}d {minutes / 60 % 24}h ago";
     }
 
-    private static string Duration(TimeSpan span) =>
+    internal static string Duration(TimeSpan span) =>
         span.TotalHours % 24 == 0 && span.TotalHours >= 48 ? $"{span.TotalHours / 24:0} days"
             : span.TotalHours == 1 ? "1 hour" : $"{span.TotalHours:0} hours";
 
-    private static string E(string value) => HtmlEncoder.Default.Encode(value);
-    private static string Iso(DateTimeOffset t) => t.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
+    internal static string E(string value) => HtmlEncoder.Default.Encode(value);
+    internal static string Iso(DateTimeOffset t) => t.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
 
-    private const string Template = """
+    // Links to the icons, which the dashboard serves without a password.
+    internal const string Icons =
+        """<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml">""";
+
+    // Symbols that pages reference with <use>.
+    internal const string Symbols = """
+        <symbol id="check" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m6.5 10 2.5 2.5 4.6-5"/></g></symbol>
+        <symbol id="clock" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="M10 5v5l3 1.7"/></g></symbol>
+        <symbol id="cross" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m7 7 6 6m0-6-6 6"/></g></symbol>
+        <symbol id="alert" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 18 17H2Z"/><path d="M10 8v4m0 2.6v.1"/></g></symbol>
+        <symbol id="globe" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="10" cy="10" r="8.2"/><ellipse cx="10" cy="10" rx="3.8" ry="8.2"/><path d="M2 10h16"/></g></symbol>
+        """;
+
+    // The mark and the product name inside the page heading.
+    internal const string Logo = """
+        <svg aria-hidden="true" viewBox="0 0 40 44">
+          <path fill="#0c5277" d="m20 1 17 6v13q0 14-17 23Q3 34 3 20V7Z"/>
+          <path fill="#0a8c96" d="m20 1 17 6v13q0 14-17 23Z"/>
+          <path fill="#fff" d="M10 21h6l3 4 9-13h6L19 33Z"/>
+          <path fill="#72efdd" d="M0 14h18l-3 4H3Z"/>
+        </svg><strong>FastACME <span>Collector</span></strong>
+        """;
+
+    private const string Template = $$$"""
         <!doctype html>
         <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>FastACME Collector</title><meta http-equiv="refresh" content="60">
+        <title>FastACME Collector</title>{{{Icons}}}<meta http-equiv="refresh" content="60">
         <style>
         *{box-sizing:border-box} :root{color-scheme:light dark;--back:#f3f6fa;--sheet:#fff;--ink:#11283e;--copy:#344c62;--muted:#50657a;--line:#dce5ed;--head:#f8fafd;--accent:#096c81;--icon:#738fa6;--code:#edf2f7;--hover:#fafcff;--good:#07644c;--goodbg:#e6f7f0;--soon:#805400;--soonbg:#fff2c8;--red:#a72438;--redbg:#ffe9ec}
         body{margin:0;background:var(--back);color:var(--copy);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
@@ -119,18 +172,9 @@ internal static class Dashboard
         }@media(max-width:325px){td:nth-child(2){flex-direction:column;align-items:start}}
         </style></head><body>
         <svg style="display:none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <symbol id="check" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m6.5 10 2.5 2.5 4.6-5"/></g></symbol>
-          <symbol id="clock" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="M10 5v5l3 1.7"/></g></symbol>
-          <symbol id="cross" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m7 7 6 6m0-6-6 6"/></g></symbol>
-          <symbol id="alert" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 18 17H2Z"/><path d="M10 8v4m0 2.6v.1"/></g></symbol>
-          <symbol id="globe" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="10" cy="10" r="8.2"/><ellipse cx="10" cy="10" rx="3.8" ry="8.2"/><path d="M2 10h16"/></g></symbol>
+        {{{Symbols}}}
         </svg>
-        <header><h1><svg aria-hidden="true" viewBox="0 0 40 44">
-          <path fill="#0c5277" d="m20 1 17 6v13q0 14-17 23Q3 34 3 20V7Z"/>
-          <path fill="#0a8c96" d="m20 1 17 6v13q0 14-17 23Z"/>
-          <path fill="#fff" d="M10 21h6l3 4 9-13h6L19 33Z"/>
-          <path fill="#72efdd" d="M0 14h18l-3 4H3Z"/>
-        </svg><strong>FastACME <span>Collector</span></strong></h1></header>
+        <header><h1>{{{Logo}}}</h1></header>
         <main><table aria-label="Certificates"><thead><tr>
         <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Last updated</th>
         <th scope="col">Certificate type</th><th scope="col">Challenge type</th><th scope="col">FastACME version</th>
