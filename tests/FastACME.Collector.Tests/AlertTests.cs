@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using FastACME.Collector;
 using FastACME.Collector.Alerts;
+using FastACME.Updates;
 using MimeKit;
 
 internal static class AlertTests
@@ -198,12 +199,22 @@ internal static class AlertTests
         Check(events.Count == 1 && events[0].Type == "collector-certificate", "collector certificate");
         (events, state) = AlertMonitor.Evaluate(state, views, expiredAt.AddDays(1), stale, due, leaf);
         Check(events.Count == 0, "collector certificate once per threshold");
-        (events, state) = AlertMonitor.Evaluate(state, views, expiredAt, stale, due, null, null, "1.5.0", "1.4.0");
-        Check(events.Count == 1 && events[0].Type == "update-available", "update available");
-        (events, _) = AlertMonitor.Evaluate(state, views, expiredAt, stale, due, null, null, "1.5.0", "1.4.0");
+        var releases = new UpdateState(true, now, new(now, "1.5.0", "1.5.0"), new(now, "2.9.0"));
+        (events, state) = AlertMonitor.Evaluate(state, views, expiredAt, stale, due, null, null, releases, "1.4.0");
+        Check(events.Count == 1 && events[0].Security && events[0].Type == "update-available", "update available");
+        (events, _) = AlertMonitor.Evaluate(state, views, expiredAt, stale, due, null, null, releases, "1.4.0");
         Check(events.Count == 0, "update reported once");
-        Check(GitHubReleases.ParseTag("v1.5.0") == "1.5.0" && GitHubReleases.ParseTag("v1.5") == null &&
-            GitHubReleases.ParseTag("latest") == null, "release tags");
+        var outdated = new[] { "2.8.0", "2.8.0", "2.7.1", "2.9.0" }.Select(version =>
+            new ClientView(Base64UrlId(), "Private label", true, null, expiredAt, [], [], version)).ToArray();
+        (_, state) = AlertMonitor.Evaluate(state, outdated, expiredAt, stale, due);
+        (events, state) = AlertMonitor.Evaluate(state, outdated, expiredAt, stale, due, updates: releases, currentVersion: "1.5.0");
+        Check(events.Count == 1 && events[0].Summary == "FastACME 2.9.0 is available for 3 hosts" && !events[0].Security &&
+            events[0].Detail.Contains("1 host on 2.7.1, 2 hosts on 2.8.0") && !events[0].Detail.Contains("Private"),
+            "one alert for all outdated hosts, without their names");
+        (events, _) = AlertMonitor.Evaluate(state, outdated, expiredAt, stale, due, updates: releases, currentVersion: "1.5.0");
+        Check(events.Count == 0, "host update reported once");
+        (events, _) = AlertMonitor.Evaluate(state, outdated, expiredAt, stale, due, updates: null, currentVersion: "1.4.0");
+        Check(events.Count == 0, "no update alerts while the check is off");
     }
 
     private static void Commands()
@@ -351,6 +362,11 @@ internal static class AlertTests
             Sent = new() { ["ops@example.net"] = [.. Enumerable.Repeat(clock.UtcNow, AlertService.MaxPerHour)] }
         }, AlertService.Recipients(alerts.Load(), []), [new("host-stale", null, "x", "x", "x", clock.UtcNow)], clock.UtcNow);
         Check(limit.Outbox.Length == 2, "routing to each recipient");
+        var update = new AlertEvent("update-available", null, "x", "x", "x", clock.UtcNow);
+        bool Immediate(AlertEvent item) => AlertService.Route(AlertRuntime.Empty, AlertService.Recipients(alerts.Load(), []), [item], clock.UtcNow)
+            .Outbox.Any(m => m.To == "ops@example.net");
+        Check(!Immediate(update) && Immediate(update with { Security = true }),
+            "security release does not wait for the daily summary");
 
         // Turning alerts off clears the runtime state, so turning them on again starts a new baseline.
         alerts.Update(s => s with { Enabled = false });
@@ -396,10 +412,9 @@ internal static class AlertTests
         await Run("set", "ops@example.net", "--digest", "failures");
         Check(new AlertStore(data).Load().Recipients.Single().Events["host-stale"] == Delivery.Digest, "set alerts");
         await RejectAsync(() => Run("set", "ops@example.net", "--hosts", Base64UrlId()), "unknown host filter");
-        await Run("rules", "--due-days", "7,30", "--digest-hour", "6", "--dashboard-url", "https://collector.example.net:9443",
-            "--update-check", "on");
+        await Run("rules", "--due-days", "7,30", "--digest-hour", "6", "--dashboard-url", "https://collector.example.net:9443");
         settings = new AlertStore(data).Load();
-        Check(settings.DueDays.SequenceEqual([30, 7]) && settings.DigestHour == 6 && settings.UpdateCheck &&
+        Check(settings.DueDays.SequenceEqual([30, 7]) && settings.DigestHour == 6 &&
             settings.DashboardUrl == "https://collector.example.net:9443/", "rules");
         await Run("on");
         await Run("test", "ops@example.net");

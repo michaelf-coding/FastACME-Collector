@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
+using FastACME.Updates;
 
 namespace FastACME.Collector;
 
@@ -12,18 +13,45 @@ internal static class Dashboard
     public static string Render(IReadOnlyList<DashboardRow> rows) => Render(rows, DateTimeOffset.UtcNow);
 
     internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice = null,
-        int staleHours = DefaultStaleHours)
+        int staleHours = DefaultStaleHours, UpdateState? updates = null, AvailableUpdate? collector = null)
     {
         now = now.ToUniversalTime();
         var staleAfter = TimeSpan.FromHours(staleHours);
-        var notices = Notices(rows, now, notice, staleAfter);
-        var html = new StringBuilder(notices.Count == 0 ? Template : Template.Replace("<main>",
-            string.Concat(notices.Select(n => $"<p class=notice role=status>{E(n)}</p>")) + "<main>"));
+        var above = new StringBuilder();
+        if (collector != null)
+            AppendNotice(above, UpdateNotice(collector));
+        foreach (var text in Notices(rows, now, notice, staleAfter))
+            AppendNotice(above, new(text));
+        var html = new StringBuilder(above.Length == 0 ? Template : Template.Replace("<main>", above + "<main>"));
         foreach (var row in Ordered(rows))
-            AppendCells(html, row, now, staleAfter).Append("</tr>");
+            AppendCells(html, row, now, staleAfter, updates).Append("</tr>");
         if (rows.Count == 0)
             html.Append("<tr class=empty><td colspan=7>No certificates reported yet.</td></tr>");
         return html.Append("</tbody></table></main></body></html>").ToString();
+    }
+
+    internal static Notice UpdateNotice(AvailableUpdate update) =>
+        new($"{update.Title} is available.", update.Security ? "" : "info", update.Notes);
+
+    // The link, if any, leads to release notes.
+    internal static void AppendNotice(StringBuilder html, Notice notice)
+    {
+        html.Append("<p class=\"notice").Append(notice.Tone.Length == 0 ? "" : " " + notice.Tone).Append("\" role=status>")
+            .Append(E(notice.Text));
+        if (notice.Link != null)
+            html.Append(" <a href=\"").Append(E(notice.Link)).Append("\">Release notes</a>");
+        html.Append("</p>");
+    }
+
+    // The FastACME version of a host, with a link to a newer release.
+    internal static StringBuilder AppendVersion(StringBuilder html, string? version, UpdateState? updates)
+    {
+        html.Append("<bdi>").Append(E(version ?? "")).Append("</bdi>");
+        if (updates?.For(UpdateManifest.FastAcme, version) is { } update)
+            html.Append("<a class=\"update").Append(update.Security ? " security" : "").Append("\" href=\"")
+                .Append(E(update.Notes)).Append("\" title=\"").Append(E(update.Title)).Append(" is available\">")
+                .Append(update.Version).Append(update.Security ? " security update" : " available").Append("</a>");
+        return html;
     }
 
     // The caller's notice, then a count of the hosts whose latest report is older than the limit.
@@ -45,7 +73,7 @@ internal static class Dashboard
 
     // Opens a table row and writes its seven data cells. The caller closes the row.
     internal static StringBuilder AppendCells(StringBuilder html, DashboardRow row, DateTimeOffset now,
-        TimeSpan staleAfter)
+        TimeSpan staleAfter, UpdateState? updates = null)
     {
         var age = now - row.LastUpdated;
         html.Append("<tr><th scope=row><svg class=site aria-hidden=true><use href=#globe /></svg><bdi>")
@@ -56,8 +84,8 @@ internal static class Dashboard
         AppendAge(html, row.LastUpdated, age, age > staleAfter ? staleAfter : null).Append("</td>");
         html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
             .Append("<td data-label=\"Challenge type\"><code>").Append(E(row.ChallengeType)).Append("</code></td>")
-            .Append("<td data-label=\"FastACME version\"><bdi>").Append(E(row.FastAcmeVersion)).Append("</bdi></td>")
-            .Append("<td data-label=\"Client\">");
+            .Append("<td data-label=\"FastACME version\">");
+        AppendVersion(html, row.FastAcmeVersion, updates).Append("</td><td data-label=\"Client\">");
         if (row.ClientLabel != null)
             html.Append("<bdi class=label>").Append(E(row.ClientLabel)).Append("</bdi>");
         return html.Append("<code>").Append(E(row.ClientId)).Append("</code></td>");
@@ -111,6 +139,12 @@ internal static class Dashboard
     internal const string Icons =
         """<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml">""";
 
+    // The notice and the link for an available update.
+    internal const string UpdateStyles =
+        ".notice.info{color:var(--accent);background:var(--code)}.notice a{color:inherit}" +
+        ".update{display:block;width:fit-content;margin-top:4px;color:var(--accent);font-size:12.5px;font-weight:650}" +
+        ".update.security{color:var(--soon)}";
+
     // Symbols that pages reference with <use>.
     internal const string Symbols = """
         <symbol id="check" viewBox="0 0 20 20"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="m6.5 10 2.5 2.5 4.6-5"/></g></symbol>
@@ -155,6 +189,7 @@ internal static class Dashboard
         .age{display:inline-flex;gap:7px;align-items:center;font-weight:650;padding:4px 9px;border-radius:7px}.stale{color:var(--soon);background:var(--soonbg)}
         .label{display:block;font-weight:600;color:var(--ink);margin-bottom:4px}
         .notice{width:min(94%,1320px);margin:0 auto 18px;padding:12px 16px;border-radius:10px;font-weight:600;color:var(--soon);background:var(--soonbg)}
+        {{{UpdateStyles}}}
         .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
         .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
         @media(prefers-color-scheme:dark){:root{--back:#0b141e;--sheet:#131f2c;--ink:#ecf3fa;--copy:#c7d7e6;--muted:#acc0d3;--line:#2a394b;--head:#192736;--accent:#70d9d5;--icon:#86a4bc;--code:#243648;--hover:#182b3a;--good:#79e7be;--goodbg:#113931;--soon:#ffdc73;--soonbg:#443518;--red:#ffa0ab;--redbg:#48232f}}

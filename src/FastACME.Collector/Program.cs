@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Reflection;
+using FastACME.Updates;
 
 namespace FastACME.Collector;
 
@@ -33,6 +34,8 @@ internal static class Program
                 reset NAME                         Clear the sign-in and print a new setup password
                 disable|enable|remove NAME
                 sign-out NAME|--all
+          update-check [--data PATH]               Check for new FastACME and Collector releases now
+          update-check on|off [--data PATH]        Turn the daily check in serve on or off (default on)
           key [--label TEXT] [--data PATH]         Print a single-use client key valid for 15 minutes
           label ID TEXT|--clear [--data PATH]      Set or clear the label shown with a client's rows
           revoke ID [--data PATH]                  Remove a client key and its snapshot
@@ -82,6 +85,8 @@ internal static class Program
         unless dashboard-actions on allows administrators to pair, label and
         revoke hosts and to queue or cancel renewals. With --trusted-proxy, the
         client address comes from the X-Forwarded-For header of that proxy.
+        Once a day serve downloads the signed release information of FastACME and
+        FastACME Collector from github.com. It never installs an update.
         The dashboard marks hosts that have not reported for 48 hours, or for
         the number of hours set with --stale-after.
 
@@ -210,6 +215,8 @@ internal static class Program
                           "cancel renewals. Queuing a renewal also needs the management passphrase."
                         : "Dashboard actions off. The dashboard is read-only.");
                     break;
+                case "update-check":
+                    return await CheckUpdates(options, store);
                 case "key":
                     Console.WriteLine(store.IssueKey(options.Label));
                     break;
@@ -313,6 +320,25 @@ internal static class Program
         {
             return 1;
         }
+    }
+
+    private static async Task<int> CheckUpdates(Options options, CollectorStore store)
+    {
+        if (options.Arguments is [var setting])
+        {
+            store.ChangeUpdates(state => state with { Enabled = setting == "on" });
+            Console.WriteLine(setting == "on"
+                ? "Update check on. A running collector checks within a few minutes if a check is due."
+                : "Update check off.");
+            return 0;
+        }
+        store.Settings();
+        var checker = new UpdateChecker(store, TimeProvider.System, _ => { });
+        var (state, problems) = await checker.CheckAsync(CancellationToken.None);
+        Console.Write(store.DescribeUpdates(state, checker.Installed));
+        foreach (var problem in problems)
+            Console.Error.WriteLine(problem);
+        return problems.Count == 0 ? 0 : 1;
     }
 
     // Writes the message for an expected failure. Returns false for an exception that is not handled here.
@@ -486,16 +512,17 @@ internal static class Program
             EventLog.Write(warning);
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
+        var updates = new UpdateChecker(store, TimeProvider.System, EventLog.Write);
         await using var app = CollectorServer.Create(options, store, source.Leaf, source, EventLog.Write,
-            signIns: EventLog.SignIn);
+            signIns: EventLog.SignIn, updates: updates);
         using var stop = WindowsService.Stopping.Register(app.Lifetime.StopApplication);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
-        string version = Assembly.GetExecutingAssembly().GetName().Version!.ToString(3);
+        _ = updates.RunAsync(app.Lifetime.ApplicationStopping);
         var alerts = new Alerts.AlertService(store, new Alerts.AlertStore(options.Data!), new Alerts.SmtpTransport(),
             TimeProvider.System, TimeSpan.FromHours(options.StaleHours),
             () => new(source.Leaf.GetCertHashString(HashAlgorithmName.SHA256), source.Leaf.NotAfter.ToUniversalTime()),
-            EventLog.Write, new Alerts.GitHubReleases(TimeProvider.System, version), version);
+            EventLog.Write, updates.Current, updates.Installed);
         store.RequestRefused = alerts.RecordRefusal;
         _ = alerts.RunAsync(app.Lifetime.ApplicationStopping);
         try
@@ -544,7 +571,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
         "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
         "sign-command", "import-signature", "label", "rotate-reporting-key", "dashboard-actions", "service-access",
-        "dashboard-user", "dashboard-origin"
+        "dashboard-user", "dashboard-origin", "update-check"
     ];
 
     // Number of values after the client ID for each command action. The list action takes no client ID.
@@ -683,7 +710,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
                     command = arg;
                     break;
                 case var _ when !flag && command is "revoke" or "show" or "csr" or "command" or "dashboard-auth" or "label"
-                    or "dashboard-actions" or "dashboard-user" or "dashboard-origin":
+                    or "dashboard-actions" or "dashboard-user" or "dashboard-origin"
+                    or "update-check":
                     values.Add(arg);
                     break;
                 default:
@@ -717,10 +745,12 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
         int expected = command is "csr" or "dashboard-auth" or "dashboard-actions" ? 1
             : command is "label" or "dashboard-origin" ? (flags.Contains("--clear") ? 0 : 1)
             : command == "dashboard-user" ? (action == "list" || flags.Contains("--all") ? 0 : 1)
+            : command == "update-check" ? Math.Min(values.Count, 1)
             : action != null ? Actions[action] : 0;
         if (values.Count != expected || values.Any(value => !Protocol.IsValid(value, 128)) ||
             (command == "dashboard-auth" && values[0] is not ("local" or "password")) ||
             (command == "dashboard-actions" && values[0] is not ("on" or "off")) ||
+            (command == "update-check" && values is not ([] or ["on"] or ["off"])) ||
             (action == "cancel" && (!ulong.TryParse(values[0], out ulong sequence) || sequence == 0)))
             throw InvalidArguments();
 

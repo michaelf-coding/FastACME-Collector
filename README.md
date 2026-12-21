@@ -156,6 +156,10 @@ Collector can email you when a certificate is due for renewal or has expired, a 
 
 Administrators can also manage them in the dashboard under **Settings**, **Email alerts**, and every dashboard user can choose alerts for themselves in **My profile**. See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
 
+## Update check
+
+Once a day, Collector checks GitHub for newer releases of Collector and FastACME. The dashboard shows when the collector or one of its hosts runs an older version, and [email alerts](#email-alerts) can include it. The check is on by default, installs nothing and sends no information about your hosts. Run `update-check off` to turn it off. See [update check](docs/deployment.md#update-check).
+
 ## Dashboard access and TLS
 
 By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. `dashboard-key` prints a setup password for the administrator `collector`. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
@@ -206,7 +210,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | Document | Contents |
 | --- | --- |
 | [Release notes](docs/release-notes/1.3.0.md) | Changes in Collector 1.3.0 and upgrade instructions |
-| [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, folder migration, key rotation, backups and recovery |
+| [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, update check, folder migration, key rotation, backups and recovery |
 | [Sign in to the dashboard](docs/sign-in.md) | Users, passkeys, authenticator apps, recovery, fail2ban and reverse proxies |
 | [Access mode and TLS certificate](docs/certificates.md) | Access mode, certificate renewal, staging and import |
 | [Dashboard actions](docs/dashboard-actions.md) | Pairing, labels, revocation and renewal requests from the browser |

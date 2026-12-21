@@ -58,7 +58,7 @@ internal sealed class AlertEditor(CollectorStore store, AlertStore alerts, IMail
 
     // Null values stay unchanged. An empty dashboard address or "none" removes the link.
     public AlertSettings SetRules(string? dueDays = null, string? digestHour = null, bool? hideWebsites = null,
-        string? dashboardUrl = null, bool? updateCheck = null) => alerts.Update(s =>
+        string? dashboardUrl = null) => alerts.Update(s =>
     {
         if (dueDays != null)
         {
@@ -85,11 +85,7 @@ internal sealed class AlertEditor(CollectorStore store, AlertStore alerts, IMail
                         "https://collector.example.net:9443/.")
             };
         }
-        return s with
-        {
-            HideWebsites = hideWebsites ?? s.HideWebsites,
-            UpdateCheck = updateCheck ?? s.UpdateCheck
-        };
+        return s with { HideWebsites = hideWebsites ?? s.HideWebsites };
     });
 
     public static string Address(string text) => AlertStore.NormalizeAddress(text)

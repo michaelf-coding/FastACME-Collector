@@ -261,6 +261,26 @@ Use the same drop-in for the API unit when its `--listen` address is on the tunn
 
 If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.3.0/` directory.
 
+## Update check
+
+`serve` checks once a day whether a newer release of FastACME Collector or FastACME is available. The check is on by default and only reports. It does not download or install a release. The check is not part of Collector 1.3.0.
+
+- **Dashboard.** A notice above the table announces a newer Collector release. A host that runs an older FastACME version shows the newer version next to its own. Both link to the release notes.
+- **Email.** The `update-available` [alert](alerts.md) goes to the recipients that chose it.
+- **Command line.** `status` shows the result of the last check, and `serve` logs each new release once.
+
+```sh
+./FastACME.Collector update-check
+./FastACME.Collector update-check off
+./FastACME.Collector update-check on
+```
+
+Without `on` or `off`, `update-check` checks immediately and prints the result, even while the daily check is off. A running `serve` follows the setting within five minutes and needs no restart. In password mode, administrators have the same controls on the Settings page.
+
+The check needs outbound HTTPS to `github.com` and to the `githubusercontent.com` hosts that GitHub redirects downloads to. It downloads the [signed manifest](update-manifest.md) of the latest release and ignores it when the signature is not valid. The request contains the collector version in the `User-Agent` header and nothing about the hosts or certificates. Without internet access, turn the check off to keep the failed attempts out of the log.
+
+FastACME has its own daily check on each host. See [update notifications](https://github.com/michaelf-coding/FastACME/blob/main/docs/renewals.md#update-notifications).
+
 ## Dashboard access
 
 Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.

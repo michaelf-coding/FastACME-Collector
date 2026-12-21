@@ -2,10 +2,10 @@ using System.Buffers.Text;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using FastACME.Updates;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.WebUtilities;
 
@@ -17,7 +17,7 @@ namespace FastACME.Collector;
 // on, they can also pair, label and revoke hosts and queue or cancel renewals.
 internal sealed partial class DashboardSite(Options options, CollectorStore store, Func<X509Certificate2> certificate,
     Action<string, string?>? log = null, TimeProvider? clock = null, Action<string, string>? signIns = null,
-    Alerts.IMailTransport? mail = null)
+    Alerts.IMailTransport? mail = null, UpdateChecker? updates = null)
 {
     // The signed-in user of a request.
     private sealed record Visitor(Account Account, Session Session)
@@ -28,7 +28,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
 
     private enum Route
     {
-        Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel,
+        Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel, Updates,
         SignIn, Code, Recovery, PasskeyOptions, PasskeySignIn, SignOut, Confirm, ConfirmPasskeyOptions, ConfirmPasskey,
         Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
         // The profile and user pages, handled by People.
@@ -72,6 +72,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/confirm/passkey/options"] = new(Route.ConfirmPasskeyOptions, Audience.Everyone, Get: false, Post: true),
         ["/confirm/passkey"] = new(Route.ConfirmPasskey, Audience.Everyone, Get: false, Post: true),
         ["/settings"] = new(Route.Settings, Audience.Everyone),
+        ["/settings/updates"] = new(Route.Updates, Audience.Administrators, Get: false, Post: true),
         ["/settings/users"] = new(Route.Users, Audience.Administrators),
         ["/settings/users/add"] = new(Route.AddUser, Audience.Administrators, Post: true),
         ["/settings/users/change"] = new(Route.ChangeUser, Audience.Administrators, Post: true),
@@ -150,7 +151,10 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["recipient-confirmed"] = "Address confirmed.",
         ["recipient-saved"] = "Choices saved.",
         ["recipient-removed"] = "Recipient removed.",
-        ["test-sent"] = "The relay accepted the test message."
+        ["test-sent"] = "The relay accepted the test message.",
+        ["updates-on"] = "Daily update check turned on.",
+        ["updates-off"] = "Daily update check turned off.",
+        ["updates-checked"] = "Update check completed."
     };
 
     private readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -199,7 +203,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             if (post || path != "/")
                 response.StatusCode = StatusCodes.Status404NotFound;
             else
-                await Write(context, Dashboard.Render(store.Rows(), now, CertificateNotice(), options.StaleHours));
+                await Write(context, Dashboard.Render(store.Rows(), now, CertificateNotice(), options.StaleHours,
+                    updates?.Current(), updates?.Current()?.For(UpdateManifest.Collector, updates.Installed)));
             return;
         }
         if (!post && await WellKnown(context, path))
@@ -256,6 +261,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             notices.Add(new(confirmation, "done"));
         if (visitor.Administrator && CertificateNotice() is { } expiring)
             notices.Add(new(expiring));
+        if (view.Updates?.For(UpdateManifest.Collector, updates!.Installed) is { } newer)
+            notices.Add(Dashboard.UpdateNotice(newer));
         view = view with { Notices = notices };
 
         var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status),
@@ -270,6 +277,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             // These pages change nothing that protects the account, or ask for the management passphrase instead.
             case Route.Certificates or Route.Hosts or Route.Host or Route.Settings or Route.Renew or Route.Profile
                 or Route.Users or Route.EndSessions or Route.ConfirmEmail or Route.EmailCode or Route.MyAlerts:
+            case Route.Updates when form!.GetValueOrDefault("action") == "check":
                 break;
             default:
                 if (!sessions.RecentlyConfirmed(visitor.Session))
@@ -294,7 +302,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     private PageView View(Visitor? visitor, IReadOnlyList<Notice>? notices = null) => new(
         visitor == null ? "" : Token(visitor.Session), time.GetUtcNow(), TimeSpan.FromHours(options.StaleHours), notices ?? [],
         visitor?.Session.Stage == SessionStage.Full ? visitor.Name : null, visitor?.Administrator == true,
-        visitor?.Administrator == true && store.ActionsMode);
+        visitor?.Administrator == true && store.ActionsMode, updates?.Current());
 
     private static string Policy(bool forms, bool script) => "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; " +
         (script ? "script-src 'self'; connect-src 'self'; " : "") +
@@ -375,6 +383,12 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return;
         }
 
+        if (route == Route.Updates)
+        {
+            await Updates(context, view, form.GetValueOrDefault("action"), by);
+            return;
+        }
+
         if (Host(form.GetValueOrDefault("client")) is not { } host)
         {
             await Missing(context, view);
@@ -428,6 +442,29 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 await Renew(context, view, host, form, back, by);
                 return;
         }
+    }
+
+    // Changes the daily update check or runs it now.
+    private async Task Updates(HttpContext context, PageView view, string? action, string by)
+    {
+        if (action is "on" or "off")
+        {
+            store.ChangeUpdates(state => state with { Enabled = action == "on" });
+            log?.Invoke($"Dashboard: update check turned {action} {by}.", null);
+            Redirect(context, $"/settings?done=updates-{action}");
+            return;
+        }
+        if (action != "check" || updates == null)
+        {
+            await Refuse(context, view, StatusCodes.Status400BadRequest);
+            return;
+        }
+        var (_, problems) = await updates.CheckAsync(context.RequestAborted);
+        if (problems.Count == 0)
+            Redirect(context, "/settings?done=updates-checked");
+        else
+            await Write(context, DashboardPages.Settings(view with { Notices =
+                [.. view.Notices, .. problems.Select(problem => new Notice(problem, "failed"))] }, Settings(context.Request)));
     }
 
     private async Task Renew(HttpContext context, PageView view, HostView host, Dictionary<string, string> form,
@@ -630,11 +667,12 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     {
         var hosts = store.Hosts().Where(host => host.Paired).ToList();
         var (current, previous) = store.ReportingFingerprints();
+        var releases = store.Updates();
         return new(new IPEndPoint(options.Listen, options.Port == 0 ? store.ReportingPort() : options.Port).ToString(),
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
-            hosts.Sum(OpenRequests), Assembly.GetExecutingAssembly().GetName().Version!.ToString(3), store.Origin,
-            Accounts.List().Count, AlertSummary());
+            hosts.Sum(OpenRequests), updates?.Installed ?? UpdateState.InstalledCollector, store.Origin,
+            Accounts.List().Count, AlertSummary(), releases, store.OutdatedHosts(releases).Count);
     }
 
     private static Task Write(HttpContext context, string html, int status = StatusCodes.Status200OK, bool script = false)

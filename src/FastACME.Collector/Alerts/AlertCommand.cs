@@ -14,7 +14,7 @@ internal static class AlertCommand
           alerts smtp --clear [--data PATH]        Set or remove the mail relay. --user prompts for the
                                                    password. none is allowed only for a loopback relay.
           alerts rules [--due-days LIST] [--digest-hour H] [--hide-websites on|off]
-                [--dashboard-url URL|none] [--update-check on|off] [--data PATH]
+                [--dashboard-url URL|none] [--data PATH]
           alerts add ADDRESS [--instant LIST] [--digest LIST] [--off LIST] [--hosts IDS|all] [--data PATH]
           alerts set ADDRESS [--instant LIST] [--digest LIST] [--off LIST] [--hosts IDS|all] [--data PATH]
           alerts show|resend|remove|test ADDRESS [--data PATH]
@@ -26,7 +26,7 @@ internal static class AlertCommand
     private static readonly string[] ValueFlags =
     [
         "--data", "--from", "--user", "--pin", "--due-days", "--digest-hour", "--hide-websites",
-        "--dashboard-url", "--update-check", "--instant", "--digest", "--off", "--hosts"
+        "--dashboard-url", "--instant", "--digest", "--off", "--hosts"
     ];
 
     public static async Task RunAsync(string[] args, IMailTransport? transport = null, TimeProvider? clock = null,
@@ -62,7 +62,7 @@ internal static class AlertCommand
         var allowed = action switch
         {
             "smtp" => new[] { "--from", "--user", "--pin" },
-            "rules" => ["--due-days", "--digest-hour", "--hide-websites", "--dashboard-url", "--update-check"],
+            "rules" => ["--due-days", "--digest-hour", "--hide-websites", "--dashboard-url"],
             "add" or "set" => ["--instant", "--digest", "--off", "--hosts"],
             _ => []
         };
@@ -122,8 +122,7 @@ internal static class AlertCommand
                 return;
             case "rules":
                 var rules = editor.SetRules(flags.GetValueOrDefault("--due-days"), flags.GetValueOrDefault("--digest-hour"),
-                    OnOff(flags.GetValueOrDefault("--hide-websites")), flags.GetValueOrDefault("--dashboard-url"),
-                    OnOff(flags.GetValueOrDefault("--update-check")));
+                    OnOff(flags.GetValueOrDefault("--hide-websites")), flags.GetValueOrDefault("--dashboard-url"));
                 write.Write(Status(rules, null, alerts.Password() != null, recipients: false));
                 return;
         }
@@ -256,7 +255,6 @@ internal static class AlertCommand
         text.AppendLine($"Daily summary: {settings.DigestHour:00}:00 collector local time");
         text.AppendLine($"Website names in email: {(settings.HideWebsites ? "hidden" : "shown")}");
         text.AppendLine($"Dashboard link: {settings.DashboardUrl ?? "none"}");
-        text.AppendLine($"Update check: {(settings.UpdateCheck ? "on" : "off")}");
         if (runtime != null)
         {
             text.AppendLine($"Last sent: {runtime.LastSuccess?.ToString("O") ?? "never"}");
