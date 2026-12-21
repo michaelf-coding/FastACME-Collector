@@ -147,7 +147,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: michaelf-coding/FastACME
-          ref: claude/project-thread-29mob5
+          ref: main
           path: fastacme
           persist-credentials: false
           submodules: recursive
