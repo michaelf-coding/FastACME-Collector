@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using FastACME.Collector.Alerts;
 
 namespace FastACME.Collector;
 
 // Values of the profile page. Domain is set when passkeys work at the address in use.
-internal sealed record ProfileView(Account Account, Session Session, IReadOnlyList<Session> Sessions, string? Domain, string? Origin);
+internal sealed record ProfileView(Account Account, Session Session, IReadOnlyList<Session> Sessions, string? Domain, string? Origin,
+    AlertSettings? Alerts);
 
 // The profile page and the user pages.
 internal static partial class DashboardPages
@@ -19,13 +21,17 @@ internal static partial class DashboardPages
     {
         var account = profile.Account;
         var html = SettingsTabs(view, "/settings/profile").Append("<div class=grid><div class=stacked><section class=card>")
-            .Append("<h2>Account</h2><p>Your username, role and contact address.</p><div class=item><div>Username<span class=hint><code>")
+            .Append("<h2>Account</h2><p>Your username, role and email address.</p><div class=item><div>Username<span class=hint><code>")
             .Append(E(account.Name)).Append("</code> ").Append(RoleName(account)).Append("</span></div></div>")
             .Append("<div class=item><div>Email<span class=hint>").Append(account.Email == null ? "Not set" : $"<bdi>{E(account.Email)}</bdi>")
-            .Append("</span></div><a class=btn href=\"/settings/profile/email\">Change</a></div>")
+            .Append("</span></div><span class=inline>").Append(account.Email == null ? ""
+                : account.EmailConfirmed ? "<span class=\"pill ok\">Confirmed</span>"
+                : "<a class=btn href=\"/settings/profile/email/confirm\">Confirm</a>")
+            .Append("<a class=btn href=\"/settings/profile/email\">Change</a></span></div>")
             .Append("<div class=item><div>Password<span class=hint>Changed ").Append(Day(account.Password!.ChangedAt))
             .Append("</span></div><a class=btn href=\"/settings/profile/password\">Change password</a></div></section>");
 
+        AppendMyAlerts(html, view, account, profile.Alerts);
         html.Append("<section class=card><h2>Sessions</h2><p>Where this account is signed in. A session ends after 12 hours, or after ")
             .Append("60 minutes without activity.</p><ul class=list-card>");
         foreach (var session in profile.Sessions)
@@ -100,7 +106,8 @@ internal static partial class DashboardPages
         return Page("My profile", "/settings", view, html, script: true);
     }
 
-    private static string Describe(AccountEvent entry)
+    // Also names the change in the email about it.
+    internal static string Describe(AccountEvent entry)
     {
         string text = entry.Kind switch
         {
@@ -108,6 +115,7 @@ internal static partial class DashboardPages
             "failure" => entry.Count == 1 ? "Failed sign-in attempt" : $"{entry.Count} failed sign-in attempts",
             "password-changed" => "Password changed",
             "email-changed" => "Email address changed",
+            "email-confirmed" => "Email address confirmed",
             "app-added" => "Authenticator app turned on",
             "app-removed" => "Authenticator app removed",
             "passkey-added" => "Passkey added: " + entry.Detail,
@@ -154,11 +162,11 @@ internal static partial class DashboardPages
     public static string Email(PageView view, string? email, string? error)
     {
         var html = new StringBuilder("<div class=\"sheet panel\"><h2>Change your email address</h2>")
-            .Append("<p>A contact address for this account. It is never used to sign in or to reset a password.</p>");
+            .Append("<p>Receives your alerts and messages about security changes to this account. It is never used to sign in or to reset a password.</p>");
         AppendError(html, error).Append("<form class=stack method=post action=\"/settings/profile/email\">").Append(Hidden("csrf", view.Token))
             .Append("<div class=field><label for=email>Email address</label><input type=email id=email name=email autocomplete=email ")
             .Append("aria-describedby=email-help maxlength=").Append(AccountStore.MaxEmail).Append(" value=\"").Append(E(email ?? ""))
-            .Append("\"><span class=hint id=email-help>Leave it empty to remove the address.</span></div>")
+            .Append("\"><span class=hint id=email-help>A new address receives a confirmation code. Leave it empty to remove the address.</span></div>")
             .Append("<div class=row><a class=btn href=\"/settings/profile\">Cancel</a><button class=\"btn primary\" type=submit>Save</button></div></form></div>");
         return Page("Email address", "/settings", view, html);
     }

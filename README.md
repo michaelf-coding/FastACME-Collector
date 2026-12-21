@@ -154,7 +154,7 @@ Collector can email you when a certificate is due for renewal or has expired, a 
 ./FastACME.Collector alerts on
 ```
 
-Administrators can also manage them in the dashboard under **Settings**, **Email alerts**. See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
+Administrators can also manage them in the dashboard under **Settings**, **Email alerts**, and every dashboard user can choose alerts for themselves in **My profile**. See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
 
 ## Dashboard access and TLS
 

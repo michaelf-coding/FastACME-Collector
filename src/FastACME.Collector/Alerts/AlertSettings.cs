@@ -107,16 +107,25 @@ internal sealed class AlertStore(string data)
             files.Write(PasswordFile, Encoding.UTF8.GetBytes(password!));
     }
 
-    // Creates a confirmation code for an address and stores its hash. Returns the code.
-    public static (Recipient Recipient, string Code) WithCode(Recipient recipient, DateTimeOffset now)
+    // Creates a confirmation code for an address. Only its hash is stored.
+    public static (byte[] Hash, DateTimeOffset Expires, string Code) NewCode(string address, DateTimeOffset now)
     {
         string code = RandomNumberGenerator.GetString("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 10);
-        return (recipient with { CodeHash = Hash(recipient.Address, code), CodeExpires = now + CodeLifetime }, code);
+        return (Hash(address, code), now + CodeLifetime, code);
     }
 
+    public static (Recipient Recipient, string Code) WithCode(Recipient recipient, DateTimeOffset now)
+    {
+        var (hash, expires, code) = NewCode(recipient.Address, now);
+        return (recipient with { CodeHash = hash, CodeExpires = expires }, code);
+    }
+
+    public static bool Matches(string address, byte[]? hash, DateTimeOffset? expires, string code, DateTimeOffset now) =>
+        hash != null && expires > now &&
+        CryptographicOperations.FixedTimeEquals(hash, Hash(address, code.Trim().ToUpperInvariant()));
+
     public static bool Matches(Recipient recipient, string code, DateTimeOffset now) =>
-        recipient.CodeHash is { } hash && recipient.CodeExpires > now &&
-        CryptographicOperations.FixedTimeEquals(hash, Hash(recipient.Address, code.Trim().ToUpperInvariant()));
+        Matches(recipient.Address, recipient.CodeHash, recipient.CodeExpires, code, now);
 
     private static byte[] Hash(string address, string code) =>
         SHA256.HashData(Encoding.UTF8.GetBytes($"{address.ToLowerInvariant()}\n{code}"));

@@ -349,7 +349,7 @@ internal static class AlertTests
         var limit = AlertService.Route(AlertRuntime.Empty with
         {
             Sent = new() { ["ops@example.net"] = [.. Enumerable.Repeat(clock.UtcNow, AlertService.MaxPerHour)] }
-        }, alerts.Load(), [new("host-stale", null, "x", "x", "x", clock.UtcNow)], clock.UtcNow);
+        }, AlertService.Recipients(alerts.Load(), []), [new("host-stale", null, "x", "x", "x", clock.UtcNow)], clock.UtcNow);
         Check(limit.Outbox.Length == 2, "routing to each recipient");
 
         // Turning alerts off clears the runtime state, so turning them on again starts a new baseline.
