@@ -117,7 +117,7 @@ The firewall rule accepts reports from any address on domain and private network
 Set-NetFirewallRule -DisplayName 'FastACME Collector reports' -RemoteAddress 10.0.0.0/24
 ```
 
-For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log.
+For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log. Exit code 10 means that the program files are installed but Setup could not configure or start the service.
 
 ### Upgrade or remove the Windows installation
 
@@ -132,6 +132,8 @@ A [manual installation](#windows) runs under an account you chose. Complete the 
 ```bat
 takeown /f "C:\ProgramData\FastACME-Collector" /a /r /d y
 ```
+
+Setup refuses a data directory that contains files of another account and does not start the service. Every Windows user can create folders in `C:\ProgramData`, so take ownership only of data that comes from your own collector. If you never ran a collector on this computer, delete the directory and run Setup again.
 
 ## Windows
 

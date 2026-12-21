@@ -133,7 +133,7 @@ Check ($null -eq [Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA'
 Check (Test-Path -LiteralPath (Join-Path $data 'state\identity.json')) 'collector data kept'
 
 Write-Host '== Move a manual installation to the service'
-# The data directory left behind now belongs to another account only, as after a manual installation.
+# The data directory left behind now belongs to another account, as after a manual installation.
 $account = 'fastacme-test'
 $serviceAccount = '*S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320'
 $secret = ConvertTo-SecureString -AsPlainText -Force -String "T$([Guid]::NewGuid().ToString('N'))!a"
@@ -143,11 +143,26 @@ icacls $data /reset /q | Out-Null
 foreach ($folder in 'state', 'clients', 'rows', 'management') {
     $path = Join-Path $data $folder
     icacls $path /grant:r "${account}:(OI)(CI)F" /q | Out-Null
-    icacls $path /setowner $account /t /q | Out-Null
+}
+icacls $data /setowner $account /t /q | Out-Null
+$identity = Join-Path $data 'state\identity.json'
+# Setup can read this data, but any user could have created it.
+Check ((Invoke-Setup $Installer 'refused.log') -eq 10) 'installer refuses data of another account'
+Check ($null -eq (Get-Service -Name $service -ErrorAction SilentlyContinue)) 'no service for data of another account'
+Check ((Get-Acl -LiteralPath $identity).Owner -like "*\$account") 'refused data unchanged'
+icacls $data /setowner '*S-1-5-32-544' /t /q | Out-Null
+icacls $identity /setowner $account /q | Out-Null
+$output = & $collector service-access --data $data 2>&1
+Check ($LASTEXITCODE -ne 0 -and "$output" -match 'Another account owns .*identity\.json') 'one file of another account is refused'
+
+# Without access for administrators, taking ownership comes first.
+icacls $data /setowner $account /t /q | Out-Null
+foreach ($folder in 'state', 'clients', 'rows', 'management') {
+    $path = Join-Path $data $folder
+    icacls $path /grant:r "${account}:(OI)(CI)F" /q | Out-Null
     icacls $path /remove:g '*S-1-5-32-544' '*S-1-5-18' $serviceAccount /q | Out-Null
 }
-icacls $data /setowner $account /q | Out-Null
-$readable = try { [IO.File]::ReadAllBytes((Join-Path $data 'state\identity.json')).Length -gt 0 } catch { $false }
+$readable = try { [IO.File]::ReadAllBytes($identity).Length -gt 0 } catch { $false }
 Check (-not $readable) 'administrator has no access to the manual installation'
 takeown /f $data /a /r /d y | Out-Null
 Check ((Invoke-Setup $Installer 'manual.log') -eq 0) 'installer exit code on existing data'

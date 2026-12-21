@@ -153,19 +153,21 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
 
     // Hands the folder to Administrators and SYSTEM, creating it when missing. The collector service
     // account can change the contents when the service uses the folder. Existing files and folders
-    // inside it inherit the same access. Requires an elevated administrator.
+    // inside it inherit the same access. Data of an untrusted owner is refused, because any user can
+    // create the data directory before the collector is installed. Requires an elevated administrator.
     [SupportedOSPlatform("windows")]
     public void GrantService(bool serviceAccess)
     {
         var directory = new DirectoryInfo(folder);
-        Grant(directory, Label, serviceAccess ? FileSystemRights.Modify : null,
+        Grant(directory, serviceAccess ? FileSystemRights.Modify : null,
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
         try
         {
             var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-            var contents = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            var contents = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 };
             foreach (var entry in directory.EnumerateFileSystemInfos("*", contents))
             {
+                RequireTrustedOwner(entry);
                 FileSystemSecurity inherited = entry is DirectoryInfo ? new DirectorySecurity() : new FileSecurity();
                 inherited.SetAccessRuleProtection(false, false);
                 inherited.SetOwner(administrators);
@@ -186,13 +188,11 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
     // and enter its own folders, and no other account can add to it.
     [SupportedOSPlatform("windows")]
     public static void GrantServiceRoot(string data) =>
-        Grant(new DirectoryInfo(data), "Data directory", FileSystemRights.ReadAndExecute, InheritanceFlags.None);
+        Grant(new DirectoryInfo(data), FileSystemRights.ReadAndExecute, InheritanceFlags.None);
 
     [SupportedOSPlatform("windows")]
-    private static void Grant(DirectoryInfo directory, string label, FileSystemRights? service, InheritanceFlags serviceInheritance)
+    private static void Grant(DirectoryInfo directory, FileSystemRights? service, InheritanceFlags serviceInheritance)
     {
-        if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
-            throw new CollectorException($"{label} must not be a symbolic link or junction: {directory.FullName}");
         var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
         var acl = new DirectorySecurity();
@@ -208,9 +208,14 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         {
             // The access list is replaced before the owner, because the new list permits the owner change.
             if (directory.Exists)
+            {
+                RequireTrustedOwner(directory);
                 directory.SetAccessControl(acl);
+            }
             else
+            {
                 directory.Create(acl);
+            }
             var owner = new DirectorySecurity();
             owner.SetOwner(administrators);
             directory.SetAccessControl(owner);
@@ -219,6 +224,19 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         {
             throw Denied(directory.FullName);
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void RequireTrustedOwner(FileSystemInfo entry)
+    {
+        if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new CollectorException($"The data directory must not contain a symbolic link or junction: {entry.FullName}");
+        FileSystemSecurity acl = entry is DirectoryInfo directory
+            ? directory.GetAccessControl(AccessControlSections.Owner)
+            : ((FileInfo)entry).GetAccessControl(AccessControlSections.Owner);
+        if (!FolderTrust.TrustedWindowsOwner(acl))
+            throw new CollectorException($"Another account owns {entry.FullName}. " +
+                "If you trust the data, take ownership of the data directory first.");
     }
 
     private static CollectorException Denied(string path) => new(

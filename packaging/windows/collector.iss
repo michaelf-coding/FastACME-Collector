@@ -4,6 +4,7 @@
 #define AppName "FastACME Collector"
 #define ServiceName "FastACMECollector"
 #define FirewallRule "FastACME Collector reports"
+#define ServiceFailedExitCode "10"
 #define Repository "https://github.com/michaelf-coding/FastACME-Collector"
 
 #ifndef AppVersion
@@ -88,6 +89,7 @@ const
 var
   UninstallData: String;
   DeleteData: Boolean;
+  ServiceFailed: Boolean;
 
 // The data directory of an installed service is kept. A new installation uses the common application data folder.
 function DataDirectory(Param: String): String;
@@ -131,8 +133,19 @@ end;
 procedure Require(ExitCode: Integer; const Step: String);
 begin
   if ExitCode <> 0 then
+  begin
+    ServiceFailed := True;
     SuppressibleMsgBox('Setup could not ' + Step + '. The setup log in your temporary folder has the details.',
       mbError, MB_OK, IDOK);
+  end;
+end;
+
+// Reports a service that could not be configured to unattended installations.
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if ServiceFailed then
+    Result := {#ServiceFailedExitCode};
 end;
 
 procedure CloseTray(const Directory: String);
@@ -180,14 +193,14 @@ begin
   Data := DataDirectory('');
   Sc := System32('sc.exe');
 
-  // Data from a manual installation can belong to another account. Access comes first, so that
-  // existing keys are found and kept.
-  if DirExists(AddBackslash(Data) + 'state') and
-    (RunTool(Collector, 'service-access --data "' + Data + '"') <> 0) then
+  // Access comes first, so that existing keys are found and kept. The command refuses data that
+  // another account owns, because any user can create the directory before the installation.
+  if RunTool(Collector, 'service-access --data "' + Data + '"') <> 0 then
   begin
-    SuppressibleMsgBox('Setup could not open the existing collector data in ' + Data + '. ' +
-      'Another account may own it. Take ownership of the folder as the deployment guide describes, ' +
-      'then run Setup again. The service was not started.', mbError, MB_OK, IDOK);
+    ServiceFailed := True;
+    SuppressibleMsgBox('Setup could not prepare the data directory ' + Data + '. ' +
+      'It may contain data of another account. The deployment guide describes how to move a manual ' +
+      'installation to the service. The service was not started.', mbError, MB_OK, IDOK);
     Exit;
   end;
   if not FileExists(AddBackslash(Data) + 'state\identity.json') then
@@ -204,7 +217,6 @@ begin
   RunTool(Sc, 'failureflag ' + ServiceName + ' 1');
   RunTool(Sc, 'privs ' + ServiceName + ' SeChangeNotifyPrivilege');
 
-  Require(RunTool(Collector, 'service-access --data "' + Data + '"'), 'prepare the data directory');
   ConfigureFirewall(Collector);
   Require(RunTool(System32('net.exe'), 'start ' + ServiceName), 'start the service');
 end;
