@@ -16,11 +16,14 @@
   <ItemGroup>
     <EmbeddedResource Include="Assets/favicon.ico" LogicalName="favicon.ico" />
     <EmbeddedResource Include="Assets/favicon.svg" LogicalName="favicon.svg" />
+    <EmbeddedResource Include="Assets/sign-in.js" LogicalName="sign-in.js" />
   </ItemGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
     <None Include="../../deploy/fastacme-collector.service" Link="deploy/fastacme-collector.service" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../deploy/fastacme-collector-api.service" Link="deploy/fastacme-collector-api.service" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../deploy/90-fastacme-collector.conf" Link="deploy/90-fastacme-collector.conf" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="../../deploy/fail2ban/filter.d/fastacme-collector.conf" Link="deploy/fail2ban/filter.d/fastacme-collector.conf" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="../../deploy/fail2ban/jail.d/fastacme-collector.conf" Link="deploy/fail2ban/jail.d/fastacme-collector.conf" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="MailKit" Version="5.0.0" />

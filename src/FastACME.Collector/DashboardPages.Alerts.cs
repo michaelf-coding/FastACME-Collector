@@ -24,7 +24,7 @@ internal static partial class DashboardPages
     {
         var settings = alerts.Settings;
         var runtime = alerts.Runtime;
-        var html = new StringBuilder("<div class=bar><div><h2>Email alerts <span class=\"pill ")
+        var html = SettingsTabs(view, "/settings/alerts").Append("<div class=bar><div><h2>Email alerts <span class=\"pill ")
             .Append(settings.Enabled ? "ok\">On" : "none\">Off").Append("</span></h2><p>");
         if (settings.Smtp == null)
             html.Append("Save a mail relay and add a recipient, then turn alerts on.");
@@ -39,13 +39,13 @@ internal static partial class DashboardPages
             html.Append(Count(runtime.Outbox.Length, "email")).Append(" waiting, ")
                 .Append(Count(runtime.Digest.Sum(d => d.Value.Length), "alert")).Append(" held for the daily summary.");
         }
-        html.Append("</p></div><div class=row>").Append("<a class=btn href=\"/settings\">All settings</a>");
+        html.Append("</p></div>");
         if (settings.Smtp != null)
-            html.Append("<form method=post action=\"/alerts/switch\">").Append(Hidden("csrf", view.Token))
+            html.Append("<form method=post action=\"/settings/alerts/switch\">").Append(Hidden("csrf", view.Token))
                 .Append(Hidden("alerts", settings.Enabled ? "off" : "on")).Append("<button class=\"btn")
                 .Append(settings.Enabled ? "" : " primary").Append("\" type=submit>Turn alerts ")
                 .Append(settings.Enabled ? "off" : "on").Append("</button></form>");
-        html.Append("</div></div>");
+        html.Append("</div>");
         if (settings.Enabled && !settings.Recipients.Any(r => r.Confirmed))
             html.Append("<p class=notice>No recipient is confirmed yet, so no alerts are sent.</p>");
         if (settings.Enabled && runtime.LastError != null && !(runtime.LastErrorAt < runtime.LastSuccess))
@@ -57,7 +57,7 @@ internal static partial class DashboardPages
         AppendRelay(html, view, alerts);
         AppendRules(html, view, alerts);
         html.Append("</div><div class=\"bar section\"><h2>Recipients</h2>")
-            .Append("<a class=\"btn primary\" href=\"/alerts/add\">Add recipient</a></div>")
+            .Append("<a class=\"btn primary\" href=\"/settings/alerts/add\">Add recipient</a></div>")
             .Append("""
                 <div class="sheet list"><table class=recipients aria-label="Recipients"><thead><tr>
                 <th scope="col">Address</th><th scope="col">Status</th><th scope="col">Immediate</th>
@@ -74,7 +74,7 @@ internal static partial class DashboardPages
                 .Append(Count(recipient.Events.Count(e => e.Value == Delivery.Digest), "alert"))
                 .Append("</td><td data-label=\"Hosts\">").Append(recipient.Hosts == null ? "All" : $"{recipient.Hosts.Length}")
                 .Append("</td><td data-label=\"Actions\" class=actions><a class=btn href=\"")
-                .Append(Link("/alerts/recipient", ("address", recipient.Address))).Append("\">")
+                .Append(Link("/settings/alerts/recipient", ("address", recipient.Address))).Append("\">")
                 .Append(recipient.Confirmed ? "Edit" : "Confirm").Append("</a></td></tr>");
         }
         if (settings.Recipients.Length == 0)
@@ -87,7 +87,7 @@ internal static partial class DashboardPages
         var relay = alerts.Relay;
         html.Append("<section class=card id=relay><h2>Mail relay</h2><p>The SMTP server that sends the alerts.</p>");
         AppendError(html, alerts.RelayError);
-        html.Append("<form class=stack method=post action=\"/alerts/relay\" autocomplete=off>").Append(Hidden("csrf", view.Token))
+        html.Append("<form class=stack method=post action=\"/settings/alerts/relay\" autocomplete=off>").Append(Hidden("csrf", view.Token))
             .Append("<div class=pair>");
         AppendText(html, "Server", "host", relay.Host, 253, placeholder: "smtp.example.net", required: true);
         html.Append("<label>Port<input type=number name=port min=1 max=65535 required value=\"").Append(E(relay.Port))
@@ -108,7 +108,7 @@ internal static partial class DashboardPages
             "Only for a relay with a private certificate. Leave empty to use the system trust store.");
         html.Append("<div class=row><button class=\"btn primary\" type=submit>Save relay</button></div></form>");
         if (alerts.Settings.Smtp != null)
-            html.Append("<details class=more><summary>Remove relay</summary><form class=stack method=post action=\"/alerts/relay/remove\">")
+            html.Append("<details class=more><summary>Remove relay</summary><form class=stack method=post action=\"/settings/alerts/relay/remove\">")
                 .Append(Hidden("csrf", view.Token)).Append("<p>Deletes the relay and its password and turns alerts off. ")
                 .Append("Recipients are kept.</p><div class=row><button class=\"btn danger\" type=submit>Remove relay</button>")
                 .Append("</div></form></details>");
@@ -120,7 +120,7 @@ internal static partial class DashboardPages
         var rules = alerts.Rules;
         html.Append("<section class=card id=rules><h2>Rules</h2><p>These apply to every recipient.</p>");
         AppendError(html, alerts.RulesError);
-        html.Append("<form class=stack method=post action=\"/alerts/rules\">").Append(Hidden("csrf", view.Token));
+        html.Append("<form class=stack method=post action=\"/settings/alerts/rules\">").Append(Hidden("csrf", view.Token));
         AppendText(html, "Due for renewal, days before expiry", "due", rules.DueDays, 60,
             "Up to 8 thresholds from 1 to 365. One alert per certificate and threshold.", required: true);
         html.Append("<label>Daily summary<select name=hour>");
@@ -143,7 +143,7 @@ internal static partial class DashboardPages
     public static string AlertRecipient(PageView view, RecipientView recipient, AlertSettings settings)
     {
         var saved = recipient.Saved;
-        var html = new StringBuilder("<div class=split>");
+        var html = SettingsTabs(view, "/settings/alerts").Append("<div class=split>");
         if (saved != null)
             AppendRecipientState(html, view, saved, settings);
         html.Append("<section class=\"card choices\"><h2>").Append(saved == null ? "Add a recipient" : "Alerts")
@@ -151,7 +151,7 @@ internal static partial class DashboardPages
             .Append($"{settings.DigestHour:00}:00").Append(", or not at all.</p>");
         AppendError(html, recipient.Error);
         // The first submit button is the one that the Enter key uses.
-        html.Append("<form class=stack method=post action=\"").Append(saved == null ? "/alerts/add" : "/alerts/recipient")
+        html.Append("<form class=stack method=post action=\"").Append(saved == null ? "/settings/alerts/add" : "/settings/alerts/recipient")
             .Append("\">").Append(Hidden("csrf", view.Token))
             .Append("<button class=sr type=submit tabindex=-1 aria-hidden=true>Save</button>");
         if (saved == null)
@@ -182,7 +182,7 @@ internal static partial class DashboardPages
             html.Append("</div>");
         }
         AppendHostChoice(html, recipient);
-        html.Append("<div class=row><a class=btn href=\"/alerts\">").Append(saved == null ? "Cancel" : "Back")
+        html.Append("<div class=row><a class=btn href=\"/settings/alerts\">").Append(saved == null ? "Cancel" : "Back")
             .Append("</a><button class=\"btn primary\" type=submit>").Append(saved == null ? "Add recipient" : "Save choices")
             .Append("</button></div></form></section></div>");
         return Page(saved == null ? "Add a recipient" : saved.Address, "/settings", view, html);
@@ -217,12 +217,12 @@ internal static partial class DashboardPages
         html.Append("</p>");
         if (settings.Smtp == null)
             html.Append("<p class=warn>No mail relay is set, so the collector cannot send email. ")
-                .Append("<a href=\"/alerts\">Set the relay</a></p>");
+                .Append("<a href=\"/settings/alerts\">Set the relay</a></p>");
         else if (!settings.Enabled)
-            html.Append("<p class=warn>Email alerts are off. <a href=\"/alerts\">Turn them on</a></p>");
+            html.Append("<p class=warn>Email alerts are off. <a href=\"/settings/alerts\">Turn them on</a></p>");
         if (!saved.Confirmed)
         {
-            html.Append("<form class=stack method=post action=\"/alerts/confirm\">").Append(Fields());
+            html.Append("<form class=stack method=post action=\"/settings/alerts/confirm\">").Append(Fields());
             AppendText(html, "Confirmation code", "code", "", 20, "From the email that was sent to this address.", required: true);
             html.Append("<div class=row><button class=\"btn primary\" type=submit>Confirm address</button></div></form>");
         }
@@ -230,12 +230,12 @@ internal static partial class DashboardPages
         if (settings.Smtp != null)
         {
             if (!saved.Confirmed)
-                html.Append("<form method=post action=\"/alerts/resend\">").Append(Fields())
+                html.Append("<form method=post action=\"/settings/alerts/resend\">").Append(Fields())
                     .Append("<button class=btn type=submit>Send new code</button></form>");
-            html.Append("<form method=post action=\"/alerts/test\">").Append(Fields())
+            html.Append("<form method=post action=\"/settings/alerts/test\">").Append(Fields())
                 .Append("<button class=btn type=submit>Send test message</button></form>");
         }
-        html.Append("</div><details class=more><summary>Remove recipient</summary><form class=stack method=post action=\"/alerts/remove\">")
+        html.Append("</div><details class=more><summary>Remove recipient</summary><form class=stack method=post action=\"/settings/alerts/remove\">")
             .Append(Fields()).Append("<p>This address receives no more alerts. Adding it again needs a new confirmation.</p>")
             .Append("<div class=row><button class=\"btn danger\" type=submit>Remove recipient</button></div></form></details></section>");
     }
@@ -244,12 +244,6 @@ internal static partial class DashboardPages
         recipient.Confirmed ? "<span class=\"pill ok\">Confirmed</span>"
         : recipient.CodeExpires > view.Now ? "<span class=\"pill wait\">Awaiting confirmation</span>"
         : "<span class=\"pill none\">Code expired</span>");
-
-    private static void AppendError(StringBuilder html, string? error)
-    {
-        if (error != null)
-            html.Append("<p class=\"warn red\" role=alert>").Append(E(error)).Append("</p>");
-    }
 
     private static void AppendText(StringBuilder html, string label, string name, string value, int limit,
         string? hint = null, string? placeholder = null, bool required = false)
@@ -274,6 +268,6 @@ internal static partial class DashboardPages
             "</dd><dt>Mail relay</dt><dd>" + (alerts.Smtp is { } smtp ? $"<code>{E(smtp.Host)}:{smtp.Port}</code>" : "Not set") +
             $"</dd><dt>Recipients</dt><dd>{confirmed} confirmed" + (waiting > 0 ? $", {waiting} awaiting confirmation" : "") +
             $"</dd><dt>Daily summary</dt><dd>{alerts.DigestHour:00}:00, collector local time</dd>" +
-            "<dt>Manage</dt><dd><a href=\"/alerts\">Relay, rules and recipients</a></dd>";
+            "<dt>Manage</dt><dd><a href=\"/settings/alerts\">Relay, rules and recipients</a></dd>";
     }
 }

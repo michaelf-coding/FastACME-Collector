@@ -14,10 +14,11 @@ namespace FastACME.Collector;
 // Dashboard auth mode and the TLS identity shared by the dashboard and the read API.
 internal sealed partial class CollectorStore
 {
-    // DashboardActions is written only when it is on, so the file stays readable by earlier versions
-    // that reject unknown members.
+    // The optional settings are written only when they are set, so the file stays readable by earlier
+    // versions that reject unknown members.
     private sealed record Preferences(string DashboardAuth,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool DashboardActions = false);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool DashboardActions = false,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DashboardOrigin = null);
 
     public const int DefaultDays = 730;
     public const int MaxDays = 825; // Apple platforms reject server certificates valid for longer.
@@ -33,6 +34,7 @@ internal sealed partial class CollectorStore
     private long nextModeRefresh;
     private bool passwordMode = true;
     private bool actionsMode;
+    private string? origin;
 
     // "local" serves loopback clients without a password. "password" requires it on every request.
     public string DashboardAuth() => ReadPreferences().DashboardAuth;
@@ -48,8 +50,9 @@ internal sealed partial class CollectorStore
                 return new("local");
             var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile),
                 JsonSerializerOptions.Strict);
-            return preferences?.DashboardAuth == "local" ? new("local")
-                : new("password", preferences is { DashboardAuth: "password", DashboardActions: true });
+            return preferences?.DashboardAuth == "local" ? new("local", DashboardOrigin: preferences.DashboardOrigin)
+                : new("password", preferences is { DashboardAuth: "password", DashboardActions: true },
+                    preferences?.DashboardOrigin);
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
@@ -63,7 +66,10 @@ internal sealed partial class CollectorStore
     // Stored dashboard actions setting, with the same refresh interval as the access mode.
     public bool ActionsMode => Modes().Actions;
 
-    private (bool Password, bool Actions) Modes()
+    // The address that passkeys belong to, such as https://collector.example.net:9443, or null.
+    public string? Origin => Modes().Origin;
+
+    private (bool Password, bool Actions, string? Origin) Modes()
     {
         lock (cacheLock)
         {
@@ -73,8 +79,9 @@ internal sealed partial class CollectorStore
                 var preferences = ReadPreferences();
                 passwordMode = preferences.DashboardAuth == "password";
                 actionsMode = passwordMode && preferences.DashboardActions;
+                origin = preferences.DashboardOrigin;
             }
-            return (passwordMode, actionsMode);
+            return (passwordMode, actionsMode, origin);
         }
     }
 
@@ -82,7 +89,7 @@ internal sealed partial class CollectorStore
     {
         ReadIdentity();
         using var guard = files.Lock();
-        if (mode == "password" && !HasPassword)
+        if (mode == "password" && !Accounts.HasAdministrator())
             throw new CollectorException("Run dashboard-key before selecting password mode.");
         var current = ReadPreferences();
         if (mode == "local" && current.DashboardActions)
@@ -97,11 +104,31 @@ internal sealed partial class CollectorStore
         ReadIdentity();
         using var guard = files.Lock();
         var current = ReadPreferences();
-        if (enabled && (current.DashboardAuth != "password" || !HasPassword))
+        if (enabled && (current.DashboardAuth != "password" || !Accounts.HasAdministrator()))
             throw new CollectorException(
                 "Dashboard actions need password mode. Run dashboard-key, then dashboard-auth password.");
         files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardActions = enabled }));
         lock (cacheLock) nextModeRefresh = 0;
+    }
+
+    // Sets or clears the address that passkeys belong to. Returns the stored form of the address.
+    public string? SetDashboardOrigin(string? address)
+    {
+        string? normal = null;
+        if (address != null)
+        {
+            if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                uri.UserInfo.Length > 0 || uri.PathAndQuery != "/" || uri.Fragment.Length > 0 ||
+                uri.HostNameType != UriHostNameType.Dns)
+                throw new CollectorException("Use an address such as https://collector.example.net:9443, with a host " +
+                    "name and without a path. Passkeys do not work with IP addresses.");
+            normal = $"https://{uri.IdnHost.ToLowerInvariant()}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}";
+        }
+        ReadIdentity();
+        using var guard = files.Lock();
+        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(ReadPreferences() with { DashboardOrigin = normal }));
+        lock (cacheLock) nextModeRefresh = 0;
+        return normal;
     }
 
     // Modification time and size of the active identity file. A change triggers a reload.

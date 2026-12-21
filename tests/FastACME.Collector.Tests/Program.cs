@@ -1,7 +1,6 @@
 using System.Buffers.Text;
 using System.Diagnostics;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -48,6 +47,8 @@ try
     await Test.Section("UDP exchange", () => UdpTests.Run(data.CreateSubdirectory("udp").FullName));
     await Test.Section("email alerts", () => AlertTests.Run(data.CreateSubdirectory("alerts").FullName));
     await Test.Section("management", () => ManagementTests.Run(data.CreateSubdirectory("management").FullName));
+    await Test.Section("accounts", () => AccountTests.Run(data.CreateSubdirectory("accounts").FullName));
+    await Test.Section("sign-in", () => SignInTests.Run(data.CreateSubdirectory("sign-in").FullName));
     await Test.Section("dashboard actions", () => DashboardActionTests.Run(data.CreateSubdirectory("actions").FullName));
     await Test.Section("dashboard alert pages", () => DashboardAlertTests.Run(data.CreateSubdirectory("alert-pages").FullName));
     if (OperatingSystem.IsWindows())
@@ -255,6 +256,7 @@ static void CheckUnits()
             "unit directives compatible with the runtime");
     }
     Check(api.Contains("InaccessiblePaths=-/var/lib/fastacme-collector/alerts"), "API unit hides alert settings");
+    Check(api.Contains("InaccessiblePaths=-/var/lib/fastacme-collector/accounts"), "API unit hides accounts");
     Check(api.Contains("InaccessiblePaths=-/var/lib/fastacme-collector/clients") &&
         api.Contains("InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json") &&
         api.Contains("IPAddressDeny=any") && api.Contains("IPAddressAllow=localhost"), "API unit access");
@@ -472,6 +474,16 @@ static async Task CheckProcesses(string directory)
     using var certificate = store.LoadCertificate();
     Check((await Execute("server-cert")).ReplaceLineEndings() == certificate.ExportCertificatePem().ReplaceLineEndings(),
         "public PEM export");
+    string setup = await Execute("dashboard-key");
+    Check(store.Accounts.IsSetupPassword(store.Accounts.Find("collector")!, setup), "setup password alone on standard output");
+    setup = await Execute("dashboard-user", "add", "alice", "--email", "alice@example.com");
+    Check(store.Accounts.IsSetupPassword(store.Accounts.Find("alice")!, setup) &&
+        (await Execute("dashboard-user", "list")).Contains("alice  viewer, setup pending"), "users on the command line");
+    await Execute("dashboard-user", "disable", "alice");
+    Check(store.Accounts.Find("alice")!.Disabled, "user disabled on the command line");
+    await Execute("dashboard-user", "remove", "alice");
+    await Execute("dashboard-origin", "https://collector.example.net:9443");
+    Check(store.Accounts.List().Count == 1 && store.Origin == "https://collector.example.net:9443", "user removed and address stored");
     var issued = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Execute("key")));
     var ids = issued.Select(key => key.Split('.')[2]).ToArray();
     Check(ids.Distinct().Count() == 4 && ids.All(id => store.GetKey(id) != null), "concurrent enrollment");
@@ -497,37 +509,31 @@ static bool Submit(CollectorStore store, ECDsa key, string id, Report report)
 
 static async Task CheckDashboard(CollectorStore store, string directory, bool remote)
 {
-    string password = store.RotatePassword();
+    string password = store.Accounts.ResetFirst();
     using var cert = store.LoadCertificate();
     var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, remote);
     await using var app = CollectorServer.Create(options, store, cert);
     await app.StartAsync();
-    using var client = new HttpClient(new HttpClientHandler
-    {
-        UseProxy = false,
-        ServerCertificateCustomValidationCallback = (_, server, _, _) => cert.Equals(server)
-    }) { BaseAddress = new Uri(app.Urls.Single()) };
-    Check((await client.PostAsync("/v1/report", null)).StatusCode == HttpStatusCode.NotFound, "dashboard does not take reports");
+    using var client = new DashboardBrowser(app, cert);
+    Check((await client.Send(new(HttpMethod.Post, "/v1/report"))).Status == HttpStatusCode.NotFound, "dashboard does not take reports");
     if (remote)
     {
-        using (var denied = await client.GetAsync("/"))
-            Check(denied.StatusCode == HttpStatusCode.Unauthorized && denied.Headers.ConnectionClose == true,
-                "authentication required on loopback and connection closed");
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-            Convert.ToBase64String(Encoding.ASCII.GetBytes($"collector:{password}")));
+        Check(await client.Get("/") is { Status: HttpStatusCode.SeeOther, Location: "/login", Body: "" }, "sign-in required on loopback");
+        await client.SetUp("collector", password);
     }
     else
     {
-        client.DefaultRequestHeaders.Host = "example.org";
-        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.NotFound, "foreign Host");
-        client.DefaultRequestHeaders.Host = null;
+        client.Headers.Host = "example.org";
+        Check((await client.Get("/")).Status == HttpStatusCode.NotFound, "foreign Host");
+        client.Headers.Host = null;
+        Check((await client.Get("/login")).Status == HttpStatusCode.NotFound, "no sign-in page in local mode");
     }
-    using var response = await client.GetAsync("/");
-    Check(response.IsSuccessStatusCode && response.Headers.CacheControl?.NoStore == true, "dashboard and no-store");
+    var page = await client.Get("/");
+    Check(page.Status == HttpStatusCode.OK && page.Response.Headers.CacheControl?.NoStore == true, "dashboard and no-store");
     if (remote)
     {
-        store.RotatePassword();
-        Check((await client.GetAsync("/")).StatusCode == HttpStatusCode.Unauthorized, "immediate password rotation");
+        store.Accounts.ResetFirst();
+        Check((await client.Get("/")).Location == "/login", "a reset applies at once");
     }
     await app.StopAsync();
 }

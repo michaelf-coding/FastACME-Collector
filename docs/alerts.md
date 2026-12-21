@@ -36,7 +36,7 @@ FastACME renews certificates well before the first due threshold. A `certificate
 
 ## Set up alerts in the dashboard
 
-With [dashboard actions](dashboard-actions.md#turn-actions-on) on, open **Settings** and choose **Relay, rules and recipients** in the **Email alerts** card.
+In [password mode](certificates.md#dashboard-access-mode), [administrators](sign-in.md#users-and-roles) can manage alerts under **Settings**, **Email alerts**. The page asks for the password or a passkey again when the last confirmation is older than 15 minutes.
 
 1. Under **Mail relay**, enter the server, port, security and sender, and the user name and password if the relay needs them. Choose **Save relay**.
 2. Choose **Add recipient**, enter an address and choose **Off**, **Daily** or **Immediate** for each alert. **Defaults**, **Problems only**, **Everything** and **Nothing** fill in all choices at once. Limit the recipient to selected hosts if needed.
@@ -51,7 +51,17 @@ With [dashboard actions](dashboard-actions.md#turn-actions-on) on, open **Settin
 
 <img alt="The page of the recipient ops@example.net with a choice of Off, Daily or Immediate for each alert and the hosts to include." src="screenshots/alert-recipient.png">
 
-The sections below describe the same settings on the command line.
+The relay password is stored on the collector and never shown. It must be entered again when the server, port, security, user name or certificate fingerprint changes, so a saved password is never sent to another relay. The dashboard sends at most 10 confirmation codes and test messages in 10 minutes.
+
+An administrator can change who receives alerts and turn them off. `serve` logs every change with the username and address, for example:
+
+```text
+Dashboard: mail relay set to smtp.example.net:587 by collector from 10.8.0.20.
+Dashboard: alert recipient ops@example.net added by collector from 10.8.0.20.
+Dashboard: email alerts turned on by collector from 10.8.0.20.
+```
+
+Passwords and confirmation codes are never logged. The sections below describe the same settings on the command line.
 
 ## Configure the relay
 

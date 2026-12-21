@@ -1,6 +1,7 @@
 using System.Buffers.Text;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -10,28 +11,105 @@ using Microsoft.AspNetCore.WebUtilities;
 
 namespace FastACME.Collector;
 
-// The request handler of the dashboard. By default it serves the certificate table at "/" and
-// two icons, and nothing else. With dashboard actions on, signed-in users also get host and
-// settings pages and forms that pair, label and revoke hosts, queue or cancel renewals and
-// manage email alerts.
+// The request handler of the dashboard. In local mode it serves the certificate table at "/" to
+// this host and nothing else. In password mode people sign in with an account and get host,
+// settings and profile pages. Administrators manage users and email alerts. With dashboard actions
+// on, they can also pair, label and revoke hosts and queue or cancel renewals.
 internal sealed partial class DashboardSite(Options options, CollectorStore store, Func<X509Certificate2> certificate,
-    Action<string, string?>? log = null, TimeProvider? clock = null, Alerts.IMailTransport? mail = null)
+    Action<string, string?>? log = null, TimeProvider? clock = null, Action<string, string>? signIns = null,
+    Alerts.IMailTransport? mail = null)
 {
-    // The signed-in user of a request. Binding ties form tokens to this sign-in.
-    private sealed record Visitor(string Name, bool Administrator, string Binding);
+    // The signed-in user of a request.
+    private sealed record Visitor(Account Account, Session Session)
+    {
+        public string Name => Account.Name;
+        public bool Administrator => Account.Administrator;
+    }
 
     private enum Route
     {
         Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel,
+        SignIn, Code, Recovery, PasskeyOptions, PasskeySignIn, SignOut, Confirm, ConfirmPasskeyOptions, ConfirmPasskey,
+        Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
+        // The profile and user pages, handled by People.
+        Profile, Email, Password, App, RemoveApp, AddPasskeyOptions, AddPasskey, RenamePasskey, RemovePasskey,
+        RecoveryCodes, RecoveryFile, EndSessions, Users, AddUser, ChangeUser,
+        // The email alert pages, handled by GetAlerts and PostAlerts.
         Alerts, AlertSwitch, AlertRelay, AlertRelayRemove, AlertRules, AlertAdd, AlertRecipient, AlertConfirm,
         AlertResend, AlertTest, AlertRemove
     }
 
-    private const int MaxFormBytes = 8192;
+    // Who may open a page. SignIn pages need no account and Setup pages one that is not complete yet.
+    private enum Audience { SignIn, Setup, Everyone, Administrators, Actions }
+
+    private sealed record Page(Route Route, Audience Audience, bool Get = true, bool Post = false);
+
+    private static readonly Dictionary<string, Page> Pages = new(StringComparer.Ordinal)
+    {
+        ["/"] = new(Route.Certificates, Audience.Everyone),
+        ["/hosts"] = new(Route.Hosts, Audience.Everyone),
+        ["/host"] = new(Route.Host, Audience.Everyone),
+        ["/renew"] = new(Route.Renew, Audience.Actions, Post: true),
+        ["/revoke"] = new(Route.Revoke, Audience.Actions, Post: true),
+        ["/pair"] = new(Route.Pair, Audience.Actions, Post: true),
+        ["/label"] = new(Route.Label, Audience.Actions, Get: false, Post: true),
+        ["/cancel"] = new(Route.Cancel, Audience.Actions, Get: false, Post: true),
+        ["/login"] = new(Route.SignIn, Audience.SignIn, Post: true),
+        ["/login/code"] = new(Route.Code, Audience.SignIn, Post: true),
+        ["/login/recovery"] = new(Route.Recovery, Audience.SignIn, Post: true),
+        ["/login/passkey/options"] = new(Route.PasskeyOptions, Audience.SignIn, Get: false, Post: true),
+        ["/login/passkey"] = new(Route.PasskeySignIn, Audience.SignIn, Get: false, Post: true),
+        ["/logout"] = new(Route.SignOut, Audience.SignIn, Get: false, Post: true),
+        ["/setup"] = new(Route.Setup, Audience.Setup),
+        ["/setup/password"] = new(Route.SetupPassword, Audience.Setup, Post: true),
+        ["/setup/second-step"] = new(Route.SetupSecondStep, Audience.Setup),
+        ["/setup/app"] = new(Route.SetupApp, Audience.Setup, Post: true),
+        ["/setup/passkey/options"] = new(Route.SetupPasskeyOptions, Audience.Setup, Get: false, Post: true),
+        ["/setup/passkey"] = new(Route.SetupPasskey, Audience.Setup, Get: false, Post: true),
+        ["/setup/recovery"] = new(Route.SetupRecovery, Audience.Setup, Post: true),
+        ["/setup/recovery-codes.txt"] = new(Route.SetupRecoveryFile, Audience.Setup),
+        ["/confirm"] = new(Route.Confirm, Audience.Everyone, Post: true),
+        ["/confirm/passkey/options"] = new(Route.ConfirmPasskeyOptions, Audience.Everyone, Get: false, Post: true),
+        ["/confirm/passkey"] = new(Route.ConfirmPasskey, Audience.Everyone, Get: false, Post: true),
+        ["/settings"] = new(Route.Settings, Audience.Everyone),
+        ["/settings/users"] = new(Route.Users, Audience.Administrators),
+        ["/settings/users/add"] = new(Route.AddUser, Audience.Administrators, Post: true),
+        ["/settings/users/change"] = new(Route.ChangeUser, Audience.Administrators, Post: true),
+        ["/settings/alerts"] = new(Route.Alerts, Audience.Administrators),
+        ["/settings/alerts/add"] = new(Route.AlertAdd, Audience.Administrators, Post: true),
+        ["/settings/alerts/recipient"] = new(Route.AlertRecipient, Audience.Administrators, Post: true),
+        ["/settings/alerts/switch"] = new(Route.AlertSwitch, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/relay"] = new(Route.AlertRelay, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/relay/remove"] = new(Route.AlertRelayRemove, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/rules"] = new(Route.AlertRules, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/confirm"] = new(Route.AlertConfirm, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/resend"] = new(Route.AlertResend, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/test"] = new(Route.AlertTest, Audience.Administrators, Get: false, Post: true),
+        ["/settings/alerts/remove"] = new(Route.AlertRemove, Audience.Administrators, Get: false, Post: true),
+        ["/settings/profile"] = new(Route.Profile, Audience.Everyone),
+        ["/settings/profile/email"] = new(Route.Email, Audience.Everyone, Post: true),
+        ["/settings/profile/password"] = new(Route.Password, Audience.Everyone, Post: true),
+        ["/settings/profile/app"] = new(Route.App, Audience.Everyone, Post: true),
+        ["/settings/profile/app/remove"] = new(Route.RemoveApp, Audience.Everyone, Post: true),
+        ["/settings/profile/passkey/options"] = new(Route.AddPasskeyOptions, Audience.Everyone, Get: false, Post: true),
+        ["/settings/profile/passkey"] = new(Route.AddPasskey, Audience.Everyone, Post: true),
+        ["/settings/profile/passkey/rename"] = new(Route.RenamePasskey, Audience.Everyone, Post: true),
+        ["/settings/profile/passkey/remove"] = new(Route.RemovePasskey, Audience.Everyone, Post: true),
+        ["/settings/profile/recovery"] = new(Route.RecoveryCodes, Audience.Everyone, Post: true),
+        ["/settings/profile/recovery-codes.txt"] = new(Route.RecoveryFile, Audience.Everyone),
+        ["/settings/profile/sessions"] = new(Route.EndSessions, Audience.Everyone, Get: false, Post: true)
+    };
+
+    private const int MaxFormBytes = 16_384;
     private const int MaxPassphraseFailures = 5;
     private static readonly TimeSpan PassphrasePause = TimeSpan.FromMinutes(5);
-    private static readonly byte[] IconFile = Asset("favicon.ico");
-    private static readonly byte[] IconImage = Asset("favicon.svg");
+
+    private static readonly Dictionary<string, (byte[] Content, string Type)> Assets = new(StringComparer.Ordinal)
+    {
+        ["/favicon.ico"] = (Asset("favicon.ico"), "image/x-icon"),
+        ["/favicon.svg"] = (Asset("favicon.svg"), "image/svg+xml"),
+        ["/assets/sign-in.js"] = (Asset("sign-in.js"), "text/javascript; charset=utf-8")
+    };
 
     private static readonly Dictionary<string, string> Confirmations = new()
     {
@@ -42,6 +120,21 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["revoked"] = "Host revoked.",
         ["withdrawn"] = "Pairing key withdrawn.",
         ["labelled"] = "Label saved.",
+        ["welcome"] = "Your account is ready.",
+        ["email"] = "Email address saved.",
+        ["password"] = "Password changed. Your other sessions were signed out.",
+        ["app"] = "Authenticator app turned on.",
+        ["app-removed"] = "Authenticator app removed.",
+        ["passkey"] = "Passkey added.",
+        ["passkey-renamed"] = "Passkey renamed.",
+        ["passkey-removed"] = "Passkey removed.",
+        ["recovery"] = "New recovery codes saved. The earlier codes no longer work.",
+        ["sessions"] = "Signed out.",
+        ["role"] = "Role changed.",
+        ["disabled"] = "User disabled and signed out.",
+        ["enabled"] = "User enabled.",
+        ["signed-out"] = "The user's sessions were signed out.",
+        ["removed"] = "User removed.",
         ["alerts-on"] = "Email alerts are on. The collector applies the change within a minute.",
         ["alerts-off"] = "Email alerts are off.",
         ["relay-saved"] = "Mail relay saved. Send a test message from a recipient's page to check it.",
@@ -70,16 +163,14 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         var response = context.Response;
         // The launch flag forces password mode. Otherwise the stored mode applies.
         bool password = options.RemoteDashboard || store.PasswordMode;
-        bool actions = store.ActionsMode;
         response.Headers.CacheControl = "no-store";
         response.Headers.Pragma = "no-cache";
         response.Headers.XContentTypeOptions = "nosniff";
         response.Headers.XFrameOptions = "DENY";
         // Browsers omit the origin of a form post under "no-referrer". Forms need it for the origin check.
-        response.Headers["Referrer-Policy"] = actions ? "same-origin" : "no-referrer";
+        response.Headers["Referrer-Policy"] = password ? "same-origin" : "no-referrer";
         response.Headers.StrictTransportSecurity = "max-age=31536000";
-        response.Headers.ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; " +
-            $"base-uri 'none'; frame-ancestors 'none'; form-action {(actions ? "'self'" : "'none'")}";
+        response.Headers.ContentSecurityPolicy = Policy(password, script: false);
 
         bool post = HttpMethods.IsPost(request.Method);
         string path = request.Path.Value ?? "";
@@ -88,101 +179,126 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
-        if (!post && path is "/favicon.ico" or "/favicon.svg")
+        if (!post && Assets.TryGetValue(path, out var asset))
         {
-            byte[] icon = path == "/favicon.ico" ? IconFile : IconImage;
-            response.ContentType = path == "/favicon.ico" ? "image/x-icon" : "image/svg+xml";
-            response.ContentLength = icon.Length;
-            response.Headers.CacheControl = "max-age=86400";
+            response.ContentType = asset.Type;
+            response.ContentLength = asset.Content.Length;
+            response.Headers.CacheControl = path.EndsWith(".js", StringComparison.Ordinal) ? "no-cache" : "max-age=86400";
             response.Headers.Remove("Pragma");
-            await response.Body.WriteAsync(icon, context.RequestAborted);
-            return;
-        }
-        if (Find(path, post) is not { } route)
-        {
-            response.StatusCode = StatusCodes.Status404NotFound;
-            return;
-        }
-        // Every known path asks for the password, so the answer does not show whether actions are on.
-        var visitor = password ? SignedIn(request) : new Visitor("local", false, "");
-        if (visitor == null)
-        {
-            Challenge(response);
+            await response.Body.WriteAsync(asset.Content, context.RequestAborted);
             return;
         }
         var now = time.GetUtcNow();
-        if (!actions || !visitor.Administrator)
+        if (!password)
         {
-            if (route != Route.Certificates)
+            if (post || path != "/")
                 response.StatusCode = StatusCodes.Status404NotFound;
             else
                 await Write(context, Dashboard.Render(store.Rows(), now, CertificateNotice(), options.StaleHours));
             return;
         }
+        if (!post && await WellKnown(context, path))
+            return;
+        if (!Pages.TryGetValue(path, out var page) || !(post ? page.Post : page.Get))
+        {
+            response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
 
-        var notices = new List<Notice>();
-        if (!post && Confirmations.TryGetValue(request.Query["done"].ToString(), out var confirmation))
-            notices.Add(new(confirmation, "done"));
-        if (CertificateNotice() is { } expiring)
-            notices.Add(new(expiring));
-        var view = new PageView(Token(visitor), now, TimeSpan.FromHours(options.StaleHours), notices);
+        var visitor = SignedIn(request);
         try
         {
-            if (!post)
-                await Get(route, context, view);
-            else if (await ReadForm(context, view, route is Route.AlertAdd or Route.AlertRecipient
-                ? MaxChoiceBytes : MaxFormBytes) is { } form)
-                await Post(route, context, view, visitor, form);
+            if (page.Audience == Audience.SignIn)
+                await SignIn(page.Route, context, post, visitor);
+            else if (visitor == null)
+                await AskToSignIn(context, post);
+            else if (visitor.Session.Stage == SessionStage.SecondStep)
+                Redirect(context, "/login/code");
+            else if (visitor.Session.Stage == SessionStage.Setup)
+                await Setup(page.Audience == Audience.Setup ? page.Route : Route.Setup, context, post, visitor);
+            else if (page.Audience == Audience.Setup)
+                Redirect(context, "/");
+            else
+                await Open(page, context, post, visitor);
         }
         catch (CollectorException e)
         {
-            await Write(context, DashboardPages.Problem(view, "The collector could not complete this request",
+            await Write(context, DashboardPages.Problem(View(visitor), "The collector could not complete this request",
                 e.Message), StatusCodes.Status500InternalServerError);
         }
     }
 
-    private static Route? Find(string path, bool post) => (path, post) switch
+    // Serves a page to a user whose sign-in is complete.
+    private async Task Open(Page page, HttpContext context, bool post, Visitor visitor)
     {
-        ("/", false) => Route.Certificates,
-        ("/hosts", false) => Route.Hosts,
-        ("/host", false) => Route.Host,
-        ("/settings", false) => Route.Settings,
-        ("/renew", _) => Route.Renew,
-        ("/revoke", _) => Route.Revoke,
-        ("/pair", _) => Route.Pair,
-        ("/label", true) => Route.Label,
-        ("/cancel", true) => Route.Cancel,
-        ("/alerts", false) => Route.Alerts,
-        ("/alerts/add", _) => Route.AlertAdd,
-        ("/alerts/recipient", _) => Route.AlertRecipient,
-        ("/alerts/switch", true) => Route.AlertSwitch,
-        ("/alerts/relay", true) => Route.AlertRelay,
-        ("/alerts/relay/remove", true) => Route.AlertRelayRemove,
-        ("/alerts/rules", true) => Route.AlertRules,
-        ("/alerts/confirm", true) => Route.AlertConfirm,
-        ("/alerts/resend", true) => Route.AlertResend,
-        ("/alerts/test", true) => Route.AlertTest,
-        ("/alerts/remove", true) => Route.AlertRemove,
-        _ => null
-    };
+        var view = View(visitor);
+        if (page.Audience is Audience.Administrators or Audience.Actions && !visitor.Administrator)
+        {
+            await Write(context, DashboardPages.Problem(view, "Administrators only",
+                "Your account can view certificates and hosts. Ask an administrator for this change."),
+                StatusCodes.Status403Forbidden);
+            return;
+        }
+        if (page.Audience == Audience.Actions && !store.ActionsMode)
+        {
+            await Write(context, DashboardPages.Problem(view, "Dashboard actions are off",
+                "Turn them on with the dashboard-actions command to pair, label and revoke hosts and to queue renewals."),
+                StatusCodes.Status404NotFound);
+            return;
+        }
+        var notices = new List<Notice>();
+        if (!post && Confirmations.TryGetValue(context.Request.Query["done"].ToString(), out var confirmation))
+            notices.Add(new(confirmation, "done"));
+        if (visitor.Administrator && CertificateNotice() is { } expiring)
+            notices.Add(new(expiring));
+        view = view with { Notices = notices };
 
-    // The only place that decides who a request comes from. It returns null for a request that
-    // is not signed in.
-    private Visitor? SignedIn(HttpRequest request)
-    {
-        string authorization = request.Headers.Authorization.ToString();
-        return store.Authenticate(authorization) ? new("collector", true, authorization) : null;
+        var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status),
+            page.Route is Route.AlertAdd or Route.AlertRecipient ? MaxChoiceBytes : MaxFormBytes) : null;
+        if (post && form == null)
+            return;
+        switch (page.Route)
+        {
+            case Route.Confirm or Route.ConfirmPasskeyOptions or Route.ConfirmPasskey:
+                await Confirm(page.Route, context, view, visitor, form);
+                return;
+            // These pages change nothing, end sessions, or ask for the management passphrase instead.
+            case Route.Certificates or Route.Hosts or Route.Host or Route.Settings or Route.Renew or Route.Profile
+                or Route.Users or Route.EndSessions:
+                break;
+            default:
+                if (!sessions.RecentlyConfirmed(visitor.Session))
+                {
+                    await AskToConfirm(context, page.Route, form);
+                    return;
+                }
+                break;
+        }
+        if (page.Route is >= Route.Profile and <= Route.ChangeUser ||
+            (page.Route == Route.Settings && !visitor.Administrator))
+            await People(page.Route, context, view, visitor, form);
+        else if (page.Route is >= Route.Alerts and <= Route.AlertRemove)
+            await (form == null ? GetAlerts(page.Route, context, view) : PostAlerts(page.Route, context, view, visitor, form));
+        else if (form == null)
+            await Get(page.Route, context, view);
+        else
+            await Post(page.Route, context, view, visitor, form);
     }
 
-    private static void Challenge(HttpResponse response)
-    {
-        response.Headers.WWWAuthenticate = "Basic realm=\"FastACME Collector\"";
-        response.Headers.Connection = "close";
-        response.StatusCode = StatusCodes.Status401Unauthorized;
-    }
+    // What a page needs to know about its reader. Without a visitor, only messages can be shown.
+    private PageView View(Visitor? visitor, IReadOnlyList<Notice>? notices = null) => new(
+        visitor == null ? "" : Token(visitor.Session), time.GetUtcNow(), TimeSpan.FromHours(options.StaleHours), notices ?? [],
+        visitor?.Session.Stage == SessionStage.Full ? visitor.Name : null, visitor?.Administrator == true,
+        visitor?.Administrator == true && store.ActionsMode);
 
-    private string Token(Visitor visitor) =>
-        Base64Url.EncodeToString(HMACSHA256.HashData(tokenKey, Encoding.UTF8.GetBytes("form\n" + visitor.Binding)));
+    private static string Policy(bool forms, bool script) => "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; " +
+        (script ? "script-src 'self'; connect-src 'self'; " : "") +
+        $"base-uri 'none'; frame-ancestors 'none'; form-action {(forms ? "'self'" : "'none'")}";
+
+    private string Token(Session session) => Token("form", session.FormKey);
+
+    private string Token(string purpose, string binding) =>
+        Base64Url.EncodeToString(HMACSHA256.HashData(tokenKey, Encoding.UTF8.GetBytes($"{purpose}\n{binding}")));
 
     private string? CertificateNotice()
     {
@@ -194,8 +310,6 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
 
     private Task Get(Route route, HttpContext context, PageView view)
     {
-        if (IsAlertRoute(route))
-            return GetAlerts(route, context, view);
         var query = context.Request.Query;
         switch (route)
         {
@@ -239,12 +353,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     private async Task Post(Route route, HttpContext context, PageView view, Visitor visitor,
         Dictionary<string, string> form)
     {
-        string by = $"by {visitor.Name} from {Remote(context)}";
-        if (IsAlertRoute(route))
-        {
-            await PostAlerts(route, context, view, form, by);
-            return;
-        }
+        string by = $"by {visitor.Name} from {Client(context)}";
         if (route == Route.Pair)
         {
             string? label = form.GetValueOrDefault("label")?.Trim() is { Length: > 0 } text ? text : null;
@@ -399,9 +508,10 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         Redirect(context, back + "done=queued");
     }
 
-    // Reads a form post after checking that it comes from a page of this dashboard. A refused
-    // post is answered here and null is returned.
-    private async Task<Dictionary<string, string>?> ReadForm(HttpContext context, PageView view, int maxBytes)
+    // Reads a form post after checking that it comes from a page of this dashboard and carries the
+    // expected token. A refused post is answered through the callback and null is returned.
+    private async Task<Dictionary<string, string>?> ReadForm(HttpContext context, string token, Func<int, Task> refuse,
+        int maxBytes = MaxFormBytes)
     {
         var request = context.Request;
         string origin = request.Headers.Origin.ToString();
@@ -409,15 +519,15 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         if (!string.Equals(origin, $"https://{request.Host.Value}", StringComparison.OrdinalIgnoreCase) ||
             (site.Length > 0 && site != "same-origin"))
         {
-            log?.Invoke($"Dashboard: form post refused from {Remote(context)}: not sent by this dashboard.", null);
-            await Refuse(context, view, StatusCodes.Status403Forbidden);
+            log?.Invoke($"Dashboard: form post refused from {Client(context)}: not sent by this dashboard.", null);
+            await refuse(StatusCodes.Status403Forbidden);
             return null;
         }
         if (request.ContentType?.Split(';')[0].Trim().Equals("application/x-www-form-urlencoded",
                 StringComparison.OrdinalIgnoreCase) != true || request.ContentLength is not >= 0 ||
             request.ContentLength > maxBytes)
         {
-            await Refuse(context, view, request.ContentLength > maxBytes
+            await refuse(request.ContentLength > maxBytes
                 ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest);
             return null;
         }
@@ -431,7 +541,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         }
         catch (Exception e) when (e is EndOfStreamException or BadHttpRequestException)
         {
-            await Refuse(context, view, StatusCodes.Status400BadRequest);
+            await refuse(StatusCodes.Status400BadRequest);
             return null;
         }
         var form = new Dictionary<string, string>();
@@ -439,11 +549,11 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             if (values.Count == 1)
                 form[name] = values[0] ?? "";
         CryptographicOperations.ZeroMemory(body);
-        byte[] expected = Encoding.ASCII.GetBytes(view.Token);
-        if (!CryptographicOperations.FixedTimeEquals(expected, Encoding.UTF8.GetBytes(form.GetValueOrDefault("csrf") ?? "")))
+        if (token.Length == 0 || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(token),
+                Encoding.UTF8.GetBytes(form.GetValueOrDefault("csrf") ?? "")))
         {
-            log?.Invoke($"Dashboard: form post refused from {Remote(context)}: form token mismatch.", null);
-            await Refuse(context, view, StatusCodes.Status403Forbidden);
+            log?.Invoke($"Dashboard: form post refused from {Client(context)}: form token mismatch.", null);
+            await refuse(StatusCodes.Status403Forbidden);
             return null;
         }
         return form;
@@ -518,11 +628,14 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         return new(new IPEndPoint(options.Listen, options.Port == 0 ? store.ReportingPort() : options.Port).ToString(),
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
-            hosts.Sum(OpenRequests), AlertSummary(), Assembly.GetExecutingAssembly().GetName().Version!.ToString(3));
+            hosts.Sum(OpenRequests), Assembly.GetExecutingAssembly().GetName().Version!.ToString(3), store.Origin,
+            Accounts.List().Count, AlertSummary());
     }
 
-    private static Task Write(HttpContext context, string html, int status = StatusCodes.Status200OK)
+    private static Task Write(HttpContext context, string html, int status = StatusCodes.Status200OK, bool script = false)
     {
+        if (script)
+            context.Response.Headers.ContentSecurityPolicy = Policy(forms: true, script: true);
         context.Response.StatusCode = status;
         context.Response.ContentType = "text/html; charset=utf-8";
         return context.Response.WriteAsync(html, context.RequestAborted);
@@ -535,9 +648,21 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         context.Response.Headers.Location = location;
     }
 
-    private static string Remote(HttpContext context) =>
-        context.Connection.RemoteIpAddress is { } address
-            ? (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString() : "unknown";
+    // The address of the browser. Behind the trusted proxy it is the last address that the proxy added.
+    private string Client(HttpContext context)
+    {
+        if (context.Connection.RemoteIpAddress is not { } address)
+            return "unknown";
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+        if (options.TrustedProxy is { } proxy && address.Equals(proxy) &&
+            context.Request.Headers["X-Forwarded-For"].LastOrDefault()?.Split(',')[^1].Trim() is { } forwarded &&
+            IPAddress.TryParse(forwarded, out var original))
+            address = original.IsIPv4MappedToIPv6 ? original.MapToIPv4() : original;
+        // A zone index is only meaningful on this host and is not part of the address.
+        return address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0
+            ? new IPAddress(address.GetAddressBytes()).ToString() : address.ToString();
+    }
 
     private static bool IsLocal(HttpContext context)
     {

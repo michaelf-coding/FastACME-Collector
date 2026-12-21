@@ -17,10 +17,6 @@ internal sealed partial class DashboardSite
     // Confirmation codes and test messages that this process sent recently.
     private readonly Queue<DateTimeOffset> mailed = new();
 
-    private static bool IsAlertRoute(Route route) => route is Route.Alerts or Route.AlertSwitch or Route.AlertRelay or
-        Route.AlertRelayRemove or Route.AlertRules or Route.AlertAdd or Route.AlertRecipient or Route.AlertConfirm or
-        Route.AlertResend or Route.AlertTest or Route.AlertRemove;
-
     private Task GetAlerts(Route route, HttpContext context, PageView view)
     {
         switch (route)
@@ -38,11 +34,13 @@ internal sealed partial class DashboardSite
         }
     }
 
-    private async Task PostAlerts(Route route, HttpContext context, PageView view, Dictionary<string, string> form, string by)
+    private async Task PostAlerts(Route route, HttpContext context, PageView view, Visitor visitor,
+        Dictionary<string, string> form)
     {
+        string by = $"by {visitor.Name} from {Client(context)}";
         string Field(string name) => form.GetValueOrDefault(name) ?? "";
         string address = Field("address");
-        string page = $"/alerts/recipient?address={Uri.EscapeDataString(address)}&";
+        string page = $"/settings/alerts/recipient?address={Uri.EscapeDataString(address)}&";
         try
         {
             switch (route)
@@ -51,7 +49,7 @@ internal sealed partial class DashboardSite
                     bool on = Field("alerts") == "on";
                     editor.Switch(on);
                     log?.Invoke($"Dashboard: email alerts turned {(on ? "on" : "off")} {by}.", null);
-                    Redirect(context, $"/alerts?done=alerts-{(on ? "on" : "off")}");
+                    Redirect(context, $"/settings/alerts?done=alerts-{(on ? "on" : "off")}");
                     return;
                 case Route.AlertRelay:
                 {
@@ -60,18 +58,18 @@ internal sealed partial class DashboardSite
                     string password = Field("password");
                     editor.SetRelay(relay, password.Length == 0 ? null : password);
                     log?.Invoke($"Dashboard: mail relay set to {relay.Host}:{relay.Port} {by}.", null);
-                    Redirect(context, "/alerts?done=relay-saved");
+                    Redirect(context, "/settings/alerts?done=relay-saved");
                     return;
                 }
                 case Route.AlertRelayRemove:
                     editor.ClearRelay();
                     log?.Invoke($"Dashboard: mail relay removed and email alerts turned off {by}.", null);
-                    Redirect(context, "/alerts?done=relay-removed");
+                    Redirect(context, "/settings/alerts?done=relay-removed");
                     return;
                 case Route.AlertRules:
                     editor.SetRules(Field("due"), Field("hour"), Field("hide") == "1", Field("url"), Field("updates") == "1");
                     log?.Invoke($"Dashboard: alert rules changed {by}.", null);
-                    Redirect(context, "/alerts?done=rules-saved");
+                    Redirect(context, "/settings/alerts?done=rules-saved");
                     return;
                 case Route.AlertAdd:
                 {
@@ -82,7 +80,7 @@ internal sealed partial class DashboardSite
                     }
                     var (settings, code) = editor.Add(address.Trim(), Events(form), Hosts(form));
                     address = address.Trim();
-                    page = $"/alerts/recipient?address={Uri.EscapeDataString(address)}&";
+                    page = $"/settings/alerts/recipient?address={Uri.EscapeDataString(address)}&";
                     log?.Invoke($"Dashboard: alert recipient {address} added {by}.", null);
                     if (settings.Smtp == null)
                         Redirect(context, page + "done=recipient-added");
@@ -138,7 +136,7 @@ internal sealed partial class DashboardSite
                 default:
                     editor.Remove(address);
                     log?.Invoke($"Dashboard: alert recipient {address} removed {by}.", null);
-                    Redirect(context, "/alerts?done=recipient-removed");
+                    Redirect(context, "/settings/alerts?done=recipient-removed");
                     return;
             }
         }
@@ -284,5 +282,5 @@ internal sealed partial class DashboardSite
 
     private static Task MissingRecipient(HttpContext context, PageView view) => Write(context,
         DashboardPages.Problem(view, "Recipient not found", "This address does not receive alerts. It may have " +
-            "been removed.", "/alerts"), StatusCodes.Status404NotFound);
+            "been removed.", "/settings/alerts"), StatusCodes.Status404NotFound);
 }

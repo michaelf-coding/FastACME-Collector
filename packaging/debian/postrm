@@ -20,4 +20,8 @@ if [ "$1" = purge ]; then
     # Removes the reporting identity, pairings and TLS identity. The account and the
     # reader certificates in /etc/fastacme-collector are kept.
     rm -rf /var/lib/fastacme-collector
+    # The jail file is gone by now.
+    if [ -d /run/systemd/system ] && systemctl is-active --quiet fail2ban.service; then
+        systemctl reload fail2ban.service >/dev/null 2>&1 || true
+    fi
 fi

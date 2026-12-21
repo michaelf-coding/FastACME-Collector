@@ -8,9 +8,21 @@ internal static class EventLog
     // A Windows service has no standard error. Its log file stamps every line itself.
     internal static bool Timestamps { get; set; } = true;
 
-    private static readonly LogBudget Shared = new(
-        line => Console.Error.WriteLine(Timestamps ? $"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ssZ} {line}" : line),
-        () => Environment.TickCount64);
+    private static readonly LogBudget Shared = new(Print, () => Environment.TickCount64);
+
+    // Sign-in events have a budget of their own, so other entries cannot hide an attack from tools
+    // that read the log, such as fail2ban.
+    private static readonly LogBudget SignIns = new(Print, () => Environment.TickCount64, linesPerMinute: 600);
+
+    // One entry is one line. Tools that read the log rely on it.
+    private static void Print(string line)
+    {
+        line = line.ReplaceLineEndings(" ");
+        Console.Error.WriteLine(Timestamps ? $"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ssZ} {line}" : line);
+    }
+
+    // Writes a sign-in event for one client address.
+    public static void SignIn(string message, string client) => SignIns.Write(message, "at " + client);
 
     public static void Write(string message) => Shared.Write(message);
 

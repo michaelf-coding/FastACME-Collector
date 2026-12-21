@@ -12,6 +12,7 @@ fi
 package=$(realpath "$1")
 unit=fastacme-collector.service
 data=/var/lib/fastacme-collector
+cookies=$(mktemp)
 failed=0
 export DEBIAN_FRONTEND=noninteractive
 
@@ -46,6 +47,21 @@ dashboard() {
         grep -q FastACME /tmp/fastacme-collector-test.html
 }
 
+# Requests the sign-in page from another loopback address.
+client() {
+    curl -sk --noproxy '*' --interface 127.0.0.2 --max-time 5 -b "$cookies" -c "$cookies" "$@"
+}
+
+wrong_password() {
+    token=$(client https://127.0.0.1:9443/login | grep -o 'name=csrf value="[^"]*"' | head -n 1 | cut -d '"' -f 2)
+    [ "$(client -o /dev/null -w '%{http_code}' -H 'Origin: https://127.0.0.1:9443' \
+        --data-urlencode "csrf=$token" --data username=collector --data password=wrong https://127.0.0.1:9443/login)" = 403 ]
+}
+
+banned() {
+    fail2ban-client status fastacme-collector | grep 'Banned IP list' | grep -q '127\.0\.0\.2'
+}
+
 port() {
     fastacme-collector status | sed -n 's/^UDP port: //p'
 }
@@ -75,6 +91,28 @@ if [ "$failed" -ne 0 ]; then
     journalctl -u "$unit" --no-pager | tail -n 40 || true
 fi
 
+echo "== Sign-in and fail2ban"
+check "fail2ban jail loaded" eventually fail2ban-client status fastacme-collector
+check "setup password command" sh -c 'fastacme-collector dashboard-key | grep -Eq "^[A-Za-z0-9_-]{43}$"'
+check "password mode" fastacme-collector dashboard-auth password
+check "dashboard asks to sign in" eventually sh -c \
+    "curl -sk --noproxy '*' -o /dev/null -w '%{redirect_url}' https://127.0.0.1:9443/ | grep -q '/login$'"
+for attempt in 1 2 3 4 5; do
+    check "wrong password $attempt" wrong_password
+done
+check "sign-in log" sh -c "journalctl -u $unit --no-pager | grep -q 'auth: failure client=127.0.0.2 reason=password user=collector'"
+check "filter matches the journal" sh -c \
+    "fail2ban-regex systemd-journal /etc/fail2ban/filter.d/fastacme-collector.conf | grep -Eq '^Lines: .* [1-9][0-9]* matched'"
+check "address banned" eventually banned
+check "banned address blocked" sh -c "! curl -sk --noproxy '*' --interface 127.0.0.2 --max-time 5 -o /dev/null https://127.0.0.1:9443/login"
+check "other addresses not blocked" curl -sk --noproxy '*' --max-time 5 -o /dev/null https://127.0.0.1:9443/login
+
+if [ "$failed" -ne 0 ]; then
+    fail2ban-client status fastacme-collector || true
+    journalctl -u fail2ban.service --no-pager | tail -n 20 || true
+    tail -n 20 /var/log/fail2ban.log || true
+fi
+
 echo "== Remove"
 check "apt remove" apt-get remove -y fastacme-collector
 check "service stopped" sh -c "! systemctl is-active --quiet $unit"
@@ -84,7 +122,9 @@ check "collector data kept" test -e "$data/state/identity.json"
 echo "== Purge"
 check "apt purge" apt-get purge -y fastacme-collector
 check "collector data removed" test ! -e "$data"
+check "fail2ban files removed" sh -c '! ls /etc/fail2ban/*/fastacme-collector.conf'
+check "fail2ban jail removed" sh -c '! fail2ban-client status fastacme-collector'
 
-rm -f /tmp/fastacme-collector-test.html
+rm -f /tmp/fastacme-collector-test.html "$cookies"
 [ "$failed" -eq 0 ] && echo "All checks passed." || echo "Some checks failed."
 exit "$failed"
