@@ -3,8 +3,12 @@ using FastACME.Updates;
 
 namespace FastACME.Collector;
 
+// Written when serve is ready to receive reports. The update service uses it to see that a new version works.
+internal sealed record RunningCollector(string Version, DateTimeOffset StartedAt);
+
 internal sealed partial class CollectorStore
 {
+    public const string RunningFile = "running.json", UpdateRequestFile = "update-request.json";
     private const string UpdatesFile = "update-check.json";
 
     // The check is on until an administrator turns it off. A damaged file is replaced by the next check.
@@ -31,6 +35,31 @@ internal sealed partial class CollectorStore
         files.Write(UpdatesFile, JsonSerializer.SerializeToUtf8Bytes(updated, JsonSerializerOptions.Web));
         return updated;
     }
+
+    // The collector also runs when this file cannot be written.
+    public void ReportRunning(string version)
+    {
+        try
+        {
+            files.Write(RunningFile, UpdateFiles.Serialize(new RunningCollector(version, time.GetUtcNow())));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log?.Invoke($"The running version could not be saved ({e.GetType().Name}).", null);
+        }
+    }
+
+    // The update service runs with more rights than the collector. It accepts only the version of the latest
+    // signed release from this file.
+    public UpdateRequest RequestUpdate(string version)
+    {
+        ReadIdentity();
+        var request = new UpdateRequest(Guid.NewGuid().ToString("N"), version, time.GetUtcNow());
+        files.Write(UpdateRequestFile, UpdateFiles.Serialize(request));
+        return request;
+    }
+
+    public UpdateRequest? UpdateRequested() => UpdateFiles.Read<UpdateRequest>(Path.Combine(files.FolderPath, UpdateRequestFile));
 
     // Paired hosts that report an older FastACME version than the latest release.
     public IReadOnlyList<(HostView Host, AvailableUpdate Update)> OutdatedHosts(UpdateState state) =>

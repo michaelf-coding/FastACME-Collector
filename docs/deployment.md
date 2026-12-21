@@ -83,10 +83,11 @@ Setup performs these steps.
 4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder unless you [let the dashboard queue renewals](dashboard-actions.md#windows-service).
 5. Adds the inbound Windows Firewall rule **FastACME Collector reports**, which allows UDP to the collector on domain and private networks. Clear the task during setup to manage the firewall yourself.
 6. Starts the tray icon for every user at sign-in, unless you clear that task.
+7. Registers the **FastACME Collector Update** service, named `FastACMECollectorUpdate`. It runs as SYSTEM, starts only on request and [installs updates](#install-an-update). Administrators and the collector service may start it.
 
 ### Tray icon
 
-The icon shows whether the service is running. Windows places a new icon behind the **Show hidden icons** arrow of the taskbar; drag it onto the taskbar to keep it visible. Its menu opens the dashboard and starts, stops or restarts the service. **Create pairing key** and **Show status and certificate fingerprint** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
+The icon shows whether the service is running. Windows places a new icon behind the **Show hidden icons** arrow of the taskbar; drag it onto the taskbar to keep it visible. Its menu opens the dashboard and starts, stops or restarts the service. **Create pairing key**, **Show status and certificate fingerprint** and **Check for updates** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
 
 The dashboard uses a self-signed certificate until you [install another one](certificates.md). Compare the certificate in the browser with the fingerprint from the status before accepting it.
 
@@ -121,9 +122,9 @@ For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` t
 
 ### Upgrade or remove the Windows installation
 
-Complete the [backup](#upgrade-to-the-separated-folder-layout), then run the newer installer. It stops the service, replaces the program files and starts the service again. The data, the service command line and the firewall rule are kept.
+[Install an update](#install-an-update) from the dashboard, the tray icon or the command line. To upgrade with a downloaded installer instead, complete the [backup](#upgrade-to-the-separated-folder-layout), then run the newer installer. It stops the service, replaces the program files and starts the service again. The data, the service command line and the firewall rule are kept.
 
-Remove the collector under **Installed apps** in the Windows settings. Removal deletes the service, the firewall rule and the program files. It keeps `C:\ProgramData\FastACME-Collector` unless you confirm that the data should be deleted too.
+Remove the collector under **Installed apps** in the Windows settings. Removal deletes both services, the firewall rule and the program files. It keeps `C:\ProgramData\FastACME-Collector` unless you confirm that the data should be deleted too.
 
 ### Move a manual installation to the service
 
@@ -163,10 +164,11 @@ sudo apt install ./fastacme-collector_1.4.0_amd64.deb
 
 The package performs these steps.
 
-1. Installs the collector in `/opt/fastacme-collector`, both systemd units and the `fastacme-collector` command.
+1. Installs the collector in `/opt/fastacme-collector`, the systemd units and the `fastacme-collector` command.
 2. Creates the `fastacme-collector` system account and the private data directory `/var/lib/fastacme-collector`.
 3. Creates the collector keys with a random UDP reporting port, unless the directory already holds a collector.
 4. Enables and starts `fastacme-collector.service`. The [unit](../deploy/fastacme-collector.service) restricts the process and keeps the dashboard on `127.0.0.1:9443`.
+5. Enables `fastacme-collector-update.path`, which starts the update service when an administrator [installs an update](#install-an-update), and `fastacme-collector-update-recovery.service`, which undoes an interrupted update when the system starts.
 
 The installation prints the dashboard address and the reporting port. The package leaves the firewall unchanged. Allow the UDP port from your reporter networks. With fail2ban, which apt installs as a recommended package, a [jail](sign-in.md#fail2ban) blocks addresses that repeatedly fail to sign in to the dashboard.
 
@@ -195,9 +197,9 @@ The notes on [large reports](#large-reports) and [VPN addresses](#listen-on-a-vp
 
 ### Upgrade or remove the package
 
-Complete the [backup](#upgrade-to-the-separated-folder-layout), then install the newer package with the same `apt install` command. The package stops both services, replaces the program files and starts the enabled services again. The data and your drop-ins are kept.
+[Install an update](#install-an-update) from the dashboard or with `sudo fastacme-collector update`. To upgrade with a downloaded package instead, complete the [backup](#upgrade-to-the-separated-folder-layout), then install the newer package with the same `apt install` command. The package stops both services, replaces the program files and starts the enabled services again. The data and your drop-ins are kept.
 
-`sudo apt remove fastacme-collector` removes the service and keeps `/var/lib/fastacme-collector`. `sudo apt purge fastacme-collector` also **deletes the data directory** with the reporting identity and every pairing. The system account and `/etc/fastacme-collector` remain.
+`sudo apt remove fastacme-collector` removes the services and the downloaded updates and keeps `/var/lib/fastacme-collector`. `sudo apt purge fastacme-collector` also **deletes the data directory** with the reporting identity and every pairing. The system account and `/etc/fastacme-collector` remain.
 
 ### Move a manual installation to the package
 
@@ -261,11 +263,13 @@ Use the same drop-in for the API unit when its `--listen` address is on the tunn
 
 If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.3.0/` directory.
 
-## Update check
+## Updates
 
-`serve` checks once a day whether a newer release of FastACME Collector or FastACME is available. The check is on by default and only reports. It does not download or install a release. The check is not part of Collector 1.3.0.
+### Update check
 
-- **Dashboard.** A notice above the table announces a newer Collector release. A host that runs an older FastACME version shows the newer version next to its own. Both link to the release notes.
+`serve` checks once a day whether a newer release of FastACME Collector or FastACME is available. The check is on by default and only reports. Nothing is installed until an administrator [installs an update](#install-an-update). Collector 1.3.0 has no update check.
+
+- **Dashboard.** A notice above the table announces a newer Collector release. A host that runs an older FastACME version shows the newer version next to its own. Both link to the release notes. The notice shows administrators a link to install the release.
 - **Email.** The `update-available` [alert](alerts.md) goes to the recipients that chose it.
 - **Command line.** `status` shows the result of the last check, and `serve` logs each new release once.
 
@@ -279,7 +283,54 @@ Without `on` or `off`, `update-check` checks immediately and prints the result, 
 
 The check needs outbound HTTPS to `github.com` and to the `githubusercontent.com` hosts that GitHub redirects downloads to. It downloads the [signed manifest](update-manifest.md) of the latest release and ignores it when the signature is not valid. The request contains the collector version in the `User-Agent` header and nothing about the hosts or certificates. Without internet access, turn the check off to keep the failed attempts out of the log.
 
-FastACME has its own daily check on each host. See [update notifications](https://github.com/michaelf-coding/FastACME/blob/main/docs/renewals.md#update-notifications).
+FastACME has its own daily check on each host. See [update notifications](https://github.com/michaelf-coding/FastACME/blob/main/docs/updates.md#update-notifications).
+
+### Install an update
+
+A collector from the [Debian package](#debian-package) or the [Windows installer](#windows-installer) can install the latest release itself. Start the update in one of these places.
+
+- **Dashboard.** In [password mode](#dashboard-access), administrators open **Settings**, select **Install** next to the new version and then **Install update**. A confirmation of the sign-in is needed when the last one is older than 15 minutes. The page follows the progress and shows the result.
+- **Command line.** Run `sudo fastacme-collector update` on Linux or `FastACME.Collector.exe update` in the collector command prompt on Windows. Add `--yes` to skip the question.
+- **Tray icon.** Select **Check for updates** and answer the question in the console window.
+
+The update takes a few minutes and performs these steps.
+
+1. Reads the [signed manifest](update-manifest.md) of the latest release and checks that the installed version can update to it directly.
+2. Downloads the package of the new version and the package of the installed version from GitHub. Each must match the digest in its signed manifest.
+3. Installs the new package. The collector and the dashboard stop for a part of this step. Reporting hosts repeat a report that was not acknowledged.
+4. Waits until the service has started and runs without a restart for 10 seconds. If the new version does not start within 90 seconds, the previous package is installed again.
+
+If the computer stops during an update, the previous version is restored at the next start. The data, changed service options and drop-ins are kept. On Windows, the tray icon closes during the update and returns at the next sign-in. Start it earlier from the Start menu.
+
+The collector service has no right to install software. It can only ask the separate update service for the latest signed release, and the update service refuses an older version, a repeated request and a package without a valid signature. No other program can be named in the request.
+
+Some releases need manual steps. The dashboard and the command then link to the release notes instead of installing the release. The first update from an installed version also needs the signed package of that version on GitHub.
+
+Archives and builds from source are updated manually. Follow the upgrade steps of the [Windows](#windows) or [Debian and Ubuntu](#debian-and-ubuntu) installation.
+
+#### Show the result or restore the previous version
+
+```sh
+sudo fastacme-collector update --status
+sudo fastacme-collector update --rollback
+```
+
+On Windows, run `FastACME.Collector.exe` with the same options in the collector command prompt. `--rollback` restores the version that the last update replaced and is available only to root or administrators. It works once, until the next update. The update check continues to announce the newer release after a rollback.
+
+The update service writes its log to the systemd journal, or to `C:\Program Files\FastACME-Collector\updates\update.log` next to `setup.log` on Windows.
+
+```sh
+journalctl -u fastacme-collector-update.service -u fastacme-collector-update-recovery.service
+```
+
+#### Use a proxy
+
+The update service runs outside the collector service and needs the same outbound HTTPS access. If the collector uses a proxy from a systemd drop-in, add the drop-in to both services with `sudo systemctl edit fastacme-collector-update.service`.
+
+```ini
+[Service]
+Environment=HTTPS_PROXY=http://proxy.example.net:3128
+```
 
 ## Dashboard access
 

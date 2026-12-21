@@ -6,6 +6,7 @@ data=/var/lib/fastacme-collector
 collector=/opt/fastacme-collector/FastACME.Collector
 unit=fastacme-collector.service
 api=fastacme-collector-api.service
+updates=/var/lib/fastacme-collector-update
 
 if [ "$1" = configure ]; then
     if ! getent passwd "$account" >/dev/null; then
@@ -13,6 +14,8 @@ if [ "$1" = configure ]; then
             --shell /usr/sbin/nologin "$account"
     fi
     install -d -m 0700 -o "$account" -g "$account" "$data"
+    # Packages and results of the update service. The collector can read them and only root can change them.
+    install -d -m 0755 -o root -g root "$updates"
 
     created=no
     if [ ! -e "$data/state/identity.json" ]; then
@@ -28,11 +31,20 @@ if [ "$1" = configure ]; then
     else
         deb-systemd-helper update-state "$unit" >/dev/null || true
     fi
+    for helper in fastacme-collector-update.path fastacme-collector-update-recovery.service; do
+        deb-systemd-helper unmask "$helper" >/dev/null || true
+        if deb-systemd-helper --quiet was-enabled "$helper"; then
+            deb-systemd-helper enable "$helper" >/dev/null || true
+        else
+            deb-systemd-helper update-state "$helper" >/dev/null || true
+        fi
+    done
     # The optional read API stays disabled until a reader is authorized.
     deb-systemd-helper update-state "$api" >/dev/null || true
 
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
+        deb-systemd-invoke start fastacme-collector-update.path >/dev/null || true
         if [ -n "$2" ]; then
             deb-systemd-invoke restart "$unit" "$api" >/dev/null || true
         else
@@ -57,6 +69,7 @@ if [ "$1" = configure ]; then
         echo "  Fingerprint:   sudo fastacme-collector status"
         echo "  Pair a host:   sudo fastacme-collector key"
         echo "The collector checks github.com for new releases once a day."
+        echo "  Install one:   sudo fastacme-collector update"
         echo "  Turn off:      sudo fastacme-collector update-check off"
     fi
 fi

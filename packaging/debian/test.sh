@@ -72,9 +72,16 @@ check "service enabled" systemctl is-enabled --quiet "$unit"
 check "service running" eventually systemctl is-active --quiet "$unit"
 check "service account" test "$(systemctl show -p User --value "$unit")" = fastacme-collector
 check "read API not enabled" sh -c '! systemctl is-enabled --quiet fastacme-collector-api.service'
+check "update requests watched" systemctl is-active --quiet fastacme-collector-update.path
+check "recovery enabled" systemctl is-enabled --quiet fastacme-collector-update-recovery.service
+check "update service not running" sh -c '! systemctl is-active --quiet fastacme-collector-update.service'
+# The program of the recovery service exists only after the first update, so it cannot be verified here.
+check "valid units" systemd-analyze verify fastacme-collector.service fastacme-collector-update.service \
+    fastacme-collector-update.path
 first=$(port)
 check "status command" test -n "$first"
 check "alerts command" fastacme-collector alerts status
+check "update command" sh -c 'fastacme-collector update --status | grep -q "No update was installed"'
 check "pairing key command" sh -c 'fastacme-collector key | grep -q "^fac1\."'
 check "dashboard answers" eventually dashboard
 check "service log" sh -c "journalctl -u $unit --no-pager | grep -q 'Reporting on UDP'"
@@ -115,6 +122,7 @@ fi
 
 echo "== Remove"
 check "apt remove" apt-get remove -y fastacme-collector
+check "update units stopped" sh -c '! systemctl is-active --quiet fastacme-collector-update.path'
 check "service stopped" sh -c "! systemctl is-active --quiet $unit"
 check "program files removed" test ! -e /opt/fastacme-collector/FastACME.Collector
 check "collector data kept" test -e "$data/state/identity.json"
@@ -122,6 +130,7 @@ check "collector data kept" test -e "$data/state/identity.json"
 echo "== Purge"
 check "apt purge" apt-get purge -y fastacme-collector
 check "collector data removed" test ! -e "$data"
+check "update data removed" test ! -e /var/lib/fastacme-collector-update
 check "fail2ban files removed" sh -c '! ls /etc/fail2ban/*/fastacme-collector.conf'
 check "fail2ban jail removed" sh -c '! fail2ban-client status fastacme-collector'
 

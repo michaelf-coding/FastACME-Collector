@@ -22,6 +22,7 @@ internal sealed class Tray
         Restart,
         PairingKey,
         Status,
+        Update,
         Prompt,
         Log,
         Documentation,
@@ -215,6 +216,7 @@ internal sealed class Tray
             AppendMenuW(menu, MfSeparator, 0, null);
             Add(menu, Command.PairingKey, "Create pairing key...", installed);
             Add(menu, Command.Status, "Show status and certificate fingerprint...", installed);
+            Add(menu, Command.Update, "Check for updates...", installed);
             Add(menu, Command.Prompt, "Open command prompt...", installed);
             Add(menu, Command.Log, "View log...", installed);
             AppendMenuW(menu, MfSeparator, 0, null);
@@ -251,6 +253,7 @@ internal sealed class Tray
             case Command.Restart: Actions.Control("restart"); break;
             case Command.PairingKey: Actions.RunCommand(service, "key"); break;
             case Command.Status: Actions.RunCommand(service, "status"); break;
+            case Command.Update: Actions.RunCommand(service, "update"); break;
             case Command.Prompt: Actions.Prompt(service); break;
             case Command.Log: Actions.ViewLog(service); break;
             case Command.Documentation: Actions.OpenDocumentation(); break;

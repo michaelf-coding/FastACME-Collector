@@ -63,7 +63,7 @@ internal sealed class UpdateChecker(CollectorStore store, TimeProvider time, Act
                 string name = product == UpdateManifest.Collector ? "FastACME Collector" : "FastACME";
                 try
                 {
-                    found.Add(await (fetch ?? FetchAsync)(product, cancellationToken));
+                    found.Add(await (fetch ?? FetchLatestAsync)(product, cancellationToken));
                 }
                 catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.NotFound)
                 {
@@ -123,9 +123,13 @@ internal sealed class UpdateChecker(CollectorStore store, TimeProvider time, Act
         return client;
     }
 
-    private static async Task<UpdateManifest> FetchAsync(string product, CancellationToken cancellationToken)
+    private static Task<UpdateManifest> FetchLatestAsync(string product, CancellationToken cancellationToken) =>
+        FetchAsync(product, null, cancellationToken);
+
+    // Downloads and verifies the manifest of one release, or of the latest one.
+    internal static async Task<UpdateManifest> FetchAsync(string product, Version? version, CancellationToken cancellationToken)
     {
-        string address = $"{UpdateManifest.Releases(product)}/latest/download/";
+        string address = $"{UpdateManifest.Releases(product)}/" + (version == null ? "latest/download/" : $"download/v{version}/");
         byte[] manifest = await Client.GetByteArrayAsync(address + UpdateManifest.FileName, cancellationToken);
         byte[] signature = await Client.GetByteArrayAsync(address + UpdateManifest.SignatureName, cancellationToken);
         return UpdateManifest.Verify(manifest, signature, product);

@@ -1,9 +1,12 @@
 #!/bin/sh
 set -e
 
-units="fastacme-collector.service fastacme-collector-api.service"
+units="fastacme-collector.service fastacme-collector-api.service fastacme-collector-update.path
+    fastacme-collector-update-recovery.service"
 
 if [ "$1" = remove ]; then
+    # Holds only downloaded packages and a copy of the program.
+    rm -rf /var/lib/fastacme-collector-update
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
     fi

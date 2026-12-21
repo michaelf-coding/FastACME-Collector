@@ -46,8 +46,12 @@ if [ -f "$application/createdump" ]; then
     chmod 0755 "$application/createdump"
 fi
 
-install -m 0644 "$repository/deploy/fastacme-collector.service" \
-    "$repository/deploy/fastacme-collector-api.service" "$root/usr/lib/systemd/system/"
+install -m 0644 "$repository"/deploy/fastacme-collector.service "$repository"/deploy/fastacme-collector-api.service \
+    "$repository"/deploy/fastacme-collector-update.path "$repository"/deploy/fastacme-collector-update.service \
+    "$repository"/deploy/fastacme-collector-update-recovery.service "$root/usr/lib/systemd/system/"
+# Tells the program that it can be updated with this kind of package.
+echo deb > "$application/install-kind"
+chmod 0644 "$application/install-kind"
 install -m 0644 "$repository/deploy/90-fastacme-collector.conf" "$documentation/examples/"
 for kind in filter.d jail.d; do
     install -d -m 0755 "$root/etc/fail2ban/$kind"

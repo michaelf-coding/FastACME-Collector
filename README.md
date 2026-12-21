@@ -156,9 +156,11 @@ Collector can email you when a certificate is due for renewal or has expired, a 
 
 Administrators can also manage them in the dashboard under **Settings**, **Email alerts**, and every dashboard user can choose alerts for themselves in **My profile**. See [email alerts](docs/alerts.md) for the list of alerts, recipient choices, delivery and the relay settings.
 
-## Update check
+## Updates
 
-Once a day, Collector checks GitHub for newer releases of Collector and FastACME. The dashboard shows when the collector or one of its hosts runs an older version, and [email alerts](#email-alerts) can include it. The check is on by default, installs nothing and sends no information about your hosts. Run `update-check off` to turn it off. See [update check](docs/deployment.md#update-check).
+Once a day, Collector checks GitHub for newer releases of Collector and FastACME. The dashboard shows when the collector or one of its hosts runs an older version, and [email alerts](#email-alerts) can include it. The check is on by default and sends no information about your hosts. Run `update-check off` to turn it off. See [update check](docs/deployment.md#update-check).
+
+A collector from the Windows installer or the Debian package installs a new release with one click on the Settings page, or with the `update` command. Every download is verified against the [signed manifest](docs/update-manifest.md) of the release, and the previous version is restored when the new one does not start. See [install an update](docs/deployment.md#install-an-update).
 
 ## Dashboard access and TLS
 
@@ -236,7 +238,7 @@ dotnet run --project tests/FastACME.Collector.Tests -c Release
 
 The tests use temporary state, generated keys and loopback sockets. Each section reports its result and the run continues after a failed check. Add `-- --filter TEXT` to run the sections whose name contains `TEXT`, or `-- --fuzz N` to change the number of fuzzing iterations from 2,000. The [global.json](global.json) file selects a .NET 10 SDK. To publish a self-contained build, see [deployment](docs/deployment.md).
 
-The scripts in [packaging](packaging) build the [Debian package](packaging/debian/build.sh) from a published `linux-x64` directory and the [Windows installer](packaging/windows/build.ps1) from a published `win-x64` directory. The installer requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) on Windows. The test script beside each build script installs, upgrades and removes the result on a disposable machine.
+The scripts in [packaging](packaging) build the [Debian package](packaging/debian/build.sh) from a published `linux-x64` directory and the [Windows installer](packaging/windows/build.ps1) from a published `win-x64` directory. The installer requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) on Windows. The test script beside each build script installs, upgrades and removes the result on a disposable machine. [test_update.py](packaging/test_update.py) checks how an installed collector updates itself.
 
 The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the version in [Directory.Build.props](src/Directory.Build.props). It installs and removes both packages before the publishing job, which uses the `release` environment and waits for any required approvals. It leaves a stable release as a draft until its [update manifest](docs/update-manifest.md#publish-a-release) is signed.
 

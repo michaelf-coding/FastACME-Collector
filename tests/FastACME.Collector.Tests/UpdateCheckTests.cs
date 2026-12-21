@@ -193,11 +193,12 @@ internal static class UpdateCheckTests
         Check(await Post("on", token) is { Location: "/settings?done=updates-on" } && store.Updates().Enabled, "turned on");
     }
 
-    private static UpdateManifest Manifest(string product, string version, bool security = false) => new()
+    internal static UpdateManifest Manifest(string product, string version, bool security = false,
+        IReadOnlyList<UpdateFile>? files = null, bool oneClick = true, bool rollbackSafe = true, string from = "1.0.0") => new()
     {
         Product = product, Version = Version.Parse(version), Published = DateTimeOffset.UnixEpoch, Notes = "", Security = security,
-        OneClick = true, RollbackSafe = true, MinUpdateFrom = new(1, 0, 0), Requires = new Dictionary<string, Version>(),
-        Files = [], Sha256 = ""
+        OneClick = oneClick, RollbackSafe = rollbackSafe, MinUpdateFrom = Version.Parse(from), Requires = new Dictionary<string, Version>(),
+        Files = files ?? [], Sha256 = ""
     };
 
     private static string Report(CollectorStore store, TestClock clock, string version)

@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
 
+# Requests for updates end with the package. An upgrade can run inside the update service, so it is left alone.
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+    deb-systemd-invoke stop fastacme-collector-update.path >/dev/null || true
+fi
 # The collector stops before its files are replaced or removed. The package scripts start it again after an upgrade.
 if [ -d /run/systemd/system ] && { [ "$1" = remove ] || [ "$1" = upgrade ] || [ "$1" = deconfigure ]; }; then
     deb-systemd-invoke stop fastacme-collector-api.service fastacme-collector.service >/dev/null || true

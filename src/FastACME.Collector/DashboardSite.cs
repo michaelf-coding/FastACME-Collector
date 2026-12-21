@@ -17,7 +17,8 @@ namespace FastACME.Collector;
 // on, they can also pair, label and revoke hosts and queue or cancel renewals.
 internal sealed partial class DashboardSite(Options options, CollectorStore store, Func<X509Certificate2> certificate,
     Action<string, string?>? log = null, TimeProvider? clock = null, Action<string, string>? signIns = null,
-    Alerts.IMailTransport? mail = null, UpdateChecker? updates = null)
+    Alerts.IMailTransport? mail = null, UpdateChecker? updates = null,
+    UpdateRequests? install = null)
 {
     // The signed-in user of a request.
     private sealed record Visitor(Account Account, Session Session)
@@ -28,7 +29,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
 
     private enum Route
     {
-        Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel, Updates,
+        Certificates, Hosts, Host, Settings, Renew, Revoke, Pair, Label, Cancel, Updates, Update,
         SignIn, Code, Recovery, PasskeyOptions, PasskeySignIn, SignOut, Confirm, ConfirmPasskeyOptions, ConfirmPasskey,
         Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
         // The profile and user pages, handled by People.
@@ -73,6 +74,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/confirm/passkey"] = new(Route.ConfirmPasskey, Audience.Everyone, Get: false, Post: true),
         ["/settings"] = new(Route.Settings, Audience.Everyone),
         ["/settings/updates"] = new(Route.Updates, Audience.Administrators, Get: false, Post: true),
+        ["/settings/update"] = new(Route.Update, Audience.Administrators, Get: true, Post: true),
         ["/settings/users"] = new(Route.Users, Audience.Administrators),
         ["/settings/users/add"] = new(Route.AddUser, Audience.Administrators, Post: true),
         ["/settings/users/change"] = new(Route.ChangeUser, Audience.Administrators, Post: true),
@@ -262,7 +264,11 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         if (visitor.Administrator && CertificateNotice() is { } expiring)
             notices.Add(new(expiring));
         if (view.Updates?.For(UpdateManifest.Collector, updates!.Installed) is { } newer)
-            notices.Add(Dashboard.UpdateNotice(newer));
+            notices.Add(Dashboard.UpdateNotice(newer) with
+            {
+                Action = visitor.Administrator && install?.Available == true && page.Route != Route.Update
+                    ? ("/settings/update", "Install") : null
+            });
         view = view with { Notices = notices };
 
         var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status),
@@ -278,6 +284,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             case Route.Certificates or Route.Hosts or Route.Host or Route.Settings or Route.Renew or Route.Profile
                 or Route.Users or Route.EndSessions or Route.ConfirmEmail or Route.EmailCode or Route.MyAlerts:
             case Route.Updates when form!.GetValueOrDefault("action") == "check":
+            case Route.Update when form == null:
                 break;
             default:
                 if (!sessions.RecentlyConfirmed(visitor.Session))
@@ -342,6 +349,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 return Write(context, DashboardPages.Settings(view, Settings(context.Request)));
             case Route.Pair:
                 return Write(context, DashboardPages.Pair(view));
+            case Route.Update:
+                var update = UpdatePage();
+                return Write(context, DashboardPages.Update(view, update), script: update.Progress.Active);
         }
 
         if (Host(query["client"]) is not { } host)
@@ -383,6 +393,11 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return;
         }
 
+        if (route == Route.Update)
+        {
+            await Update(context, view, form, by);
+            return;
+        }
         if (route == Route.Updates)
         {
             await Updates(context, view, form.GetValueOrDefault("action"), by);
@@ -466,6 +481,25 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             await Write(context, DashboardPages.Settings(view with { Notices =
                 [.. view.Notices, .. problems.Select(problem => new Notice(problem, "failed"))] }, Settings(context.Request)));
     }
+
+    // Asks the update service to install the release that the page showed.
+    private async Task Update(HttpContext context, PageView view, Dictionary<string, string> form, string by)
+    {
+        var update = UpdatePage();
+        if (update.Available is not { } available || form.GetValueOrDefault("version") != available.Version.ToString() ||
+            update.Progress.Active)
+        {
+            Redirect(context, "/settings/update");
+            return;
+        }
+        log?.Invoke($"Dashboard: update to {available.Version} requested {by}.", null);
+        install!.Request(available.Version.ToString());
+        Redirect(context, "/settings/update");
+    }
+
+    private UpdateView UpdatePage() => new(updates?.Installed ?? UpdateState.InstalledCollector,
+        install?.Available == true ? store.Updates().For(UpdateManifest.Collector, updates?.Installed) : null,
+        install?.Progress() ?? new(null, UpdateStage.None));
 
     private async Task Renew(HttpContext context, PageView view, HostView host, Dictionary<string, string> form,
         string back, string by)
@@ -672,7 +706,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
             hosts.Sum(OpenRequests), updates?.Installed ?? UpdateState.InstalledCollector, store.Origin,
-            Accounts.List().Count, AlertSummary(), releases, store.OutdatedHosts(releases).Count);
+            Accounts.List().Count, AlertSummary(), releases, store.OutdatedHosts(releases).Count,
+            install?.Available == true, install?.Progress() ?? new(null, UpdateStage.None));
     }
 
     private static Task Write(HttpContext context, string html, int status = StatusCodes.Status200OK, bool script = false)

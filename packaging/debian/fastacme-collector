@@ -18,4 +18,10 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "Run this command as root, for example: sudo fastacme-collector $1" >&2
     exit 1
 fi
+# Only root can go back to an older version.
+if [ "$1" = update ]; then
+    for argument in "$@"; do
+        [ "$argument" != --rollback ] || exec "$collector" "$@"
+    done
+fi
 exec runuser -u "$account" -- "$collector" "$@"
