@@ -2,6 +2,11 @@
 
 In [password mode](certificates.md#dashboard-access-mode) people sign in to the dashboard on a page of its own, which works with browser and password manager autofill. Every account needs a second step: a passkey or an authenticator app.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/sign-in-dark.png">
+  <img alt="The sign-in page with fields for the username and password, a Sign in button and a Sign in with a passkey button." src="screenshots/sign-in.png">
+</picture>
+
 Accounts are not part of Collector 1.3.0, which has a single password and HTTP Basic authentication. Use a later release or [build from source](deployment.md#build-from-source). [Coming from Collector 1.3.0](#coming-from-collector-130) describes the change.
 
 ## Set up the first administrator
@@ -21,7 +26,20 @@ Open the dashboard and sign in as `collector` with the setup password. The first
 2. **Second step.** Create a passkey, which is recommended, or scan the QR code with an authenticator app and enter its 6-digit code.
 3. **Recovery codes.** Save the ten codes. Each one replaces the second step once, for example after you lose your phone.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/sign-in-second-step-dark.png">
+  <img alt="The second step of the first sign-in, which offers a passkey, marked as recommended, or an authenticator app." src="screenshots/sign-in-second-step.png">
+</picture>
+
+<img alt="The authenticator app setup with a QR code, the key to enter by hand and a field for the 6-digit code." src="screenshots/sign-in-authenticator-app.png">
+
+<img alt="The recovery codes page with ten codes, the Copy, Download and Print buttons and a checkbox to confirm that the codes are saved." src="screenshots/sign-in-recovery-codes.png">
+
 If the setup is interrupted, the next sign-in continues with the missing step.
+
+Once the setup is complete, an account without a passkey signs in with the password and a code from the app. The pages also fit a phone:
+
+<img alt="The sign-in page on a phone." src="screenshots/sign-in-mobile.png" width="320"> <img alt="The two-step sign-in page on a phone, with a field for the 6-digit code and a link to use a recovery code." src="screenshots/sign-in-code-mobile.png" width="320">
 
 ## Passkeys
 
@@ -46,7 +64,14 @@ The TLS certificate must cover that name. [Import one from a certificate authori
 | Administrator | Everything, including users, settings and [dashboard actions](dashboard-actions.md) |
 | Viewer | Certificates, hosts and their own profile, including their own email alerts. No other changes |
 
-Administrators manage users under **Settings**, **Users**, or on the command line:
+Administrators manage users under **Settings**, **Users**, or on the command line.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/users-dark.png">
+  <img alt="The Users page with an administrator and two viewers, their second steps and last sign-ins. One user has not completed the first sign-in." src="screenshots/users.png">
+</picture>
+
+The command line offers the same tasks, except for changing a role:
 
 ```sh
 ./FastACME.Collector dashboard-user add dana --role viewer --email dana@example.net
@@ -61,7 +86,7 @@ Administrators manage users under **Settings**, **Users**, or on the command lin
 - `add` and `reset` print a setup password as the only line of standard output. Pass it on over a private channel. The person completes the same first sign-in as above.
 - `reset` removes the password, passkeys, authenticator app and recovery codes and signs the person out.
 - `sign-out --all` ends every session.
-- A role can be changed only in the dashboard. A change of the role signs the person out.
+- A change of the role signs the person out.
 - One enabled administrator always remains. Administrators cannot change their own role or remove their own account in the dashboard.
 
 Changes on the command line apply to the next request.
@@ -69,6 +94,11 @@ Changes on the command line apply to the next request.
 ## Your profile
 
 **Settings**, **My profile** shows your account and lets you change the email address and password, [choose the alerts](alerts.md#alerts-for-dashboard-users) that you receive by email, add, rename or remove passkeys, replace the authenticator app and create new recovery codes. It also lists the browsers that are signed in and the recent sign-ins and security changes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/profile-dark.png">
+  <img alt="The profile page with cards for the account, alerts, sessions, two-step sign-in and recent activity." src="screenshots/profile.png">
+</picture>
 
 - A sign-in lasts at most 12 hours and ends after 60 minutes without activity. A page that only refreshes itself does not count as activity. Restarting `serve` ends every sign-in.
 - Security changes, user administration and [dashboard actions](dashboard-actions.md) other than renewals ask for the password or a passkey again when the last confirmation is older than 15 minutes.
