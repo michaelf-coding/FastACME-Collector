@@ -12,6 +12,8 @@ internal sealed class Tray
     private const int IconMessage = WmApp + 1;
     private const int IconId = 1;
     private const nuint RefreshTimer = 1;
+    private const nuint SetupLink = 1;
+    private const int MaxLinkBytes = 4096;
 
     private enum Command
     {
@@ -20,6 +22,8 @@ internal sealed class Tray
         Start,
         Stop,
         Restart,
+        SetUp,
+        AllowRenewals,
         PairingKey,
         Status,
         Update,
@@ -80,6 +84,24 @@ internal sealed class Tray
         return FindWindowW(WindowClassName, null) == 0 ? 0 : 1;
     }
 
+    // Passes the link of the setup command to the running instance, which opens it.
+    public static void Send(string link)
+    {
+        nint existing = FindWindowW(WindowClassName, null);
+        if (existing == 0)
+            throw new InvalidOperationException("The tray icon is not running. Start it from the Start menu and try again.");
+        nint text = Marshal.StringToHGlobalUni(link);
+        try
+        {
+            var data = new CopyData { Kind = SetupLink, Size = link.Length * sizeof(char), Content = text };
+            SendMessageW(existing, WmCopyData, 0, ref data);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(text);
+        }
+    }
+
     private void Create()
     {
         nint instance = GetModuleHandleW(null);
@@ -116,6 +138,11 @@ internal sealed class Tray
                 case WmTimer when wParam == RefreshTimer:
                     Refresh();
                     return 0;
+                case WmCopyData:
+                    var data = Marshal.PtrToStructure<CopyData>(lParam);
+                    if (data is { Kind: SetupLink, Size: > 0 and <= MaxLinkBytes })
+                        Actions.OpenSetupLink(Marshal.PtrToStringUni(data.Content, data.Size / sizeof(char)));
+                    return 1;
                 case WmClose:
                     DestroyWindow(handle);
                     return 0;
@@ -214,6 +241,8 @@ internal sealed class Tray
                 Add(menu, Command.Start, "Start service", installed);
             }
             AppendMenuW(menu, MfSeparator, 0, null);
+            Add(menu, Command.SetUp, "Set up sign-in...", service.State == ServiceState.Running);
+            Add(menu, Command.AllowRenewals, "Allow renewals from the browser...", installed);
             Add(menu, Command.PairingKey, "Create pairing key...", installed);
             Add(menu, Command.Status, "Show status and certificate fingerprint...", installed);
             Add(menu, Command.Update, "Check for updates...", installed);
@@ -251,6 +280,8 @@ internal sealed class Tray
             case Command.Start: Actions.Control("start"); break;
             case Command.Stop: Actions.Control("stop"); break;
             case Command.Restart: Actions.Control("restart"); break;
+            case Command.SetUp: Actions.SetUp(); break;
+            case Command.AllowRenewals: Actions.AllowRenewals(service); break;
             case Command.PairingKey: Actions.RunCommand(service, "key"); break;
             case Command.Status: Actions.RunCommand(service, "status"); break;
             case Command.Update: Actions.RunCommand(service, "update"); break;

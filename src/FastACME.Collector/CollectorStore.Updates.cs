@@ -3,8 +3,9 @@ using FastACME.Updates;
 
 namespace FastACME.Collector;
 
-// Written when serve is ready to receive reports. The update service uses it to see that a new version works.
-internal sealed record RunningCollector(string Version, DateTimeOffset StartedAt);
+// Written when serve is ready to receive reports. The update service uses it to see that a new version works,
+// and the setup command to find the dashboard.
+internal sealed record RunningCollector(string Version, DateTimeOffset StartedAt, string? Dashboard = null);
 
 internal sealed partial class CollectorStore
 {
@@ -37,17 +38,23 @@ internal sealed partial class CollectorStore
     }
 
     // The collector also runs when this file cannot be written.
-    public void ReportRunning(string version)
+    public void ReportRunning(string version, string? dashboard = null)
     {
         try
         {
-            files.Write(RunningFile, UpdateFiles.Serialize(new RunningCollector(version, time.GetUtcNow())));
+            files.Write(RunningFile, UpdateFiles.Serialize(new RunningCollector(version, time.GetUtcNow(), dashboard)));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Log?.Invoke($"The running version could not be saved ({e.GetType().Name}).", null);
         }
     }
+
+    private const string DefaultDashboardAddress = "https://127.0.0.1:9443";
+
+    // The dashboard address of the latest serve process, without a path.
+    private string? DashboardAddress() =>
+        UpdateFiles.Read<RunningCollector>(Path.Combine(files.FolderPath, RunningFile))?.Dashboard;
 
     // The update service runs with more rights than the collector. It accepts only the version of the latest
     // signed release from this file.

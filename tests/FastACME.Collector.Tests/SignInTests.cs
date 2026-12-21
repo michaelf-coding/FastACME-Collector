@@ -14,6 +14,7 @@ internal static class SignInTests
     public static async Task Run(string data)
     {
         await Flow(Path.Combine(data, "flow"));
+        await SetupLink(Path.Combine(data, "link"));
         await Pauses(Path.Combine(data, "pauses"));
         await Passkeys(Path.Combine(data, "passkeys"));
     }
@@ -54,6 +55,57 @@ internal static class SignInTests
         }
 
         public ValueTask DisposeAsync() => App.DisposeAsync();
+    }
+
+    // A new collector shows the table and a hint. The link of the setup command creates the administrator.
+    private static async Task SetupLink(string directory)
+    {
+        var clock = new TestClock();
+        var log = new List<string>();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0);
+        await using var app = CollectorServer.Create(new("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false),
+            store, store.LoadCertificate(), clock: clock, signIns: (line, _) => log.Add(line));
+        await app.StartAsync();
+        using var admin = new DashboardBrowser(app);
+        var page = await admin.Get("/");
+        Check(page.Status == HttpStatusCode.OK && page.Body.Contains("Sign-in is not set up") && page.Body.Contains("run the setup command") &&
+            (await admin.Get("/setup/start?key=x")).Status == HttpStatusCode.NotFound, "hint before the setup");
+
+        // Another process changes the mode. The link works at once.
+        string link = new Uri(new CollectorStore(directory, clock).SetUpDashboard().Address).PathAndQuery;
+        string key = link.Split('=')[1];
+        page = await admin.Get(link);
+        Check(page.Status == HttpStatusCode.OK && page.Body.Contains("Create your administrator account") &&
+            page.Body.Contains("action=\"/setup/start\"") && DashboardBrowser.Field(page.Body, "key") == key &&
+            page.Response.Headers.CacheControl?.NoStore == true && admin.Cookie("__Host-collector-session") == null &&
+            (await admin.Get(link)).Status == HttpStatusCode.OK, "opening the link changes nothing");
+        Check((await admin.Get("/")).Location == "/login" && (await admin.Get("/setup/start")).Status == HttpStatusCode.Gone &&
+            (await admin.Get("/setup/start?key=x")).Body.Contains("no longer works"), "pages without the link");
+        async Task<Answer> Create(DashboardBrowser browser, string password, string? repeat = null) => await browser.Submit(link, "/setup/start",
+            ("key", key), ("new-password", password), ("repeat-password", repeat ?? password));
+        var fields = new Dictionary<string, string> { ["csrf"] = "x", ["key"] = key, ["new-password"] = DashboardBrowser.Password, ["repeat-password"] = DashboardBrowser.Password };
+        Check((await admin.Post("/setup/start", fields)).Status == HttpStatusCode.Forbidden &&
+            (await admin.Post("/setup/start", fields, from: "https://evil.example")).Status == HttpStatusCode.Forbidden, "setup form of another site");
+        page = await Create(admin, "short");
+        Check(page.Status == HttpStatusCode.BadRequest && page.Body.Contains("Use at least 12 characters.") &&
+            DashboardBrowser.Field(page.Body, "key") == key && admin.Cookie("__Host-collector-session") == null, "refused password keeps the link");
+
+        using var late = new DashboardBrowser(app);
+        string token = DashboardBrowser.Field((await late.Get(link)).Body, "csrf");
+        page = await Create(admin, DashboardBrowser.Password);
+        Check(page is { Status: HttpStatusCode.SeeOther, Location: "/setup" } && (await admin.Get("/setup")).Location == "/setup/second-step" &&
+            log.SequenceEqual(["auth: change client=127.0.0.1 user=collector event=password-changed",
+                "auth: success client=127.0.0.1 method=setup-link user=collector"]), "password from the setup link");
+        fields["csrf"] = token;
+        Check((await late.Post("/setup/start", fields)).Status == HttpStatusCode.Gone && (await late.Get(link)).Status == HttpStatusCode.Gone,
+            "the link works once");
+        byte[] secret = DashboardBrowser.Secret((await admin.Get("/setup/app")).Body);
+        await admin.Submit("/setup/app", "/setup/app", ("code", OneTimeCode.Generate(secret, clock.UtcNow)));
+        Check((await admin.Submit("/setup/recovery", "/setup/recovery", ("saved", "yes"))).Location == "/?done=welcome" &&
+            (await admin.Get("/pair")).Status == HttpStatusCode.OK && (await admin.Get("/settings/users")).Status == HttpStatusCode.OK,
+            "setup ends with an administrator who can pair hosts and manage users");
+        Check((await late.Get(link)).Body.Contains("already set up") && !log.Any(line => line.Contains(key)), "link after the setup");
     }
 
     private static async Task Flow(string directory)

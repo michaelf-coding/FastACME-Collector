@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using static FastACME.Collector.Tray.Native;
 
@@ -22,6 +23,46 @@ internal static class Actions
     // Runs this program again with administrator rights to start, stop or restart the service.
     public static void Control(string action) =>
         Elevate(Environment.ProcessPath!, $"--control {action}", visible: false);
+
+    // Runs this program again with administrator rights to turn on the dashboard sign-in. That process
+    // sends the link back, so that the browser does not run with administrator rights.
+    public static void SetUp() => Elevate(Environment.ProcessPath!, "--setup", visible: false);
+
+    // Runs the setup command and returns the address that it prints. Requires an elevated process.
+    public static string CreateSetupLink(ServiceSnapshot service)
+    {
+        if (service.State != ServiceState.Running)
+            throw new InvalidOperationException("Start the collector service first.");
+        var info = new ProcessStartInfo(Collector)
+        {
+            CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
+        };
+        foreach (string argument in new[] { "setup", "--data", service.DataDirectory })
+            info.ArgumentList.Add(argument);
+        using var process = Process.Start(info)!;
+        var error = process.StandardError.ReadToEndAsync();
+        string output = process.StandardOutput.ReadToEnd().Trim();
+        process.WaitForExit();
+        return process.ExitCode == 0 ? output : throw new InvalidOperationException(error.Result.Trim());
+    }
+
+    // Opens an address from the setup command. Any program in the session can send one, so only a
+    // dashboard page is accepted.
+    public static void OpenSetupLink(string address)
+    {
+        if (Uri.TryCreate(address, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps &&
+            link.AbsolutePath is "/" or "/setup/start")
+            Open(link.AbsoluteUri);
+    }
+
+    // Creates the management key, or asks for the passphrase of the existing one, and lets the service use it.
+    public static void AllowRenewals(ServiceSnapshot service)
+    {
+        string data = service.DataDirectory;
+        if (Quotable(data))
+            Elevate(SystemProgram("cmd.exe"), $"/k \"\"{Collector}\" manage-key --data \"{data}\" && " +
+                $"\"{Collector}\" service-access --management on --data \"{data}\"\"");
+    }
 
     // Runs one collector command in a console window that stays open to show the result.
     public static void RunCommand(ServiceSnapshot service, string command)

@@ -13,11 +13,13 @@ internal static class Dashboard
     public static string Render(IReadOnlyList<DashboardRow> rows) => Render(rows, DateTimeOffset.UtcNow);
 
     internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice = null,
-        int staleHours = DefaultStaleHours, UpdateState? updates = null, AvailableUpdate? collector = null)
+        int staleHours = DefaultStaleHours, UpdateState? updates = null, AvailableUpdate? collector = null, string? hint = null)
     {
         now = now.ToUniversalTime();
         var staleAfter = TimeSpan.FromHours(staleHours);
         var above = new StringBuilder();
+        if (hint != null)
+            AppendNotice(above, new(hint, "info"));
         if (collector != null)
             AppendNotice(above, UpdateNotice(collector));
         foreach (var text in Notices(rows, now, notice, staleAfter))

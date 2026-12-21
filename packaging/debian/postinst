@@ -17,6 +17,11 @@ if [ "$1" = configure ]; then
     # Packages and results of the update service. The collector can read them and only root can change them.
     install -d -m 0755 -o root -g root "$updates"
 
+    version=$(dpkg-query -W -f='${Version}' fastacme-collector)
+    if [ -n "$2" ] && [ "$2" != "$version" ]; then
+        echo "Detected FastACME Collector v$2, updating to v$version."
+    fi
+
     created=no
     if [ ! -e "$data/state/identity.json" ]; then
         runuser -u "$account" -- "$collector" init --data "$data" >/dev/null
@@ -64,6 +69,7 @@ if [ "$1" = configure ]; then
     if [ "$created" = yes ]; then
         port=$(runuser -u "$account" -- "$collector" status --data "$data" | sed -n 's/^UDP port: //p')
         echo "FastACME Collector is installed."
+        echo "  Set up:        sudo fastacme-collector setup"
         echo "  Dashboard:     https://127.0.0.1:9443/"
         echo "  Reports:       UDP port $port"
         echo "  Fingerprint:   sudo fastacme-collector status"
@@ -71,5 +77,12 @@ if [ "$1" = configure ]; then
         echo "The collector checks github.com for new releases once a day."
         echo "  Install one:   sudo fastacme-collector update"
         echo "  Turn off:      sudo fastacme-collector update-check off"
+    else
+        # Exit code 3 means that no administrator exists.
+        setup=0
+        runuser -u "$account" -- "$collector" setup --check --data "$data" >/dev/null 2>&1 || setup=$?
+        if [ "$setup" -eq 3 ]; then
+            echo "The dashboard has no administrator yet. Create one with: sudo fastacme-collector setup"
+        fi
     fi
 fi

@@ -453,7 +453,9 @@ static void CheckRevocation(string directory)
 
 static async Task CheckProcesses(string directory)
 {
-    async Task<string> Execute(params string[] args)
+    async Task<string> Execute(params string[] args) => await Exit(0, args);
+
+    async Task<string> Exit(int code, params string[] args)
     {
         var info = new ProcessStartInfo("dotnet")
         {
@@ -467,7 +469,7 @@ static async Task CheckProcesses(string directory)
         using var process = Process.Start(info)!;
         var output = process.StandardOutput.ReadToEndAsync();
         await process.WaitForExitAsync();
-        Check(process.ExitCode == 0, "child CLI " + args[0]);
+        Check(process.ExitCode == code, "child CLI " + args[0]);
         return (await output).Trim();
     }
 
@@ -477,6 +479,12 @@ static async Task CheckProcesses(string directory)
     using var certificate = store.LoadCertificate();
     Check((await Execute("server-cert")).ReplaceLineEndings() == certificate.ExportCertificatePem().ReplaceLineEndings(),
         "public PEM export");
+    await Exit(3, "setup", "--check");
+    string link = await Execute("setup");
+    const string Start = "https://127.0.0.1:9443/setup/start?key=";
+    Check(link.StartsWith(Start) && store.Accounts.FindBySetupLink(link[Start.Length..])?.Name == "collector",
+        "setup link alone on standard output");
+    await Exit(3, "setup", "--check");
     string setup = await Execute("dashboard-key");
     Check(store.Accounts.IsSetupPassword(store.Accounts.Find("collector")!, setup), "setup password alone on standard output");
     setup = await Execute("dashboard-user", "add", "alice", "--email", "alice@example.com");

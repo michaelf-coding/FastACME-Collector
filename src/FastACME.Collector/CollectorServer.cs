@@ -109,7 +109,7 @@ internal static class CollectorServer
     {
         bool password = options.RemoteDashboard || store.DashboardAuth() == "password";
         if (password && !store.Accounts.HasAdministrator())
-            throw new CollectorException("Run dashboard-key to create the first administrator before requiring a sign-in.");
+            throw new CollectorException("Run setup to create the first administrator before requiring a sign-in.");
         if (!password && !IPAddress.IsLoopback(options.WebListen))
             throw new CollectorException(
                 "Non-loopback --web-listen requires password mode. Run dashboard-auth password or add --remote-dashboard.");

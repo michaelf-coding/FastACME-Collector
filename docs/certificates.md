@@ -12,12 +12,12 @@ These commands do not affect reporters. The reporting key and all pairings stay 
 | `password` | Everyone [signs in](sign-in.md) with an account and a second step, including on loopback. |
 
 ```sh
-./FastACME.Collector dashboard-key
+./FastACME.Collector setup
 ./FastACME.Collector dashboard-auth password
 ./FastACME.Collector dashboard-auth local
 ```
 
-`dashboard-key` creates or resets the administrator `collector` and prints a setup password for the first sign-in. `dashboard-auth password` is refused until an administrator exists. `status` shows the stored mode. See [sign in to the dashboard](sign-in.md) for users, passkeys and recovery.
+`setup` turns on password mode and prints a link that creates the [first administrator](sign-in.md#set-up-the-first-administrator). `dashboard-auth` changes the mode later. `dashboard-auth password` is refused until an administrator exists. `dashboard-key` resets the administrator `collector` and prints a setup password. `status` shows the stored mode. See [sign in to the dashboard](sign-in.md) for users, passkeys and recovery.
 
 The dashboard is read-only in both modes. In password mode, `dashboard-actions on` lets administrators make changes from the browser, and `dashboard-auth local` is then refused until `dashboard-actions off`. See [dashboard actions](dashboard-actions.md).
 

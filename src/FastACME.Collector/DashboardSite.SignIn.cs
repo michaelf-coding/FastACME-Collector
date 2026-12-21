@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using FastACME.Updates;
 
 namespace FastACME.Collector;
 
@@ -82,6 +83,8 @@ internal sealed partial class DashboardSite
     {
         if (route == Route.SignOut)
             return SignOut(context, visitor);
+        if (route == Route.SetupLink)
+            return OpenSetupLink(context, post);
         if (visitor?.Session.Stage == SessionStage.Full && !post)
         {
             Redirect(context, Next(context.Request.Query["next"]));
@@ -319,6 +322,39 @@ internal sealed partial class DashboardSite
         SetCookie(context, SessionCookie, sessions.Rotate(session));
         Succeeded(client, reason, account.Name);
         Redirect(context, session.Stage == SessionStage.Full ? session.Next ?? "/" : "/setup");
+    }
+
+    // The link of the setup command. It shows the first step of the setup and signs in when the password is saved.
+    private async Task OpenSetupLink(HttpContext context, bool post)
+    {
+        string token = SignInToken(context);
+        string key = context.Request.Query["key"].ToString();
+        Dictionary<string, string>? form = null;
+        if (post)
+        {
+            if ((form = await ReadForm(context, token, status => Refuse(context, View(null), status))) == null)
+                return;
+            key = form.GetValueOrDefault("key") ?? "";
+        }
+        if (Accounts.FindBySetupLink(key) is not { } account)
+        {
+            await Write(context, DashboardPages.SetupLinkEnded(Accounts.NeedsSetup(), PackageInstallation.Current?.Kind),
+                StatusCodes.Status410Gone);
+            return;
+        }
+        string client = Client(context);
+        var session = new Session(account, time.GetUtcNow(), client, Agent(context)) { Stage = SessionStage.Setup, Method = "setup link" };
+        string? error = form == null ? null : await NewPassword(context, new(account, session), form);
+        if (form != null && error == null)
+        {
+            SetCookie(context, SessionCookie, sessions.Start(session));
+            throttle.SignedIn(account.Name);
+            Succeeded(client, "setup-link", account.Name);
+            Redirect(context, "/setup");
+            return;
+        }
+        await Write(context, DashboardPages.NewPassword(token, account.Name, setup: true, error, key),
+            error == null ? 200 : StatusCodes.Status400BadRequest, script: true);
     }
 
     // The first sign-in: a password of its own, a second step, then recovery codes. The account itself

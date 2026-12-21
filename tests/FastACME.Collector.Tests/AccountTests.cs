@@ -19,6 +19,7 @@ internal static class AccountTests
         Arguments();
         Store(Path.Combine(data, "store"));
         Migration(Path.Combine(data, "migration"));
+        SetupLinks(Path.Combine(data, "links"));
     }
 
     private static void Codes()
@@ -258,6 +259,8 @@ internal static class AccountTests
             Options.Parse(["dashboard-user", "sign-out", "alice"]).Arguments.SequenceEqual(["alice"]) &&
             Options.Parse(["dashboard-origin", "https://collector.example.net"]).Arguments.Length == 1 &&
             Options.Parse(["dashboard-origin", "--clear"]).Clear &&
+            Options.Parse(["setup"]) is { Command: "setup", Check: false } && Options.Parse(["setup", "--check"]).Check &&
+            Options.Parse(["service-access", "--management", "on"]).Management == "on" && Options.Parse(["service-access"]).Management == null &&
             Options.Parse(["serve", "--trusted-proxy", "::ffff:192.0.2.1"]).TrustedProxy!.ToString() == "192.0.2.1", "arguments");
         foreach (string[] invalid in new string[][]
         {
@@ -267,7 +270,9 @@ internal static class AccountTests
             ["dashboard-user", "sign-out"], ["dashboard-user", "sign-out", "alice", "--all"], ["dashboard-user", "add", "alice", "--email"],
             ["dashboard-user", "add", "alice", "--ttl", "5"], ["dashboard-user", "add", "alice", "--force"],
             ["dashboard-origin"], ["dashboard-origin", "https://a.example", "--clear"], ["serve", "--role", "viewer"],
-            ["serve", "--trusted-proxy", "proxy"], ["status", "--trusted-proxy", "192.0.2.1"], ["dashboard-key", "alice"]
+            ["serve", "--trusted-proxy", "proxy"], ["status", "--trusted-proxy", "192.0.2.1"], ["dashboard-key", "alice"],
+            ["setup", "alice"], ["status", "--check"], ["service-access", "--management"], ["service-access", "--management", "maybe"],
+            ["status", "--management", "on"]
         })
             Reject(() => Options.Parse(invalid), "arguments " + string.Join(' ', invalid));
     }
@@ -278,7 +283,7 @@ internal static class AccountTests
         var store = new CollectorStore(directory, clock);
         store.Initialize(0);
         var accounts = store.Accounts;
-        Check(accounts.List().Count == 0 && !accounts.HasAdministrator() && accounts.Describe().Contains("dashboard-key"), "no accounts");
+        Check(accounts.List().Count == 0 && !accounts.HasAdministrator() && accounts.Describe().Contains("Run setup"), "no accounts");
 
         // Setup passwords.
         string password = accounts.ResetFirst();
@@ -414,6 +419,75 @@ internal static class AccountTests
         Check(!File.Exists(legacy), "earlier password file removed with the first change");
         upgraded.Upgrade(moveManagementKey: false);
         Check(!upgraded.Accounts.IsSetupPassword(upgraded.Accounts.Find("collector")!, password), "earlier password no longer works");
+    }
+
+    // The link of the setup command: who it is for, how long it works and what ends it.
+    private static void SetupLinks(string directory)
+    {
+        var clock = new TestClock();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0);
+        var accounts = store.Accounts;
+        Check(accounts.NeedsSetup() && store.ModeUndecided && accounts.FindBySetupLink("") == null, "setup needed");
+
+        string Key(string address) => address.Split("?key=")[1];
+        var (address, user) = store.SetUpDashboard();
+        string first = Key(address);
+        Check(user == "collector" && address == "https://127.0.0.1:9443/setup/start?key=" + first && first.Length == 43 &&
+            store is { PasswordMode: true, ActionsMode: true, ModeUndecided: false }, "setup turns on the sign-in and dashboard actions");
+        var account = accounts.FindBySetupLink(first);
+        Check(account is { Name: "collector", Administrator: true, Complete: false, Setup: null, Password: null } && accounts.NeedsSetup() &&
+            accounts.FindBySetupLink(first[..^1]) == null && accounts.FindBySetupLink(first + "A") == null, "setup link");
+        string file = Path.Combine(directory, "accounts", "setup-link.json");
+        Check(!File.ReadAllText(file).Contains(first) && accounts.List().Count == 1 && !accounts.Describe().Contains("invalid"),
+            "setup link is stored as a digest and is not an account");
+
+        // The address of the running dashboard, then the address for passkeys.
+        store.ReportRunning("1.5.0", "https://10.0.0.5:8443");
+        string second = Key(store.SetUpDashboard().Address);
+        Check(store.SetUpDashboard().Address.StartsWith("https://10.0.0.5:8443/setup/start?key=") &&
+            accounts.FindBySetupLink(first) == null && accounts.FindBySetupLink(second) == null, "a new link ends the earlier one");
+        store.SetDashboardOrigin("https://collector.example.net:9443");
+        address = store.SetUpDashboard().Address;
+        Check(address.StartsWith("https://collector.example.net:9443/setup/start?key=") && accounts.List().Single().Id == account!.Id,
+            "setup link at the dashboard address");
+
+        clock.UtcNow += TimeSpan.FromMinutes(15);
+        Check(accounts.FindBySetupLink(Key(address)) == null, "setup link expires");
+        string key = accounts.NewSetupLink().Key;
+        string password = accounts.ResetFirst();
+        Check(accounts.FindBySetupLink(key) == null, "a reset ends the setup link");
+        key = accounts.NewSetupLink().Key;
+        Check(accounts.FindBySetupLink(key) != null && accounts.IsSetupPassword(accounts.Find("collector")!, password),
+            "a setup link keeps the setup password");
+        File.WriteAllText(file, "{");
+        Check(accounts.FindBySetupLink(key) == null, "damaged setup link");
+
+        // With an administrator, the command only turns on the sign-in.
+        key = accounts.NewSetupLink().Key;
+        accounts.Change("collector", stored => stored with
+        {
+            Setup = null, Password = PasswordHash.Create("violet", clock.UtcNow, 1000),
+            Authenticator = new(OneTimeCode.NewSecret(), clock.UtcNow, 0), Recovery = new([], clock.UtcNow)
+        });
+        store.SetDashboardActions(false);
+        store.SetDashboardAuth("local");
+        Check(!accounts.NeedsSetup() && accounts.FindBySetupLink(key) == null, "a complete account ends the setup link");
+        Reject(() => accounts.NewSetupLink(), "setup link with an administrator");
+        Check(store.SetUpDashboard() == ("https://collector.example.net:9443/", null) &&
+            store is { PasswordMode: true, ActionsMode: false }, "setup with an administrator");
+
+        // An administrator that is not complete is used before the first account is created.
+        var other = new CollectorStore(directory + "-other");
+        other.Initialize(0);
+        other.Accounts.Add("alice", Account.AdministratorRole, null);
+        other.Accounts.Add("bob", Account.ViewerRole, null);
+        Check(other.SetUpDashboard().User == "alice" && other.Accounts.List().Count == 2, "setup link for a waiting administrator");
+        File.WriteAllText(Path.Combine(directory + "-other", "accounts", "user-alice.json"), "{");
+        Check(!other.Accounts.NeedsSetup(), "a damaged account is not replaced");
+        other.SetDashboardActions(false);
+        other.SetDashboardAuth("local");
+        Check(!other.ModeUndecided, "local mode as a choice");
     }
 
     private static void Check(bool passed, string name) => Test.Check(passed, name);

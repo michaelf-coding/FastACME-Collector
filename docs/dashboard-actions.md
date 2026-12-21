@@ -6,10 +6,11 @@ Dashboard actions are available from Collector 1.4.0.
 
 ## Turn actions on
 
-Actions require [password mode](certificates.md#dashboard-access-mode), so that every request belongs to a sign-in. Run these commands under the collector account with the same `--data` directory as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector` as the command. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`. Skip `dashboard-key` if you can already sign in, because it resets the account `collector`.
+Actions require [password mode](certificates.md#dashboard-access-mode), so that every request belongs to a sign-in. Run these commands under the collector account with the same `--data` directory as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector` as the command. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`.
+
+[Setting up the first administrator](sign-in.md#set-up-the-first-administrator) with `setup` or the Windows installer turns actions on. If the dashboard already has an administrator, run these commands.
 
 ```sh
-./FastACME.Collector dashboard-key
 ./FastACME.Collector dashboard-auth password
 ./FastACME.Collector dashboard-actions on
 ```
@@ -125,15 +126,20 @@ sudo systemctl restart fastacme-collector.service
 
 ### Windows service
 
-The service from the [Windows installer](deployment.md#windows-installer) has no access to the `management` folder either. To allow renewals and updates, run these commands in the collector command prompt from the tray icon:
+The service from the [Windows installer](deployment.md#windows-installer) has no access to the `management` folder either. To allow renewals and updates, choose **Allow renewals from the browser** in the menu of the tray icon. It creates the management key, or asks for the passphrase of the existing one, and lets the service read the encrypted key file. The same steps in the collector command prompt are:
+
+```bat
+FastACME.Collector.exe manage-key
+FastACME.Collector.exe service-access --management on
+```
+
+The change applies without a restart, and later upgrades keep it. `service-access --management off` withdraws the access.
+
+Collector 1.4.0 has neither the menu entry nor the `--management` option. There, create the key with `manage-key` and grant the access with `icacls`:
 
 ```bat
 icacls "C:\ProgramData\FastACME-Collector\management" /grant "NT SERVICE\FastACMECollector:(OI)(CI)RX"
-net stop FastACMECollector
-net start FastACMECollector
 ```
-
-Later upgrades keep this access. To withdraw it, run `icacls` with `/remove "NT SERVICE\FastACMECollector"` instead of the `/grant` option and restart the service.
 
 ### After the change
 

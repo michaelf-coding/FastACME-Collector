@@ -568,8 +568,10 @@ internal static partial class DashboardPages
                     "<span class=hint>Each request asks for the passphrase</span>",
                 "offline" => "<span class=\"pill none\">Signed offline</span>" +
                     "<span class=hint>Queue requests with <code>command --export</code> and <code>sign-command</code></span>",
-                _ => "<span class=\"pill wait\">Not available</span><span class=hint>Create it with " +
-                    "<code>manage-key</code>, or let the service read it. See docs/dashboard-actions.md</span>"
+                _ => "<span class=\"pill wait\">Not available</span><span class=hint>" +
+                    (PackageInstallation.Current?.Kind == PackageInstallation.Windows
+                        ? "Choose Allow renewals from the browser in the menu of the tray icon"
+                        : "Create it with <code>manage-key</code>, or let the service read it. See docs/dashboard-actions.md") + "</span>"
             } + "</dd>" +
             $"<dt>Hosts allowing renewal</dt><dd>{settings.HostsAllowingRenewal} of {settings.PairedHosts}</dd>" +
             $"<dt>Hosts allowing updates</dt><dd>{settings.HostsAllowingUpdates} of {settings.PairedHosts}</dd>" +
