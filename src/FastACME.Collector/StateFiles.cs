@@ -153,16 +153,33 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
             !FolderTrust.TrustedAccount(rule.IdentityReference));
     }
 
+    // True when an access rule of the folder names the collector service account.
+    [SupportedOSPlatform("windows")]
+    public bool GrantsServiceAccount()
+    {
+        try
+        {
+            var directory = new DirectoryInfo(folder);
+            return directory.Exists && directory.GetAccessControl(AccessControlSections.Access)
+                .GetAccessRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+                .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                    rule.IdentityReference.Value == FolderTrust.ServiceAccount);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     // Hands the folder to Administrators and SYSTEM, creating it when missing. The collector service
     // account can change the contents when the service uses the folder. Existing files and folders
     // inside it inherit the same access. Data of an untrusted owner is refused, because any user can
     // create the data directory before the collector is installed. Requires an elevated administrator.
     [SupportedOSPlatform("windows")]
-    public void GrantService(bool serviceAccess)
+    public void GrantService(FileSystemRights? service)
     {
         var directory = new DirectoryInfo(folder);
-        Grant(directory, serviceAccess ? FileSystemRights.Modify : null,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+        Grant(directory, service, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
         try
         {
             var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);

@@ -122,9 +122,11 @@ Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'servic
 Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after restart'
 
 Write-Host '== Upgrade'
+icacls (Join-Path $data 'management') /grant "NT SERVICE\${service}:(OI)(CI)RX" /q | Out-Null
 Check ((Invoke-Setup $Installer 'upgrade.log') -eq 0) 'second installation exit code'
 Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'service running after upgrade'
 Check ((Get-Port) -eq $port) 'reporting identity kept'
+Check (((icacls (Join-Path $data 'management')) -join "`n") -match [regex]::Escape("NT SERVICE\${service}:(OI)(CI)(RX)")) 'granted access to the management folder kept'
 Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after upgrade'
 
 Write-Host '== Uninstall'

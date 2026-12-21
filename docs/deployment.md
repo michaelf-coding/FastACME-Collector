@@ -80,7 +80,7 @@ Setup performs these steps.
 1. Installs the collector and the tray application in `C:\Program Files\FastACME-Collector`.
 2. Creates the collector keys in `C:\ProgramData\FastACME-Collector` with a random UDP reporting port, unless the directory already holds a collector.
 3. Registers the **FastACME Collector** service, named `FastACMECollector`. It runs `serve` when Windows starts, under its own unprivileged account `NT SERVICE\FastACMECollector`, and restarts after a failure.
-4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder.
+4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder unless you [let the dashboard queue renewals](dashboard-actions.md#windows-service).
 5. Adds the inbound Windows Firewall rule **FastACME Collector reports**, which allows UDP to the collector on domain and private networks. Clear the task during setup to manage the firewall yourself.
 6. Starts the tray icon for every user at sign-in, unless you clear that task.
 
@@ -257,7 +257,7 @@ Use the same drop-in for the API unit when its `--listen` address is on the tunn
 
 ### Logs
 
-`serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads and storage warnings. Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
+`serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads, storage warnings and [changes made from the dashboard](dashboard-actions.md#logs). Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
 
 If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.3.0/` directory.
 
@@ -266,6 +266,8 @@ If you need the API, [authorize a reader](api.md#authorize-one-reader) before en
 Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.
 
 Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `dashboard-key` and then `dashboard-auth password`. Password mode requires HTTP Basic authentication on every dashboard request, including loopback. The username is `collector`. The generated password is printed once. Rerunning `dashboard-key` rotates it immediately. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
+
+The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The systemd unit and the Windows service cannot read the management key, so renewals from the browser also need [access to it](dashboard-actions.md#let-the-service-read-the-management-key).
 
 Both HTTPS listeners accept HTTP/1.1 only and at most 8 concurrent connections from one client address. Idle connections close after 30 seconds, and request headers must arrive within 10 seconds and stay under 8 KiB. The dashboard sends `Strict-Transport-Security`.
 

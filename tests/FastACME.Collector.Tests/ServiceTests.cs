@@ -153,6 +153,15 @@ internal static class ServiceTests
         var management = Rules(Folder("management"));
         Check(management.Count == 2 && management.ContainsKey(administrators) && management.ContainsKey(system),
             "service has no access to the management folder");
+        var managementFolder = new DirectoryInfo(Path.Combine(directory, "management"));
+        var shared = managementFolder.GetAccessControl();
+        shared.AddAccessRule(new FileSystemAccessRule(service, FileSystemRights.ReadAndExecute,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        managementFolder.SetAccessControl(shared);
+        store.GrantServiceAccess();
+        management = Rules(Folder("management"));
+        Check(management.Count == 3 && management[service].HasFlag(FileSystemRights.ReadAndExecute) &&
+            !management[service].HasFlag(FileSystemRights.Write), "service keeps read access that an administrator granted");
         var root = Rules(new DirectoryInfo(directory).GetAccessControl());
         Check(root.Count == 3 && !root[service].HasFlag(FileSystemRights.Write) &&
             root[service].HasFlag(FileSystemRights.ReadAndExecute), "service can only read the data directory itself");

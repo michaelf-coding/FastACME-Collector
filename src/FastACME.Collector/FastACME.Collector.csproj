@@ -13,6 +13,10 @@
   <ItemGroup>
     <InternalsVisibleTo Include="FastACME.Collector.Tests" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Assets/favicon.ico" LogicalName="favicon.ico" />
+    <EmbeddedResource Include="Assets/favicon.svg" LogicalName="favicon.svg" />
+  </ItemGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
     <None Include="../../deploy/fastacme-collector.service" Link="deploy/fastacme-collector.service" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../deploy/fastacme-collector-api.service" Link="deploy/fastacme-collector-api.service" CopyToPublishDirectory="PreserveNewest" />
