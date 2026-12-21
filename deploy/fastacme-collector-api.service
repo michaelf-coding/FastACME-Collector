@@ -19,6 +19,8 @@ InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json
 InaccessiblePaths=-/var/lib/fastacme-collector/clients
 # Only the command line uses the management key. The folder is hidden when it exists at start.
 InaccessiblePaths=-/var/lib/fastacme-collector/management
+# Alert settings and the mail relay password are used only by serve and the command line.
+InaccessiblePaths=-/var/lib/fastacme-collector/alerts
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 PrivateTmp=yes

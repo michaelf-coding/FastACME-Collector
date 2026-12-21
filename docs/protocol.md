@@ -99,7 +99,7 @@ signature = ECDSA over the body bytes
 }
 ```
 
-A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId` and `challengeProfile` reject the report. Collector 1.3.0 ignores other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
+A duplicate property, a missing property, a value of the wrong type, and the version 2 row properties `renewalId`, `challengeProfile` and `lastRenewal` reject the report. Collector 1.3.0 ignores other unknown properties in a version 1 body. Earlier collectors reject them, so a reporter adds no property to a version 1 body. `nonce` is 16 random bytes in base64url.
 
 ### Version 1 acknowledgement
 
@@ -162,13 +162,29 @@ A reporter that receives no reply to 3 consecutive version 2 requests sends vers
 | `commandResults` | No | Results the collector has not yet acknowledged. |
 | `challengeProfiles` | No | Names of the challenge profiles defined on the host. Names only. |
 | `pendingRequests` | No | Signing requests the host created and for which it holds the private key. |
-| `certificates` | With `report` only | As in version 1, plus `renewalId` and `challengeProfile` per row. |
+| `certificates` | With `report` only | As in version 1, plus `renewalId`, `challengeProfile` and [`lastRenewal`](#last-renewal) per row. |
 
 Extension rule: the collector ignores properties it does not know in a version 2 body. A reporter ignores properties it does not know in a reply body. Command payloads are the exception and are parsed strictly.
 
 A command result has `sequence`, `status` (`applied`, `failed` or `rejected`), an optional `reason` code of at most 40 characters and an optional `message` of at most 200 characters. A result never contains a secret. The host keeps a result in `commandResults` until it receives an `ok` reply to a request that carried it.
 
 A `poll` is rejected until the client has sent one `report`. The first request of a new pairing is therefore always a report.
+
+### Last renewal
+
+A version 2 row can describe the latest renewal attempt the host made for the row's renewal:
+
+```json
+"lastRenewal": { "at": "2027-01-15T03:12:00+00:00", "status": "failed", "failures": 3 }
+```
+
+| Property | Meaning |
+| --- | --- |
+| `at` | Time of the latest attempt, in UTC. |
+| `status` | `succeeded` or `failed`. |
+| `failures` | Consecutive failed attempts that end with the latest one: 0 for `succeeded`, 1 through 10,000 for `failed`. |
+
+The property is optional and carries no error text, so it never exposes host details beyond the result. Collector 1.3.0 and earlier ignore it under the extension rule. Later collectors use it for [email alerts](alerts.md) about failed scheduled renewals.
 
 ### Reply
 
