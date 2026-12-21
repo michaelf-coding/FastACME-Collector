@@ -1,0 +1,118 @@
+# Email alerts
+
+Collector can send email when a certificate is due for renewal or has expired, when a renewal fails or succeeds, when a host stops reporting, and when other events need attention. Alerts are off by default. The `serve` process evaluates them once a minute and sends mail through an SMTP relay that you configure.
+
+Each recipient chooses which alerts it receives. Every alert can arrive immediately or in a daily summary, or be turned off.
+
+## Alerts
+
+Run `./FastACME.Collector alerts events` to list the names used on the command line.
+
+| Group | Name | Sent when | Default |
+| --- | --- | --- | --- |
+| Certificates | `certificate-due` | A certificate's remaining lifetime crosses one of the due thresholds (30, 14, 7, 3 and 1 days by default). One email per certificate and threshold. | Immediate |
+| | `certificate-expired` | A reported certificate has expired. | Immediate |
+| | `certificate-renewed` | A host reports a later expiry date for the same renewal. | Daily summary |
+| | `certificate-removed` | A host's new report no longer lists a certificate. | Off |
+| Renewals | `renewal-failed` | A host reports that its latest scheduled renewal attempt failed. Requires a reporter that sends [renewal results](protocol.md#last-renewal). | Immediate |
+| | `command-failed` | A requested renewal or other command ends as failed, rejected, expired or lost. | Immediate |
+| | `command-applied` | A host reports that it applied a requested renewal or other command. | Daily summary |
+| | `command-queued` | A renewal or other command is queued for a host. | Daily summary |
+| Hosts | `host-stale` | A host has not reported for longer than the stale threshold of `serve` (48 hours by default). | Immediate |
+| | `host-resumed` | A stale host reports again. | Immediate |
+| | `host-paired` | A host sends its first report with a new pairing key. | Immediate |
+| | `pairing-expired` | A pairing key expires without being used. | Daily summary |
+| | `host-revoked` | A paired host is revoked. | Immediate |
+| | `reports-refused` | The collector refuses 3 or more requests from a known host within an hour. At most one email per host per day. | Immediate |
+| Collector | `collector-certificate` | The dashboard and API certificate has 30 or 7 days left. | Immediate |
+| | `update-available` | A newer Collector release is published. Requires the [update check](#update-check). | Daily summary |
+| | `delivery-failed` | Mail for another recipient was dropped after 24 hours of failed attempts. | Immediate |
+
+`failures` selects every alert that reports a problem: `certificate-expired`, `renewal-failed`, `command-failed`, `host-stale`, `reports-refused` and `delivery-failed`. `all` selects every alert.
+
+When alerts are turned on, the first evaluation records the current state. It reports only existing problems: due and expired certificates, failed scheduled renewals and stale hosts. Later evaluations report each change once, including across restarts.
+
+FastACME renews certificates well before the first due threshold. A `certificate-due` alert therefore usually means that scheduled renewals are failing on the host, even for reporters that do not send renewal results.
+
+## Configure the relay
+
+Run alert commands as the collector account with the same `--data PATH` as `serve`. On Linux with the supplied units, prefix each command with `sudo -u fastacme-collector` and add `--data /var/lib/fastacme-collector`.
+
+```sh
+./FastACME.Collector alerts smtp smtp.example.net 587 starttls --from "FastACME Collector <alerts@example.net>" --user alerts@example.net
+```
+
+- **Security.** `starttls` requires STARTTLS, usually on port 587. `tls` uses implicit TLS, usually on port 465. `none` sends without encryption and is accepted only for a relay on the same machine (`localhost` or a loopback address).
+- **Relay certificate.** Collector validates the relay certificate against the system trust store. For an internal relay with a private certificate, add `--pin SHA256` with the SHA-256 fingerprint of the relay certificate instead.
+- **Password.** `--user` prompts for the password. It is stored in `alerts/smtp.password`, separate from the settings, with the same file permissions as other collector secrets. It is never shown. Run the `smtp` command again to change it.
+
+Check the relay with a test message, then turn alerts on:
+
+```sh
+./FastACME.Collector alerts test ops@example.net
+./FastACME.Collector alerts on
+```
+
+`alerts smtp --clear` removes the relay and its password and turns alerts off.
+
+## Add recipients
+
+```sh
+./FastACME.Collector alerts add ops@example.net
+./FastACME.Collector alerts confirm ops@example.net CODE
+```
+
+`add` sends a confirmation code to the address. No alerts are sent to it until `confirm` receives that code. The code is valid for 24 hours; `alerts resend ADDRESS` sends a new one. Up to 64 recipients are supported.
+
+A new recipient receives the defaults from the table above. Change them when adding the recipient or later with `set`:
+
+```sh
+./FastACME.Collector alerts add web-team@example.net --digest all --off host-paired,pairing-expired
+./FastACME.Collector alerts set ops@example.net --instant failures,certificate-renewed --off command-queued
+./FastACME.Collector alerts set web-team@example.net --hosts CLIENT_ID,CLIENT_ID
+./FastACME.Collector alerts show ops@example.net
+```
+
+`--instant`, `--digest` and `--off` each take a comma-separated list of alert names, `failures` or `all`, and are applied in that order. `--hosts` limits alerts about hosts to the listed client IDs from `status`; `--hosts all` removes the limit. Collector alerts such as `collector-certificate` are not limited by host.
+
+`alerts remove ADDRESS` deletes a recipient.
+
+## Rules and delivery
+
+```sh
+./FastACME.Collector alerts rules --due-days 30,14,7 --digest-hour 8 --dashboard-url https://collector.example.net:9443/
+```
+
+| Option | Effect |
+| --- | --- |
+| `--due-days LIST` | Up to 8 thresholds between 1 and 365 days. Default `30,14,7,3,1`. |
+| `--digest-hour H` | Local hour of the collector at which the daily summary is sent. Default 8. |
+| `--dashboard-url URL` | HTTPS address of the dashboard to link from each email, or `none`. |
+| `--hide-websites on` | Sends host names and counts only, without website names or details. Use it when mail leaves your organization. |
+| `--update-check on` | Turns on the [update check](#update-check). |
+
+The stale threshold is the `--stale-after HOURS` option of `serve`, shared with the dashboard.
+
+Alerts found in the same evaluation are combined into one email per recipient. A recipient receives at most 30 emails per hour; further alerts wait and are combined into the next email. If the relay refuses a message, Collector retries after 1, 2, 4 and up to 60 minutes. After 24 hours it drops the message, logs the error and sends a `delivery-failed` alert to the other recipients.
+
+`alerts status` shows the relay, the rules, each recipient, the time of the last successful delivery, the last error and the mail waiting to be sent.
+
+Emails never contain keys, passphrases, pairing keys, signed commands or the relay password. They contain website names, host labels, client IDs, expiry dates and, for failed commands, the reason that the host reported.
+
+## Update check
+
+With `--update-check on`, `serve` asks the GitHub releases API once a day for the latest Collector release and sends `update-available` when a newer version is published. This is the only outbound request Collector makes besides mail. It sends no information about the collector except the version in the `User-Agent` header. The check is off by default.
+
+## Files and services
+
+Alert state is kept in the `alerts` folder of the data directory:
+
+| File | Contents | Written by |
+| --- | --- | --- |
+| `settings.json` | Relay, rules and recipients | `alerts` commands |
+| `smtp.password` | Relay password | `alerts smtp` |
+| `runtime.json` | Last evaluated state, waiting mail and daily summary | `serve` |
+
+`serve` reads the settings at every evaluation, so changes apply within a minute without a restart. Turning alerts off clears `runtime.json`, so turning them on again starts with a new baseline.
+
+The supplied API unit hides the `alerts` folder. `init` creates the folder, and `status` creates it on an upgraded installation. Restart the API unit after the folder is first created. The collector unit needs outbound TCP to the relay; add a drop-in if your systemd policy restricts egress. Include the `alerts` folder in backups.

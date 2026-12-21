@@ -16,6 +16,7 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
     public const string Management = "management";
     public const string Clients = "clients";
     public const string Published = "rows";
+    public const string Alerts = "alerts";
 
     private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;

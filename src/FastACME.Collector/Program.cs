@@ -6,7 +6,7 @@ namespace FastACME.Collector;
 
 internal static class Program
 {
-    private const string Usage = """
+    private static readonly string Usage = $$"""
         FastACME Collector
           init [--data PATH] [--port N] [--days N] [--name HOST]...
                                                    Create keys, pick a UDP port if N is 0 or omitted
@@ -50,6 +50,7 @@ internal static class Program
           serve [--data PATH] [--listen IP] [--port N]
                 [--web-listen IP] [--web-port N] [--remote-dashboard] [--stale-after HOURS]
           api --readers PATH [--data PATH] [--listen IP] [--port N] (default 127.0.0.1:49743)
+        {{Alerts.AlertCommand.Usage}}
           --version
 
         UDP reporting defaults to all IPv4 interfaces. The HTTPS dashboard at
@@ -81,6 +82,11 @@ internal static class Program
 
         try
         {
+            if (args[0] == "alerts")
+            {
+                await Alerts.AlertCommand.RunAsync(args[1..]);
+                return 0;
+            }
             var options = Options.Parse(args);
             if (options.Command == "sign-command")
             {
@@ -331,6 +337,13 @@ internal static class Program
         await using var app = CollectorServer.Create(options, store, source.Leaf, source);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
+        string version = Assembly.GetExecutingAssembly().GetName().Version!.ToString(3);
+        var alerts = new Alerts.AlertService(store, new Alerts.AlertStore(options.Data!), new Alerts.SmtpTransport(),
+            TimeProvider.System, TimeSpan.FromHours(options.StaleHours),
+            () => new(source.Leaf.GetCertHashString(HashAlgorithmName.SHA256), source.Leaf.NotAfter.ToUniversalTime()),
+            EventLog.Write, new Alerts.GitHubReleases(TimeProvider.System, version), version);
+        store.RequestRefused = alerts.RecordRefusal;
+        _ = alerts.RunAsync(app.Lifetime.ApplicationStopping);
         try
         {
             store.Log = EventLog.Write;
@@ -551,13 +564,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             if (!flags.Contains("--port")) port = 49743;
         }
         if (data is null && command != "sign-command")
-        {
-            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
-                Environment.SpecialFolderOption.DoNotVerify);
-            if (string.IsNullOrEmpty(local))
-                throw new CollectorException("No local application data directory. Provide --data PATH.");
-            data = Path.Combine(local, "FastACME-Collector");
-        }
+            data = DefaultData();
         if (webListen.Equals(IPAddress.Any) || webListen.Equals(IPAddress.IPv6Any) ||
             (webListen.IsIPv4MappedToIPv6 && webListen.MapToIPv4().Equals(IPAddress.Any)))
             throw new CollectorException("Set --web-listen to a specific address.");
@@ -568,7 +575,16 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
             label, flags.Contains("--clear"), flags.Contains("--retire"), stale);
     }
 
-    private static string LocalDirectory(string input)
+    public static string DefaultData()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+            Environment.SpecialFolderOption.DoNotVerify);
+        if (string.IsNullOrEmpty(local))
+            throw new CollectorException("No local application data directory. Provide --data PATH.");
+        return Path.Combine(local, "FastACME-Collector");
+    }
+
+    public static string LocalDirectory(string input)
     {
         var path = Path.GetFullPath(input);
         if (OperatingSystem.IsWindows() && path.StartsWith(@"\\", StringComparison.Ordinal))
@@ -576,7 +592,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
         return path;
     }
 
-    private static CollectorException InvalidArguments() => new("Invalid arguments. Use --help for usage.");
+    public static CollectorException InvalidArguments() => new("Invalid arguments. Use --help for usage.");
 }
 
 // Reads a passphrase without echo. Redirected input supplies one line per prompt, for automation.
