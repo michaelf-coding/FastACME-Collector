@@ -151,7 +151,17 @@ In password mode you can let signed-in users make changes from the browser. Acti
 ./FastACME.Collector dashboard-actions on
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/certificates-dark.png">
+  <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="docs/screenshots/certificates.png">
+</picture>
+
 The certificate table gains an Actions column, and the dashboard adds pages for hosts and settings. Signed-in users can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal also asks for the management passphrase each time, and the supplied systemd unit must [let the service read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
+  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate and remote renewal." src="docs/screenshots/settings.png">
+</picture>
 
 ## Security model
 

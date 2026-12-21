@@ -32,7 +32,38 @@ Actions require [password mode](certificates.md#dashboard-access-mode), so that 
 
 **Certificates** adds an Actions column to the certificate table. **Hosts** lists every paired host and each pairing key that is still waiting for its first report. **Host details** shows one host's certificates with their renewal IDs, its requests with their results, and its label. **Settings** shows the reporting endpoint and key fingerprint, the TLS certificate and the state of remote renewal. It changes nothing.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/certificates-dark.png">
+  <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="screenshots/certificates.png">
+</picture>
+
+<img alt="The details of the host labeled Web: its status, label, three certificates with renewal IDs, and three requests of which two are queued and one is cancelled." src="screenshots/host-details.png">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/settings-dark.png">
+  <img alt="The Settings page with cards for reporting, the dashboard, the TLS certificate and remote renewal." src="screenshots/settings.png">
+</picture>
+
+On narrow screens, each table row becomes a card with the same actions.
+
+<img alt="Certificate cards on a phone, with the row menu of one card open." src="screenshots/certificates-mobile.png" width="320"> <img alt="The renewal request form on a phone." src="screenshots/request-renewal-mobile.png" width="320">
+
 These stay on the command line: the dashboard password and access mode, the TLS certificate, reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`.
+
+## Pair and revoke hosts
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/hosts-dark.png">
+  <img alt="The Hosts page with six paired hosts and one pairing key that waits for its first report. Four hosts allow remote renewal and two only report." src="screenshots/hosts.png">
+</picture>
+
+**Pair a host** creates a single-use pairing key that expires after 15 minutes. The key is shown once. Run `wacs --collector setup` on the host and enter the collector's IP address, the UDP port and the key.
+
+<img alt="The pairing key page with the UDP port, the remote key, its expiry time and a warning that the key is shown once." src="screenshots/pairing-key.png">
+
+**Revoke host** asks for confirmation first. It removes the host's access, certificate rows and requests, and cannot be undone. The host must be paired again with a new key before it can report.
+
+<img alt="The confirmation page for revoking the host labeled Portal, which lists the certificate row that will be removed." src="screenshots/revoke-host.png">
 
 ## Request a renewal
 
@@ -43,7 +74,14 @@ Create the [management key](management.md#create-the-management-key) and [enable
 3. Set the lifetime of the request, from 1 to 720 hours. The default is 48.
 4. Enter the management passphrase and choose **Queue renewal**.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/request-renewal-dark.png">
+  <img alt="The renewal request form with the host, the certificate, a choice between renewing when due and forcing renewal, the request lifetime and the management passphrase." src="screenshots/request-renewal.png">
+</picture>
+
 The collector signs the request with the passphrase and discards the passphrase afterwards. The row shows **Queued** until the host's next managed request and **Sent** until the host reports a result. The host details page lists each request as queued, sent, applied, failed, rejected, cancelled, expired or without a reported result.
+
+<img alt="The certificate table after a request, with a confirmation message and two rows marked Queued." src="screenshots/renewal-queued.png">
 
 A certificate can have one open renewal request. **Cancel request** in the row menu stops further delivery. A host that already received the request may still run it.
 
