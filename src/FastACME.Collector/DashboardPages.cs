@@ -5,7 +5,7 @@ using FastACME.Updates;
 namespace FastACME.Collector;
 
 // A message above the page content. Tone is "" for a warning, "info", "done" or "failed".
-internal sealed record Notice(string Text, string Tone = "", string? Link = null);
+internal sealed record Notice(string Text, string Tone = "", string? Link = null, (string Address, string Text)? Action = null);
 
 // What every page needs: the form token of the session, the current time, the notices and who reads it.
 // User is null before the sign-in is complete. Actions is true when the reader may change hosts. Updates
@@ -23,7 +23,10 @@ internal sealed record HostEntry(HostView Host, int OpenRequests);
 internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
     int PairedHosts, int StaleHours, string Address, CertificateFacts Certificate, string KeyState,
     int HostsAllowingRenewal, int OpenRequests, string Version, string? Origin, int Users,
-    Alerts.AlertSettings? Alerts, UpdateState Updates, int OutdatedHosts);
+    Alerts.AlertSettings? Alerts, UpdateState Updates, int OutdatedHosts, bool CanUpdate, UpdateProgress Update);
+
+// The update page. Available is null when the collector is current or is updated manually.
+internal sealed record UpdateView(string Installed, AvailableUpdate? Available, UpdateProgress Progress);
 
 // One card of the settings page. Body and Actions are HTML.
 internal sealed record SettingsSection(string Id, string Title, string Summary, string Body, string Actions = "");
@@ -473,14 +476,17 @@ internal static partial class DashboardPages
             $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>");
         var updates = settings.Updates;
         yield return new("updates", "Updates",
-            "Once a day the collector downloads signed release information from github.com. It does not install updates.",
+            "Once a day the collector downloads signed release information from github.com. It installs an update only on request.",
             "<dt>Daily check</dt><dd>" + (updates.Enabled ? "<span class=\"pill ok\">On</span>"
                 : "<span class=\"pill none\">Off</span>") + "</dd><dt>Last check</dt><dd>" +
             (updates.AttemptedAt is { } last ? Stamp(last) : "Not run yet") + "</dd>" +
             $"<dt>Collector version</dt><dd>{E(settings.Version)}" +
             (updates.For(UpdateManifest.Collector, settings.Version) is { } update
-                ? $"<span class=hint>{E(update.Title)} is available. <a href=\"{E(update.Notes)}\">Release notes</a></span>"
+                ? $"<span class=hint>{E(update.Title)} is available. <a href=\"{E(update.Notes)}\">Release notes</a>" +
+                    (settings.CanUpdate ? " · <a href=\"/settings/update\">Install</a>" : "") + "</span>"
                 : updates.Collector?.Latest != null ? "<span class=hint>Up to date</span>" : "") + "</dd>" +
+            (settings.Update.Stage != UpdateStage.None ? $"<dt>Last update</dt><dd>{Outcome(settings.Update)}" +
+                "<span class=hint><a href=\"/settings/update\">Details</a></span></dd>" : "") +
             "<dt>Latest FastACME</dt><dd>" + (updates.FastAcme?.Latest is { } latest
                 ? $"{E(latest)}<span class=hint>{Count(settings.OutdatedHosts, "host")} on an older version</span>" : "Unknown") +
             "</dd>",
@@ -512,6 +518,57 @@ internal static partial class DashboardPages
             ("Email alerts", "/settings/alerts"), ("My profile", "/settings/profile") })
             html.Append("<a href=\"").Append(path).Append(path == current ? "\" aria-current=page>" : "\">").Append(name).Append("</a>");
         return html.Append("</nav>");
+    }
+
+    private static string Outcome(UpdateProgress progress) => progress switch
+    {
+        { Active: true } => "<span class=\"pill wait\">In progress</span>",
+        { Stage: UpdateStage.NoAnswer } => "<span class=\"pill bad\">No answer</span>",
+        { Result.Outcome: UpdateOutcome.Updated } => "<span class=\"pill ok\">Installed</span>",
+        { Result.Outcome: UpdateOutcome.RolledBack } => "<span class=\"pill none\">Previous version restored</span>",
+        { Result.Outcome: UpdateOutcome.Restored } => "<span class=\"pill bad\">Failed, previous version restored</span>",
+        { Result.Outcome: UpdateOutcome.Refused } => "<span class=\"pill bad\">Not installed</span>",
+        _ => "<span class=\"pill bad\">Needs attention</span>"
+    };
+
+    // Shows an available release with a button to install it, the progress, or the result of the last update.
+    public static string Update(PageView view, UpdateView update)
+    {
+        var html = new StringBuilder("<div class=\"sheet panel\">");
+        var (result, stage) = update.Progress;
+        if (update.Progress.Active)
+        {
+            html.Append("<div data-poll><h2>The update is in progress</h2><p role=status>").Append(result?.To is { } target
+                    ? $"FastACME Collector {E(target)} is being downloaded and installed." : "The update service is starting.")
+                .Append("</p><p>The dashboard is unavailable for a part of the update, and you have to sign in again afterwards. ")
+                .Append("Hosts repeat reports that they could not deliver.</p>")
+                .Append("<div class=\"row top\"><a class=btn href=\"/settings/update\">Show progress</a></div></div></div>");
+            return Page("Update", "/settings", view, html, script: true);
+        }
+
+        if (stage == UpdateStage.NoAnswer)
+            html.Append("<p class=\"warn red\">").Append(result == null ? "The update service did not start. " : "The update did not report a result. ")
+                .Append(OperatingSystem.IsWindows() ? "Check the FastACME Collector Update service and its log <code>updates\\update.log</code> in the program folder."
+                    : "Check it with <code>journalctl -u fastacme-collector-update</code>.").Append("</p>");
+        else if (result != null)
+            html.Append("<p class=\"").Append(result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ? "hint" : "warn red")
+                .Append("\">").Append(E(SelfUpdater.Describe(result))).Append(' ').Append(Stamp(result.At)).Append("</p>");
+        if (update.Available is not { } release)
+        {
+            html.Append("<h2>No update to install</h2><p>This collector runs version ").Append(E(update.Installed))
+                .Append(".</p><div class=\"row top\"><a class=btn href=\"/settings\">Back</a></div></div>");
+            return Page("Update", "/settings", view, html);
+        }
+        html.Append("<h2>Install ").Append(E(release.Title)).Append("?</h2><p>The update service downloads the package from github.com, ")
+            .Append("checks its signature and installs it. If the new version does not start, the current version is restored.</p>")
+            .Append("<dl><dt>Installed version</dt><dd>").Append(E(update.Installed)).Append("</dd><dt>New version</dt><dd>")
+            .Append(release.Version).Append(" <span class=hint><a href=\"").Append(E(release.Notes)).Append("\">Release notes</a></span></dd></dl>")
+            .Append("<p>The dashboard is unavailable for about a minute, and everyone has to sign in again. Hosts repeat reports that they could not deliver.</p>")
+            .Append("<form class=stack method=post action=\"/settings/update\">").Append(Hidden("csrf", view.Token))
+            .Append(Hidden("version", release.Version.ToString()))
+            .Append("<div class=row><a class=btn href=\"/settings\">Cancel</a><button class=\"btn primary\" type=submit>Install update</button>")
+            .Append("</div></form></div>");
+        return Page("Update", "/settings", view, html);
     }
 
     // A message in place of a page: a missing host, a refused form or a state error.
@@ -691,7 +748,7 @@ internal static partial class DashboardPages
         .row{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px}.row.top{margin-top:20px}
         .keybox{display:block;padding:12px 14px;border-radius:9px;background:var(--code);font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;color:var(--ink);user-select:all}
         .warn{margin:18px 0 0;padding:12px 14px;border-radius:10px;color:var(--soon);background:var(--soonbg);font-weight:600}
-        .warn.red{color:var(--red);background:var(--redbg)}.card>.warn{margin:0 0 14px;color:var(--soon)}.card>.warn.red{color:var(--red)}.card .warn a:not(.btn){color:inherit;text-decoration:underline}
+        .warn.red{color:var(--red);background:var(--redbg)}.warn a:not(.btn){color:inherit}.card>.warn{margin:0 0 14px;color:var(--soon)}.card>.warn.red{color:var(--red)}.card .warn a:not(.btn){color:inherit;text-decoration:underline}
         .bar.section{margin:28px 0 12px}.bar.section h2{margin:0}.bar .row{margin:0}.bar form,.row form{margin:0}h2 .pill{letter-spacing:0;vertical-align:2px;margin-left:6px}
         .pair{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:12px}
         .split{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;align-items:start}.split>.choices{grid-column:span 2}.split>.choices:only-child{grid-column:auto;width:min(100%,760px);margin:0 auto}

@@ -17,6 +17,7 @@ $Installer = (Resolve-Path -LiteralPath $Installer).Path
 $Logs = (New-Item -ItemType Directory -Force -Path $Logs).FullName
 
 $service = 'FastACMECollector'
+$updateService = 'FastACMECollectorUpdate'
 $rule = 'FastACME Collector reports'
 $app = Join-Path $env:ProgramFiles 'FastACME-Collector'
 $data = Join-Path $env:ProgramData 'FastACME-Collector'
@@ -77,6 +78,13 @@ Check ($installed.StartName -eq "NT SERVICE\$service") 'service uses its own acc
 Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'service running'
 Check ($installed.PathName -like "*serve --data `"$data`" --windows-service") 'service command line'
 
+$update = Get-CimInstance Win32_Service -Filter "Name='$updateService'"
+Check ($null -ne $update -and $update.StartMode -eq 'Manual' -and $update.StartName -eq 'LocalSystem' -and $update.State -eq 'Stopped') 'update service starts on request'
+Check ($update.PathName -eq "`"$collector`" update --run --windows-service") 'update service command line'
+$updateAccess = (sc.exe sdshow $updateService) -join ''
+Check ($updateAccess -match '\(A;;LCRP;;;S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320\)') 'collector service can only start the update service'
+Check ("$(& $collector update --status --data $data)".Contains('No update was installed')) 'update command'
+
 $port = Get-Port
 Check ($null -ne $port) 'status as administrator'
 $key = & $collector key --data $data
@@ -132,6 +140,7 @@ Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after upg
 Write-Host '== Uninstall'
 Check ((Invoke-Setup (Join-Path $app 'unins000.exe') 'uninstall.log') -eq 0) 'uninstaller exit code'
 Check (Wait-Until { $null -eq (Get-Service -Name $service -ErrorAction SilentlyContinue) }) 'service removed'
+Check (Wait-Until { $null -eq (Get-Service -Name $updateService -ErrorAction SilentlyContinue) }) 'update service removed'
 Check (Wait-Until { -not (Test-Path -LiteralPath $collector) }) 'program files removed'
 Check ($null -eq (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) 'firewall rule removed'
 Check ($null -eq [Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine')) 'data directory variable removed'

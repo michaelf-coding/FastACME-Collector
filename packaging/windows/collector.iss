@@ -3,6 +3,8 @@
 
 #define AppName "FastACME Collector"
 #define ServiceName "FastACMECollector"
+#define UpdateServiceName "FastACMECollectorUpdate"
+#define ServiceAccountSid "S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320"
 #define FirewallRule "FastACME Collector reports"
 #define ServiceFailedExitCode "10"
 #define Repository "https://github.com/michaelf-coding/FastACME-Collector"
@@ -63,6 +65,8 @@ Name: "firewall"; Description: "Allow reports from FastACME hosts through Window
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Tells the program that it can be updated with this installer.
+Source: "install-kind"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\FastACME.Collector.Tray.exe"; Parameters: "--open"; IconFilename: "{app}\collector.ico"
@@ -78,6 +82,8 @@ Filename: "{app}\FastACME.Collector.Tray.exe"; Flags: nowait runasoriginaluser s
 Filename: "{app}\FastACME.Collector.Tray.exe"; Parameters: "--open"; Description: "Open the dashboard"; Flags: postinstall nowait runasoriginaluser skipifsilent
 
 [UninstallDelete]
+; Downloaded packages and a copy of the program.
+Type: filesandordirs; Name: "{app}\updates"
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -185,6 +191,22 @@ begin
       'protocol=UDP profile=domain,private program="' + Collector + '"'), 'add the firewall rule');
 end;
 
+// The update service installs signed releases as SYSTEM. It runs only on request. Besides administrators,
+// the collector service may start it, which is the only right that the collector service has over it.
+procedure ConfigureUpdateService(const Collector: String);
+var
+  Sc, Access: String;
+begin
+  Sc := System32('sc.exe');
+  if not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#UpdateServiceName}') then
+    Require(RunTool(Sc, 'create {#UpdateServiceName} binPath= "\"' + Collector +
+      '\" update --run --windows-service" start= demand obj= LocalSystem DisplayName= "{#AppName} Update"'),
+      'register the update service');
+  RunTool(Sc, 'description {#UpdateServiceName} "Installs an update of FastACME Collector when an administrator requests it."');
+  Access := 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;LCRP;;;{#ServiceAccountSid})';
+  Require(RunTool(Sc, 'sdset {#UpdateServiceName} ' + Access), 'configure the update service');
+end;
+
 procedure ConfigureService;
 var
   Collector, Data, Sc: String;
@@ -217,6 +239,7 @@ begin
   RunTool(Sc, 'failureflag ' + ServiceName + ' 1');
   RunTool(Sc, 'privs ' + ServiceName + ' SeChangeNotifyPrivilege');
 
+  ConfigureUpdateService(Collector);
   ConfigureFirewall(Collector);
   Require(RunTool(System32('net.exe'), 'start ' + ServiceName), 'start the service');
 end;
@@ -250,6 +273,7 @@ begin
     StopService;
     if ServiceExists then
       RunTool(System32('sc.exe'), 'delete ' + ServiceName);
+    RunTool(System32('sc.exe'), 'delete {#UpdateServiceName}');
     RunTool(System32('netsh.exe'), 'advfirewall firewall delete rule name="{#FirewallRule}"');
   end;
   if (CurUninstallStep = usPostUninstall) and DeleteData then

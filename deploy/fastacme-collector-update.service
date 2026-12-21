@@ -1,0 +1,12 @@
+[Unit]
+Description=Install a FastACME Collector update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Runs as root to install the package. It continues from a copy, because the package replaces the program.
+Type=oneshot
+ExecStart=/opt/fastacme-collector/FastACME.Collector update --run
+TimeoutStartSec=45min
+PrivateTmp=yes
+ProtectHome=yes

@@ -1,0 +1,9 @@
+[Unit]
+Description=Wait for update requests from the FastACME Collector dashboard
+
+[Path]
+# The update service accepts only the version of the latest signed release from this file.
+PathChanged=/var/lib/fastacme-collector/state/update-request.json
+
+[Install]
+WantedBy=multi-user.target

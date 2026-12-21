@@ -36,6 +36,7 @@ internal static class Program
                 sign-out NAME|--all
           update-check [--data PATH]               Check for new FastACME and Collector releases now
           update-check on|off [--data PATH]        Turn the daily check in serve on or off (default on)
+        {{UpdateCommand.Usage}}
           key [--label TEXT] [--data PATH]         Print a single-use client key valid for 15 minutes
           label ID TEXT|--clear [--data PATH]      Set or clear the label shown with a client's rows
           revoke ID [--data PATH]                  Remove a client key and its snapshot
@@ -86,7 +87,9 @@ internal static class Program
         revoke hosts and to queue or cancel renewals. With --trusted-proxy, the
         client address comes from the X-Forwarded-For header of that proxy.
         Once a day serve downloads the signed release information of FastACME and
-        FastACME Collector from github.com. It never installs an update.
+        FastACME Collector from github.com. It installs nothing. The update command
+        and the dashboard install a new Collector release on request when the
+        collector was installed from the Debian package or the Windows installer.
         The dashboard marks hosts that have not reported for 48 hours, or for
         the number of hours set with --stale-after.
 
@@ -119,6 +122,8 @@ internal static class Program
                 await Alerts.AlertCommand.RunAsync(args[1..]);
                 return 0;
             }
+            if (args[0] == "update")
+                return await UpdateCommand.RunAsync(args[1..]);
             options = Options.Parse(args);
             if (options.WindowsService && OperatingSystem.IsWindows())
                 return WindowsService.Run(() => RunService(options));
@@ -513,8 +518,9 @@ internal static class Program
         var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
         using var source = new CertificateSource(store, EventLog.Write);
         var updates = new UpdateChecker(store, TimeProvider.System, EventLog.Write);
+        var install = new UpdateRequests(store, PackageInstallation.Current, TimeProvider.System);
         await using var app = CollectorServer.Create(options, store, source.Leaf, source, EventLog.Write,
-            signIns: EventLog.SignIn, updates: updates);
+            signIns: EventLog.SignIn, updates: updates, install: install);
         using var stop = WindowsService.Stopping.Register(app.Lifetime.StopApplication);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
@@ -533,6 +539,7 @@ internal static class Program
             {
                 Console.WriteLine($"Reporting on UDP {endpoint}");
                 Console.WriteLine($"Dashboard at https://{new IPEndPoint(options.WebListen, options.WebPort)}");
+                store.ReportRunning(updates.Installed);
                 WindowsService.Started();
             }
             await listener;

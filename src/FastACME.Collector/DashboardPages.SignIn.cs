@@ -237,7 +237,7 @@ internal static partial class DashboardPages
         .who form a{color:var(--muted);font-weight:600;text-decoration:none}.who form a:hover{color:var(--ink)}
         .tabs{margin:0 0 18px}.certs.view thead th:last-child{width:calc(184px + 2 * var(--pad))}.renewals.view thead th:last-child,.requests.view thead th:last-child{width:auto}
         .box{width:min(94%,430px);padding:28px 0 40px}.box.wide{width:min(94%,720px)}.box h1{justify-content:center}.box .panel{width:100%}.panel.small{width:min(100%,430px)}
-        .panel h2{font-size:20px}.panel>p{color:var(--muted)}.panel>p a,.alternative a,.option a:not(.btn),.quiet a{color:var(--accent);font-weight:600}.panel>.warn.red{color:var(--red);margin-top:18px}
+        .panel h2{font-size:20px}.panel>p{color:var(--muted)}.panel>p a,.alternative a,.option a:not(.btn),.quiet a{color:var(--accent);font-weight:600}.panel>.warn.red{color:var(--red);margin:18px 0}
         .field{display:grid;gap:6px}.field .hint{margin:0}[hidden]{display:none!important}
         .big{min-height:44px;font-size:14.5px;width:100%}.big svg,.option>svg{width:19px;height:19px}
         input[readonly]{background:var(--head)!important;color:var(--muted)!important}.box input:not([type=hidden],[type=checkbox]){min-height:44px;font-size:16px}

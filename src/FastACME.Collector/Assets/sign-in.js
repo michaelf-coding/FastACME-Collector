@@ -1,4 +1,4 @@
-// Passkeys, and small conveniences of the sign-in and profile pages. Everything except passkeys
+// Passkeys, and small conveniences of the sign-in, profile and update pages. Everything except passkeys
 // works without this file.
 (() => {
   "use strict";
@@ -134,6 +134,22 @@
       await navigator.clipboard.writeText(lines.join("\n"));
       button.textContent = "Copied";
     });
+  }
+
+  // Follows an update. The collector restarts, so the page is loaded again when it answers after a failure,
+  // when the session has ended, or when the update is no longer in progress.
+  if (document.querySelector("[data-poll]")) {
+    let failed = false;
+    const poll = async () => {
+      try {
+        const response = await fetch(location.pathname, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+        if (failed || !response.ok || !(await response.text()).includes("data-poll")) return location.reload();
+      } catch {
+        failed = true;
+      }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 3000);
   }
 
   for (const button of document.querySelectorAll("[data-print]")) {

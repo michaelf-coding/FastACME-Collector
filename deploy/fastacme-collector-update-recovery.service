@@ -1,0 +1,14 @@
+[Unit]
+Description=Undo an interrupted FastACME Collector update
+ConditionPathExists=/var/lib/fastacme-collector-update/in-progress.json
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/fastacme-collector-update/updater/FastACME.Collector update --run
+TimeoutStartSec=45min
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

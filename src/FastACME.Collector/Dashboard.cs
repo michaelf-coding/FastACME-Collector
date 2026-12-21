@@ -40,6 +40,8 @@ internal static class Dashboard
             .Append(E(notice.Text));
         if (notice.Link != null)
             html.Append(" <a href=\"").Append(E(notice.Link)).Append("\">Release notes</a>");
+        if (notice.Action is { } action)
+            html.Append(" · <a href=\"").Append(E(action.Address)).Append("\">").Append(E(action.Text)).Append("</a>");
         html.Append("</p>");
     }
 

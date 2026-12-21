@@ -5,7 +5,8 @@ namespace FastACME.Collector;
 // Log file of a Windows service, which has no console and no journal. Every line written to
 // standard output or standard error is appended to collector.log with a UTC timestamp. A file that
 // reaches the size limit replaces collector.1.log, so the folder holds at most twice the limit.
-internal sealed class ServiceLog(string folder, long limit = ServiceLog.DefaultLimit, TimeProvider? clock = null) : TextWriter
+internal sealed class ServiceLog(string folder, long limit = ServiceLog.DefaultLimit, TimeProvider? clock = null,
+    string name = "collector") : TextWriter
 {
     public const string FileName = "collector.log";
     public const string PreviousFileName = "collector.1.log";
@@ -58,10 +59,10 @@ internal sealed class ServiceLog(string folder, long limit = ServiceLog.DefaultL
     {
         try
         {
-            string path = Path.Combine(folder, FileName);
+            string path = Path.Combine(folder, name + ".log");
             var file = new FileInfo(path);
             if (file.Exists && file.Length >= limit)
-                File.Move(path, Path.Combine(folder, PreviousFileName), overwrite: true);
+                File.Move(path, Path.Combine(folder, name + ".1.log"), overwrite: true);
             using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             stream.Write(Encoding.UTF8.GetBytes($"{time.GetUtcNow():yyyy-MM-ddTHH:mm:ssZ} {text}{Environment.NewLine}"));
         }
