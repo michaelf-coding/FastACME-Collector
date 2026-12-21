@@ -210,6 +210,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 | [Email alerts](docs/alerts.md) | Mail relay, recipients and the alerts they receive |
 | [Host management](docs/management.md) | Management key, offline signing, commands and certificates from another CA |
 | [Read-only API](docs/api.md) | Reader certificates and queries |
+| [Update manifest](docs/update-manifest.md) | Signed release manifest, release keys and the steps to publish a release |
 | [Protocol](docs/protocol.md) | Wire format of protocol versions 1 and 2, with [test vectors](docs/protocol-vectors.json) |
 
 ## Build and test
@@ -225,7 +226,7 @@ The tests use temporary state, generated keys and loopback sockets. Each section
 
 The scripts in [packaging](packaging) build the [Debian package](packaging/debian/build.sh) from a published `linux-x64` directory and the [Windows installer](packaging/windows/build.ps1) from a published `win-x64` directory. The installer requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) on Windows. The test script beside each build script installs, upgrades and removes the result on a disposable machine.
 
-The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the version in [Directory.Build.props](src/Directory.Build.props). It installs and removes both packages before the publishing job, which uses the `release` environment and waits for any required approvals.
+The [release workflow](.github/workflows/release.yml) builds from a `v<version>` tag that matches the version in [Directory.Build.props](src/Directory.Build.props). It installs and removes both packages before the publishing job, which uses the `release` environment and waits for any required approvals. It leaves a stable release as a draft until its [update manifest](docs/update-manifest.md#publish-a-release) is signed.
 
 ## License
 
