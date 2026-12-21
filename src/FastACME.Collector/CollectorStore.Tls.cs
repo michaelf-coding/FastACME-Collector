@@ -7,13 +7,17 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace FastACME.Collector;
 
 // Dashboard auth mode and the TLS identity shared by the dashboard and the read API.
 internal sealed partial class CollectorStore
 {
-    private sealed record Preferences(string DashboardAuth);
+    // DashboardActions is written only when it is on, so the file stays readable by earlier versions
+    // that reject unknown members.
+    private sealed record Preferences(string DashboardAuth,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool DashboardActions = false);
 
     public const int DefaultDays = 730;
     public const int MaxDays = 825; // Apple platforms reject server certificates valid for longer.
@@ -28,38 +32,49 @@ internal sealed partial class CollectorStore
     ];
     private long nextModeRefresh;
     private bool passwordMode = true;
+    private bool actionsMode;
 
     // "local" serves loopback clients without a password. "password" requires it on every request.
-    public string DashboardAuth()
+    public string DashboardAuth() => ReadPreferences().DashboardAuth;
+
+    // True when the dashboard may change state. Actions are served only in password mode.
+    public bool DashboardActions() => ReadPreferences() is { DashboardAuth: "password", DashboardActions: true };
+
+    private Preferences ReadPreferences()
     {
         try
         {
             if (!files.Exists(PreferencesFile))
-                return "local";
+                return new("local");
             var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile),
                 JsonSerializerOptions.Strict);
-            return preferences?.DashboardAuth == "local" ? "local" : "password";
+            return preferences?.DashboardAuth == "local" ? new("local")
+                : new("password", preferences is { DashboardAuth: "password", DashboardActions: true });
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            return "password"; // Fail closed when the stored mode cannot be read.
+            return new("password"); // Fail closed when the stored modes cannot be read: password, no actions.
         }
     }
 
     // Re-read at most once per second so a mode change reaches a running server.
-    public bool PasswordMode
+    public bool PasswordMode => Modes().Password;
+
+    // Stored dashboard actions setting, with the same refresh interval as the access mode.
+    public bool ActionsMode => Modes().Actions;
+
+    private (bool Password, bool Actions) Modes()
     {
-        get
+        lock (cacheLock)
         {
-            lock (cacheLock)
+            if (Stopwatch.GetTimestamp() >= nextModeRefresh)
             {
-                if (Stopwatch.GetTimestamp() >= nextModeRefresh)
-                {
-                    nextModeRefresh = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
-                    passwordMode = DashboardAuth() == "password";
-                }
-                return passwordMode;
+                nextModeRefresh = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+                var preferences = ReadPreferences();
+                passwordMode = preferences.DashboardAuth == "password";
+                actionsMode = passwordMode && preferences.DashboardActions;
             }
+            return (passwordMode, actionsMode);
         }
     }
 
@@ -69,7 +84,23 @@ internal sealed partial class CollectorStore
         using var guard = files.Lock();
         if (mode == "password" && !HasPassword)
             throw new CollectorException("Run dashboard-key before selecting password mode.");
-        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(new Preferences(mode)));
+        var current = ReadPreferences();
+        if (mode == "local" && current.DashboardActions)
+            throw new CollectorException("Dashboard actions need password mode. Run dashboard-actions off first.");
+        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardAuth = mode }));
+        lock (cacheLock) nextModeRefresh = 0;
+    }
+
+    // Lets the dashboard change state: pair, label and revoke hosts, and queue or cancel commands.
+    public void SetDashboardActions(bool enabled)
+    {
+        ReadIdentity();
+        using var guard = files.Lock();
+        var current = ReadPreferences();
+        if (enabled && (current.DashboardAuth != "password" || !HasPassword))
+            throw new CollectorException(
+                "Dashboard actions need password mode. Run dashboard-key, then dashboard-auth password.");
+        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardActions = enabled }));
         lock (cacheLock) nextModeRefresh = 0;
     }
 

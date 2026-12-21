@@ -1,13 +1,13 @@
 # Manage FastACME hosts
 
-FastACME 2.8.0 supports one remote action, `renew`, after local opt-in. Queue signed requests from the Collector command line. The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities and are unavailable with FastACME 2.8.0.
+FastACME 2.8.0 supports one remote action, `renew`, after local opt-in. Queue signed requests from the Collector command line, or from the browser with [dashboard actions](dashboard-actions.md). The collector never initiates connections to a host. A command waits for the host's next request and travels in the reply. Profile changes and certificate installation require other reporter capabilities and are unavailable with FastACME 2.8.0.
 
 Management is off by default on every host. A host that has not enabled it behaves exactly as before, and the collector cannot change that remotely.
 
 ## Security model
 
 - **Local opt-in.** The host administrator pins the collector's management key and enables individual capabilities. The host checks each command against its current local settings.
-- **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them.
+- **Signed commands.** Each command is signed with the management key. The key is stored encrypted, and by default only the command line asks for its passphrase. The `serve` process relays stored commands and cannot create or alter them. With [dashboard actions](dashboard-actions.md) on and the key readable by the service, `serve` also signs the renewals that a signed-in user requests with the passphrase.
 - **No secrets and no free-form input.** A command names a renewal and, where needed, a profile that the host already defines or a public certificate chain. It never carries a path, a script, a credential or a private key.
 - **Limits on the host.** The host runs each command at most once, enforces its own renewal rate limit and checks an installed certificate against its own pending key and trust store.
 
@@ -26,7 +26,7 @@ sudo systemctl try-restart fastacme-collector-api.service
 
 The output shows the management key string, which starts with `fam1.`, and its SHA-256 fingerprint. Running `manage-key` again asks for the passphrase and prints the same values, derived from the decrypted key. The key cannot be replaced, because hosts have pinned it.
 
-The key is stored in its own `management` folder next to the state folder. Only command-line commands use it. Both units hide that folder if it exists at startup. `init` creates it, and `status` creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
+The key is stored in its own `management` folder next to the state folder. Only command-line commands use it unless you [let the dashboard queue renewals](dashboard-actions.md#let-the-service-read-the-management-key). Both units hide that folder if it exists at startup. `init` creates it, and `status` creates it on an upgraded installation. Restart every running unit after the folder is first created. Skip the API command if its unit is absent. The commands leave stopped services stopped. `serve` and `api` log a warning at startup while they can read the key.
 
 ## Enable management on a host
 
@@ -57,6 +57,8 @@ Each signing command prompts for the management passphrase. With redirected inpu
 - A command expires after 48 hours. `--ttl HOURS` sets a value from 1 to 720. Hosts reject commands with a lifetime above 30 days.
 - The collector requires a confirmed capability and a renewal ID from a [compatible certificate row](deployment.md#check-the-migration). A profile change also requires a reported profile name.
 - A client can have 16 open commands. Expired commands leave the open list and release capacity even while the host is offline.
+
+With [dashboard actions](dashboard-actions.md) on, the dashboard can queue and cancel `renew` requests and shows the same results on each host's page.
 
 `show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. Cancelling stops delivery only. A command that already left the collector stays valid on the host until it expires or the host accepts a command with a higher sequence, and the host's result then replaces the cancelled status. Use a short `--ttl` for commands that may need to be withdrawn.
 

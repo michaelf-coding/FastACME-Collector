@@ -1,0 +1,635 @@
+using System.Globalization;
+using System.Text;
+
+namespace FastACME.Collector;
+
+// A message above the page content. Tone is "" for a warning, "done" or "failed".
+internal sealed record Notice(string Text, string Tone = "");
+
+// What every page needs: the form token of the signed-in user, the current time and the notices.
+internal sealed record PageView(string Token, DateTimeOffset Now, TimeSpan StaleAfter, IReadOnlyList<Notice> Notices);
+
+// One certificate row with the state of its renewal: the open request, or the reason why the
+// dashboard cannot queue one.
+internal sealed record CertificateEntry(DashboardRow Row, string? RenewalId, QueuedCommand? Open, string? Blocked);
+
+internal sealed record HostEntry(HostView Host, int OpenRequests);
+
+// Values of the settings page. KeyState is "present", "offline" or "missing".
+internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
+    int PairedHosts, int StaleHours, string Address, CertificateFacts Certificate, string KeyState,
+    int HostsAllowingRenewal, int OpenRequests, string Version);
+
+// One card of the settings page. Body is HTML.
+internal sealed record SettingsSection(string Id, string Title, string Summary, string Body);
+
+// Pages of the dashboard while dashboard actions are on. No page uses script. Every change is an
+// HTML form post that carries the form token of the signed-in user.
+internal static class DashboardPages
+{
+    public static string Certificates(PageView view, IReadOnlyList<CertificateEntry> entries)
+    {
+        var html = new StringBuilder("""
+            <div class="sheet list"><table class=certs aria-label="Certificates"><thead><tr>
+            <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Last updated</th>
+            <th scope="col">Certificate type</th><th scope="col">Challenge type</th><th scope="col">FastACME version</th>
+            <th scope="col">Client</th><th scope="col">Actions</th>
+            </tr></thead><tbody>
+            """);
+        foreach (var entry in entries)
+        {
+            Dashboard.AppendCells(html, entry.Row, view.Now, view.StaleAfter)
+                .Append("<td data-label=\"Actions\" class=actions>");
+            AppendRenewal(html, view, entry, hostPage: false);
+            html.Append("</td></tr>");
+        }
+        if (entries.Count == 0)
+            html.Append("<tr class=empty><td colspan=8>No certificates reported yet.</td></tr>");
+        html.Append("</tbody></table></div>");
+        return Page("Certificates", "/", view, html, refresh: "/");
+    }
+
+    // The renewal control of one certificate and the menu with its other actions.
+    private static void AppendRenewal(StringBuilder html, PageView view, CertificateEntry entry, bool hostPage)
+    {
+        var row = entry.Row;
+        string? from = hostPage ? "host" : null;
+        string renew = Link("/renew", ("client", row.ClientId), ("renewal", entry.RenewalId), ("from", from));
+        if (entry.Open is { } open)
+            html.Append("<span class=\"pill wait\">").Append(open.Deliveries > 0 ? "Sent" : "Queued").Append("</span>");
+        else if (entry.Blocked == null)
+            html.Append("<a class=btn href=\"").Append(renew).Append("\">Renew</a>");
+        else
+            html.Append("<span class=\"btn off\" aria-disabled=true title=\"").Append(E(entry.Blocked))
+                .Append("\">Renew</span>");
+
+        html.Append("<details class=menu name=row><summary class=\"btn icon\" aria-label=\"More actions for ")
+            .Append(E(row.Website)).Append("\"><svg aria-hidden=true><use href=#more /></svg></summary><div>");
+        if (entry.Open is { } queued)
+            AppendCancel(html, view, row.ClientId, queued.Sequence, from, "Cancel request");
+        else if (entry.Blocked == null)
+            html.Append("<a href=\"").Append(renew).Append("\">Renew when due…</a><a href=\"")
+                .Append(Link("/renew", ("client", row.ClientId), ("renewal", entry.RenewalId), ("force", "1"),
+                    ("from", from)))
+                .Append("\">Force renewal…</a>");
+        else
+            html.Append("<p class=why>").Append(E(entry.Blocked)).Append("</p>");
+        if (!hostPage)
+            html.Append("<a href=\"").Append(Link("/host", ("client", row.ClientId))).Append("\">Host details</a>")
+                .Append("<hr><a class=danger href=\"").Append(Link("/revoke", ("client", row.ClientId)))
+                .Append("\">Revoke host…</a>");
+        html.Append("</div></details>");
+    }
+
+    private static void AppendCancel(StringBuilder html, PageView view, string client, ulong sequence, string? from,
+        string text)
+    {
+        html.Append("<form method=post action=\"/cancel\">").Append(Hidden("csrf", view.Token))
+            .Append(Hidden("client", client)).Append(Hidden("sequence", sequence.ToString(CultureInfo.InvariantCulture)));
+        if (from != null)
+            html.Append(Hidden("from", from));
+        html.Append("<button type=submit>").Append(text).Append("</button></form>");
+    }
+
+    public static string Hosts(PageView view, IReadOnlyList<HostEntry> hosts)
+    {
+        int paired = hosts.Count(h => h.Host.Paired);
+        int waiting = hosts.Count(h => h.Host.PendingUntil > view.Now);
+        var html = new StringBuilder("<div class=bar><p>").Append(Count(paired, "host")).Append(" paired.");
+        if (waiting > 0)
+            html.Append(' ').Append(Count(waiting, "pairing key")).Append(" waiting for ")
+                .Append(waiting == 1 ? "its" : "their").Append(" first report.");
+        html.Append("""
+            </p><a class="btn primary" href="/pair">Pair a host</a></div>
+            <div class="sheet list"><table class=hosts aria-label="Hosts"><thead><tr>
+            <th scope="col">Host</th><th scope="col">Status</th><th scope="col">Certificates</th>
+            <th scope="col">Last report</th><th scope="col">FastACME version</th><th scope="col">Remote renewal</th>
+            <th scope="col">Actions</th>
+            </tr></thead><tbody>
+            """);
+        foreach (var (host, open) in hosts)
+        {
+            string details = Link("/host", ("client", host.Id));
+            html.Append("<tr><th scope=row>");
+            AppendName(html, host).Append("</th><td data-label=\"Status\">");
+            AppendStatus(html, view, host).Append("</td>");
+            if (host.Paired)
+            {
+                html.Append("<td data-label=\"Certificates\">").Append(host.Certificates.Length);
+                if (host.Hidden > 0)
+                    html.Append("<span class=hint>").Append(host.Hidden).Append(" hidden</span>");
+                html.Append("</td><td data-label=\"Last report\">");
+                AppendReported(html, view, host).Append("</td><td data-label=\"FastACME version\"><bdi>")
+                    .Append(E(host.FastAcmeVersion ?? "")).Append("</bdi></td><td data-label=\"Remote renewal\">");
+                AppendManagement(html, host);
+                if (open > 0)
+                    html.Append(" <span class=\"pill wait\">").Append(open).Append(" open</span>");
+                html.Append("</td><td data-label=\"Actions\" class=actions><a class=btn href=\"").Append(details)
+                    .Append("\">Details</a>");
+            }
+            else
+            {
+                html.Append("<td data-label=\"Certificates\">–</td><td data-label=\"Last report\">–</td>")
+                    .Append("<td data-label=\"FastACME version\">–</td><td data-label=\"Remote renewal\">–</td>")
+                    .Append("<td data-label=\"Actions\" class=actions><span class=\"btn off\" aria-disabled=true>Details</span>");
+            }
+            html.Append("<details class=menu name=row><summary class=\"btn icon\" aria-label=\"More actions for ")
+                .Append(E(host.Label ?? host.Id)).Append("\"><svg aria-hidden=true><use href=#more /></svg></summary><div>");
+            if (host.Paired)
+                html.Append("<a href=\"").Append(details).Append("#label\">Rename…</a><hr>");
+            html.Append("<a class=danger href=\"").Append(Link("/revoke", ("client", host.Id))).Append("\">")
+                .Append(host.Paired ? "Revoke host…" : "Withdraw key…").Append("</a></div></details></td></tr>");
+        }
+        if (hosts.Count == 0)
+            html.Append("<tr class=empty><td colspan=7>No hosts paired yet.</td></tr>");
+        html.Append("</tbody></table></div>");
+        return Page("Hosts", "/hosts", view, html, refresh: "/hosts");
+    }
+
+    public static string Host(PageView view, HostView host, IReadOnlyList<CertificateEntry> certificates,
+        IReadOnlyList<QueuedCommand>? commands, string? labelError = null, string? label = null)
+    {
+        var html = new StringBuilder("<div class=bar><div><h2><bdi>").Append(E(host.Label ?? "Host"))
+            .Append("</bdi></h2><p><code>").Append(E(host.Id))
+            .Append("</code></p></div><a class=btn href=\"/hosts\">All hosts</a></div><div class=grid><section class=card>")
+            .Append("<h3>Status</h3><dl><dt>Pairing</dt><dd>");
+        AppendStatus(html, view, host).Append("</dd>");
+        if (host.Paired)
+        {
+            html.Append("<dt>Last report</dt><dd>");
+            AppendReported(html, view, host).Append("</dd>");
+            if (host.SeenAt is { } seen)
+                html.Append("<dt>Last contact</dt><dd>").Append(Stamp(seen)).Append("</dd>");
+            html.Append("<dt>FastACME version</dt><dd><bdi>").Append(E(host.FastAcmeVersion ?? "")).Append("</bdi></dd>")
+                .Append("<dt>Remote renewal</dt><dd>");
+            AppendManagement(html, host);
+            html.Append("<span class=hint>").Append(host.Allows("renew")
+                    ? "Turn off on the host with <code>wacs --collector manage --off</code>"
+                    : host.Managed && !host.Confirmed
+                        ? "The latest report did not confirm the host's management settings"
+                        : "Allow on the host with <code>wacs --collector manage</code>")
+                .Append("</span></dd>");
+            if (host.Hidden > 0)
+                html.Append("<dt>Hidden rows</dt><dd>").Append(host.Hidden)
+                    .Append("<span class=hint>Rows with website names that this version does not show</span></dd>");
+        }
+        html.Append("</dl></section><section class=card id=label><h3 id=label-title>Label</h3>")
+            .Append("<p id=label-help>Shown with this host's rows. Leave it empty to remove the label.</p>");
+        if (labelError != null)
+            html.Append("<p class=\"warn red\" role=alert>").Append(E(labelError)).Append("</p>");
+        html.Append("<form class=stack method=post action=\"/label\">").Append(Hidden("csrf", view.Token))
+            .Append(Hidden("client", host.Id))
+            .Append("<input type=text name=label aria-labelledby=label-title aria-describedby=label-help maxlength=")
+            .Append(CollectorStore.MaxLabel).Append(" autocomplete=off value=\"").Append(E(label ?? host.Label ?? ""))
+            .Append("\"><div class=row><button class=btn type=submit>Save label</button></div></form></section></div>");
+
+        if (host.Paired)
+        {
+            html.Append("""
+                <h2 class=section>Certificates</h2>
+                <div class="sheet list"><table class=renewals aria-label="Certificates of this host"><thead><tr>
+                <th scope="col">Website name</th><th scope="col">SSL cert expiry</th><th scope="col">Challenge type</th>
+                <th scope="col">Renewal ID</th><th scope="col">Actions</th>
+                </tr></thead><tbody>
+                """);
+            foreach (var entry in certificates)
+            {
+                html.Append("<tr><th scope=row><bdi>").Append(E(entry.Row.Website))
+                    .Append("</bdi></th><td data-label=\"SSL cert expiry\">");
+                Dashboard.AppendExpiry(html, entry.Row.ExpiresAt, view.Now)
+                    .Append("</td><td data-label=\"Challenge type\"><code>").Append(E(entry.Row.ChallengeType))
+                    .Append("</code></td><td data-label=\"Renewal ID\">")
+                    .Append(entry.RenewalId == null ? "–" : $"<code>{E(entry.RenewalId)}</code>")
+                    .Append("</td><td data-label=\"Actions\" class=actions>");
+                AppendRenewal(html, view, entry, hostPage: true);
+                html.Append("</td></tr>");
+            }
+            if (certificates.Count == 0)
+                html.Append("<tr class=empty><td colspan=5>This host reports no certificates.</td></tr>");
+            html.Append("</tbody></table></div><h2 class=section>Requests</h2>");
+            if (commands == null)
+                html.Append("<p class=\"warn red\">The request queue of this host cannot be read. Restore it from ")
+                    .Append("backup or revoke the host.</p>");
+            else if (commands.Count == 0)
+                html.Append("<p class=quiet>No requests have been queued for this host.</p>");
+            else
+                AppendRequests(html, view, host, commands);
+        }
+
+        html.Append("<h2 class=section>").Append(host.Paired ? "Revoke" : "Withdraw").Append("</h2><section class=card><p>")
+            .Append(host.Paired
+                ? "Revoking removes this host's access, its certificate rows and its requests. The host must be " +
+                  "paired again before it can report."
+                : "Withdrawing removes the pairing key before a host uses it.")
+            .Append("</p><a class=\"btn danger\" href=\"").Append(Link("/revoke", ("client", host.Id))).Append("\">")
+            .Append(host.Paired ? "Revoke host…" : "Withdraw key…").Append("</a></section>");
+        return Page(host.Label ?? "Host", "/hosts", view, html);
+    }
+
+    private static void AppendRequests(StringBuilder html, PageView view, HostView host,
+        IReadOnlyList<QueuedCommand> commands)
+    {
+        html.Append("""
+            <div class="sheet list"><table class=requests aria-label="Requests for this host"><thead><tr>
+            <th scope="col">Number</th><th scope="col">Request</th><th scope="col">Certificate</th>
+            <th scope="col">Status</th><th scope="col">Queued</th><th scope="col">Expires</th><th scope="col">Actions</th>
+            </tr></thead><tbody>
+            """);
+        foreach (var command in commands.OrderByDescending(c => c.Sequence))
+        {
+            var sites = host.Certificates.Where(c => c.RenewalId == command.RenewalId).Select(c => c.Website).ToArray();
+            var (status, tone) = Describe(command);
+            html.Append("<tr><th scope=row>").Append(command.Sequence).Append("</th><td data-label=\"Request\">")
+                .Append(E(command.Action switch
+                {
+                    "renew" => command.Detail == "forced" ? "Forced renewal" : "Renewal when due",
+                    "setChallengeProfile" => "Challenge profile",
+                    "requestCsr" => "Signing request",
+                    "installCertificate" => "Certificate installation",
+                    _ => command.Action
+                })).Append("</td><td data-label=\"Certificate\">")
+                .Append(sites.Length > 0 ? $"<bdi>{E(string.Join(", ", sites))}</bdi>" : $"<code>{E(command.RenewalId)}</code>")
+                .Append("</td><td data-label=\"Status\"><span class=\"pill ").Append(tone).Append("\">").Append(E(status))
+                .Append("</span>");
+            if (command.Outcome is { Reason: not null } or { Message: not null })
+                html.Append("<span class=hint>").Append(E(string.Join(": ",
+                    new[] { command.Outcome.Reason, command.Outcome.Message }.Where(text => text != null)))).Append("</span>");
+            html.Append("</td><td data-label=\"Queued\">").Append(Stamp(command.IssuedAt))
+                .Append("</td><td data-label=\"Expires\">").Append(Stamp(command.ExpiresAt))
+                .Append("</td><td data-label=\"Actions\" class=actions>");
+            if (command.Outcome == null)
+            {
+                html.Append("<span class=inline>");
+                AppendCancel(html, view, host.Id, command.Sequence, "host", "Cancel");
+                html.Append("</span>");
+            }
+            else
+            {
+                html.Append('–');
+            }
+            html.Append("</td></tr>");
+        }
+        html.Append("</tbody></table></div>");
+    }
+
+    private static (string Text, string Tone) Describe(QueuedCommand command) => command.Outcome?.Status switch
+    {
+        null => command.Deliveries == 0 ? ("Queued", "wait") : ("Sent", "wait"),
+        "applied" => ("Applied", "ok"),
+        "failed" => ("Failed", "bad"),
+        "rejected" => ("Rejected by the host", "bad"),
+        "cancelled" => ("Cancelled", "none"),
+        "expired" => ("Expired", "none"),
+        "lost" => ("No result reported", "none"),
+        var other => (other, "none")
+    };
+
+    public static string Renew(PageView view, HostView host, string renewalId, IReadOnlyList<CertificateRow> certificates,
+        bool force, int hours, bool fromHost, string? blocked = null, string? error = null)
+    {
+        string back = fromHost ? Link("/host", ("client", host.Id)) : "/";
+        var html = new StringBuilder("""
+            <div class="sheet panel"><h2>Request renewal</h2>
+            <p>The host receives this request in the reply to its next poll and runs the renewal with its own plugins and credentials.</p>
+            <dl><dt>Host</dt><dd>
+            """);
+        AppendName(html, host, inline: true).Append("</dd><dt>Certificate</dt><dd><bdi>")
+            .Append(E(string.Join(", ", certificates.Select(c => c.Website)))).Append("</bdi>");
+        if (certificates.Count > 0)
+            html.Append("<span class=hint>Expires ").Append(Stamp(certificates.Min(c => c.ExpiresAt))).Append("</span>");
+        html.Append("</dd><dt>Renewal ID</dt><dd><code>").Append(E(renewalId)).Append("</code></dd></dl>");
+        if (blocked != null)
+        {
+            html.Append("<p class=warn>").Append(E(blocked)).Append("</p><div class=\"row top\"><a class=btn href=\"")
+                .Append(back).Append("\">Back</a></div></div>");
+            return Page("Request renewal", "/", view, html);
+        }
+        if (error != null)
+            html.Append("<p class=\"warn red\" role=alert>").Append(E(error)).Append("</p>");
+        html.Append("<form class=stack method=post action=\"/renew\">").Append(Hidden("csrf", view.Token))
+            .Append(Hidden("client", host.Id)).Append(Hidden("renewal", renewalId));
+        if (fromHost)
+            html.Append(Hidden("from", "host"));
+        html.Append("<fieldset><legend class=sr>Renewal type</legend>")
+            .Append("<label class=choice><input type=radio name=mode value=due").Append(force ? "" : " checked")
+            .Append("><span>Renew when due<small>The host renews only if the certificate is inside its renewal ")
+            .Append("window.</small></span></label>")
+            .Append("<label class=choice><input type=radio name=mode value=force").Append(force ? " checked" : "")
+            .Append("><span>Force renewal now<small>Runs before the certificate is due. Counts toward the certificate ")
+            .Append("authority's rate limits and can repeat installation steps.</small></span></label></fieldset>")
+            .Append("<label>Request expires after (hours)<input type=number name=ttl min=1 max=720 required value=")
+            .Append(hours).Append("></label>")
+            .Append("<label>Management passphrase<input type=password name=passphrase autocomplete=off required>")
+            .Append("<span class=hint>Signs this request. The collector uses the passphrase once and does not ")
+            .Append("store it.</span></label><div class=row><a class=btn href=\"").Append(back)
+            .Append("\">Cancel</a><button class=\"btn primary\" type=submit>Queue renewal</button></div></form></div>");
+        return Page("Request renewal", "/", view, html);
+    }
+
+    public static string Revoke(PageView view, HostView host, int openRequests)
+    {
+        string name = host.Label ?? (host.Paired ? "this host" : "this pairing key");
+        var html = new StringBuilder("<div class=\"sheet panel\"><h2>")
+            .Append(host.Paired ? "Revoke " : "Withdraw the pairing key for ").Append("<bdi>").Append(E(name))
+            .Append("</bdi>?</h2><p>").Append(host.Paired
+                ? "Revoking removes this host's access, its certificate rows and its requests. The host can no " +
+                  "longer report until it is paired again with a new key."
+                : "The key can no longer be used to pair a host.")
+            .Append("</p><dl><dt>Host</dt><dd>");
+        AppendName(html, host, inline: true).Append("</dd>");
+        if (host.Paired)
+        {
+            html.Append("<dt>Certificates</dt><dd>").Append(Count(host.Certificates.Length + host.Hidden, "row"))
+                .Append(" will be removed");
+            if (host.Certificates.Length > 0)
+                html.Append("<span class=hint><bdi>")
+                    .Append(E(string.Join(", ", host.Certificates.Select(c => c.Website).Take(6))))
+                    .Append(host.Certificates.Length > 6 ? ", …" : "").Append("</bdi></span>");
+            html.Append("</dd><dt>Last report</dt><dd>");
+            AppendReported(html, view, host).Append("</dd>");
+            if (openRequests > 0)
+                html.Append("<dt>Open requests</dt><dd>").Append(openRequests).Append(" will be removed</dd>");
+        }
+        html.Append("</dl><p class=\"warn red\">This cannot be undone.</p><form class=stack method=post action=\"/revoke\">")
+            .Append(Hidden("csrf", view.Token)).Append(Hidden("client", host.Id))
+            .Append("<div class=row><a class=btn href=\"/hosts\">Cancel</a><button class=\"btn danger primary\" type=submit>")
+            .Append(host.Paired ? "Revoke host" : "Withdraw key").Append("</button></div></form></div>");
+        return Page(host.Paired ? "Revoke host" : "Withdraw key", "/hosts", view, html);
+    }
+
+    public static string Pair(PageView view, string? label = null, string? error = null)
+    {
+        var html = new StringBuilder("""
+            <div class="sheet panel"><h2>Pair a host</h2>
+            <p>Creates a single-use pairing key. Enter it on the host with <code>wacs --collector setup</code> within 15 minutes.</p>
+            """);
+        if (error != null)
+            html.Append("<p class=\"warn red\" role=alert>").Append(E(error)).Append("</p>");
+        html.Append("<form class=stack method=post action=\"/pair\">").Append(Hidden("csrf", view.Token))
+            .Append("<label>Label (optional)<input type=text name=label maxlength=").Append(CollectorStore.MaxLabel)
+            .Append(" autocomplete=off value=\"").Append(E(label ?? "")).Append("\">")
+            .Append("<span class=hint>Shown with the host's rows, for example its role or location.</span></label>")
+            .Append("<div class=row><a class=btn href=\"/hosts\">Cancel</a>")
+            .Append("<button class=\"btn primary\" type=submit>Create pairing key</button></div></form></div>");
+        return Page("Pair a host", "/hosts", view, html);
+    }
+
+    public static string PairingKey(PageView view, string? label, string key, int port, DateTimeOffset expires)
+    {
+        var html = new StringBuilder("<div class=\"sheet panel\"><h2>Pairing key");
+        if (label != null)
+            html.Append(" for <bdi>").Append(E(label)).Append("</bdi>");
+        html.Append("""
+            </h2>
+            <p>Run <code>wacs --collector setup</code> on the host and enter these values. Setup sends the first report, which must arrive before the key expires.</p>
+            <dl><dt>Collector IP address</dt><dd>An address of this collector that the host can reach</dd>
+            <dt>UDP port</dt><dd><code>
+            """).Append(port).Append("</code></dd><dt>Remote key</dt><dd><span class=keybox>").Append(E(key))
+            .Append("</span></dd><dt>Expires</dt><dd>").Append(Stamp(expires)).Append(", unless used first</dd></dl>")
+            .Append("<p class=warn>This key is shown once. Transfer it privately and keep it out of shell history ")
+            .Append("and logs.</p><div class=\"row top\"><a class=\"btn primary\" href=\"/hosts\">Done</a></div></div>");
+        return Page("Pairing key", "/hosts", view, html);
+    }
+
+    // Sections appear in this order. A new section is one more entry.
+    private static IEnumerable<SettingsSection> SettingsSections(SettingsView settings, DateTimeOffset now)
+    {
+        var certificate = settings.Certificate;
+        int days = (int)Math.Floor((certificate.ExpiresAt - now.UtcDateTime).TotalDays);
+        yield return new("reporting", "Reporting", "Paired hosts send signed, encrypted reports to this UDP endpoint.",
+            $"<dt>Listening on</dt><dd><code>{E(settings.ReportingEndpoint)}</code> UDP</dd>" +
+            $"<dt>Reporting key SHA-256</dt><dd><code class=fp>{E(settings.ReportingKey)}</code>" +
+            (settings.PreviousReportingKey == null ? "" : "<span class=hint>The previous key is accepted until " +
+                $"<code>rotate-reporting-key --retire</code>: <code>{E(settings.PreviousReportingKey)}</code></span>") +
+            $"</dd><dt>Paired hosts</dt><dd>{settings.PairedHosts} <a href=\"/hosts\">Manage hosts</a></dd>" +
+            $"<dt>Stale after</dt><dd>{E(Dashboard.Duration(TimeSpan.FromHours(settings.StaleHours)))}" +
+            "<span class=hint>Set with <code>serve --stale-after HOURS</code></span></dd>");
+        yield return new("dashboard", "Dashboard", "This site. Every request needs the dashboard password.",
+            $"<dt>Address</dt><dd><code>{E(settings.Address)}</code></dd>" +
+            "<dt>Access mode</dt><dd>Password, user <code>collector</code>" +
+            "<span class=hint>Rotate the password with <code>dashboard-key</code></span></dd>" +
+            "<dt>Dashboard actions</dt><dd><span class=\"pill ok\">On</span>" +
+            "<span class=hint>Turn off with <code>dashboard-actions off</code></span></dd>");
+        yield return new("certificate", "TLS certificate", "Shared by the dashboard and the read-only API.",
+            $"<dt>SHA-256 fingerprint</dt><dd><code class=fp>{E(certificate.Fingerprint)}</code></dd>" +
+            $"<dt>Expires</dt><dd>{certificate.ExpiresAt.ToString("MMM d, yyyy", CultureInfo.InvariantCulture)} " +
+            (days < 0 ? "(expired)" : $"({Count(days, "day")})") + "</dd>" +
+            $"<dt>Names</dt><dd><bdi>{E(string.Join(", ", certificate.Names))}</bdi></dd>" +
+            $"<dt>Issuer</dt><dd><bdi>{E(certificate.Issuer ?? "Self-signed")}</bdi>" +
+            "<span class=hint>Renew or import with <code>renew-cert</code> and <code>import-cert</code></span></dd>");
+        yield return new("renewal", "Remote renewal",
+            "Hosts that allow it accept renewal requests signed with the management key.",
+            "<dt>Management key</dt><dd>" + settings.KeyState switch
+            {
+                "present" => "<span class=\"pill ok\">On this collector</span>" +
+                    "<span class=hint>Each request asks for the passphrase</span>",
+                "offline" => "<span class=\"pill none\">Signed offline</span>" +
+                    "<span class=hint>Queue requests with <code>command renew --export</code> and <code>sign-command</code></span>",
+                _ => "<span class=\"pill wait\">Not available</span><span class=hint>Create it with " +
+                    "<code>manage-key</code>, or let the service read it. See docs/dashboard-actions.md</span>"
+            } + "</dd>" +
+            $"<dt>Hosts allowing renewal</dt><dd>{settings.HostsAllowingRenewal} of {settings.PairedHosts}</dd>" +
+            $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>" +
+            $"<dt>Collector version</dt><dd>{E(settings.Version)}</dd>");
+    }
+
+    public static string Settings(PageView view, SettingsView settings)
+    {
+        var html = new StringBuilder("<div class=grid>");
+        foreach (var section in SettingsSections(settings, view.Now))
+            html.Append("<section class=card id=").Append(section.Id).Append("><h2>").Append(E(section.Title))
+                .Append("</h2><p>").Append(E(section.Summary)).Append("</p><dl>").Append(section.Body)
+                .Append("</dl></section>");
+        return Page("Settings", "/settings", view, html.Append("</div>"));
+    }
+
+    // A message in place of a page: a missing host, a refused form or a state error.
+    public static string Problem(PageView view, string title, string message, string back = "/")
+    {
+        var html = new StringBuilder("<div class=\"sheet panel\"><h2>").Append(E(title)).Append("</h2><p>")
+            .Append(E(message)).Append("</p><div class=\"row top\"><a class=btn href=\"").Append(E(back))
+            .Append("\">Back</a></div></div>");
+        return Page(title, "", view, html);
+    }
+
+    private static StringBuilder AppendName(StringBuilder html, HostView host, bool inline = false)
+    {
+        if (host.Label != null)
+            html.Append(inline ? "<strong><bdi>" : "<bdi class=label>").Append(E(host.Label))
+                .Append(inline ? "</bdi></strong> " : "</bdi>");
+        return html.Append("<code>").Append(E(host.Id)).Append("</code>");
+    }
+
+    private static StringBuilder AppendStatus(StringBuilder html, PageView view, HostView host)
+    {
+        if (host.PendingUntil is not { } until)
+            return html.Append("<span class=\"pill ok\">Paired</span>");
+        if (until <= view.Now)
+            return html.Append("<span class=\"pill none\">Key expired</span>");
+        int minutes = Math.Max(1, (int)Math.Ceiling((until - view.Now).TotalMinutes));
+        return html.Append("<span class=\"pill wait\">Key issued</span><span class=hint>Expires in ")
+            .Append(Count(minutes, "minute")).Append("</span>");
+    }
+
+    private static StringBuilder AppendReported(StringBuilder html, PageView view, HostView host)
+    {
+        if (host.ReceivedAt is not { } received)
+            return html.Append('–');
+        var age = view.Now - received;
+        return Dashboard.AppendAge(html, received, age, age > view.StaleAfter ? view.StaleAfter : null);
+    }
+
+    private static void AppendManagement(StringBuilder html, HostView host) => html.Append(
+        host.Allows("renew") ? "<span class=\"pill ok\">Allowed</span>"
+        : host.Managed && !host.Confirmed ? "<span class=\"pill wait\">Unconfirmed</span>"
+        : "<span class=\"pill none\">Reporting only</span>");
+
+    private static string Count(int count, string noun) => $"{count} {noun}{(count == 1 ? "" : "s")}";
+
+    private static string Stamp(DateTimeOffset time) =>
+        $"<time datetime=\"{Dashboard.Iso(time)}\">" +
+        time.UtcDateTime.ToString("MMM d, yyyy HH:mm 'UTC'", CultureInfo.InvariantCulture) + "</time>";
+
+    private static string Hidden(string name, string value) => $"<input type=hidden name={name} value=\"{E(value)}\">";
+
+    // A local URL, encoded for an attribute. Parameters without a value are left out.
+    private static string Link(string path, params (string Name, string? Value)[] query)
+    {
+        var url = new StringBuilder(path);
+        char separator = '?';
+        foreach (var (name, value) in query)
+        {
+            if (value == null)
+                continue;
+            url.Append(separator).Append(name).Append('=').Append(Uri.EscapeDataString(value));
+            separator = '&';
+        }
+        return E(url.ToString());
+    }
+
+    private static string E(string value) => Dashboard.E(value);
+
+    private static readonly (string Title, string Path)[] Navigation =
+        [("Certificates", "/"), ("Hosts", "/hosts"), ("Settings", "/settings")];
+
+    private static string Page(string title, string current, PageView view, StringBuilder body, string? refresh = null)
+    {
+        var html = new StringBuilder(Head.Length + body.Length + 2048)
+            .Append("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+            .Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>").Append(E(title))
+            .Append(" · FastACME Collector</title>").Append(Dashboard.Icons);
+        // The refresh target drops the query, so a confirmation is shown once.
+        if (refresh != null)
+            html.Append("<meta http-equiv=\"refresh\" content=\"60;url=").Append(refresh).Append("\">");
+        html.Append(Head).Append("<nav aria-label=\"Sections\">");
+        foreach (var (name, path) in Navigation)
+            html.Append("<a href=\"").Append(path).Append(path == current ? "\" aria-current=page>" : "\">").Append(name)
+                .Append("</a>");
+        html.Append("</nav></header>\n<main>");
+        foreach (var notice in view.Notices)
+            html.Append("<p class=\"notice ").Append(notice.Tone).Append("\" role=status>").Append(E(notice.Text))
+                .Append("</p>");
+        return html.Append(body).Append("</main></body></html>").ToString();
+    }
+
+    // Styles, symbols and the heading. The certificate table keeps the look of the read-only page.
+    private const string Head = $$$"""
+
+        <style>
+        *{box-sizing:border-box} :root{color-scheme:light dark;--back:#f3f6fa;--sheet:#fff;--ink:#11283e;--copy:#344c62;--muted:#50657a;--line:#dce5ed;--head:#f8fafd;--accent:#096c81;--onaccent:#fff;--icon:#738fa6;--code:#edf2f7;--hover:#fafcff;--good:#07644c;--goodbg:#e6f7f0;--soon:#805400;--soonbg:#fff2c8;--red:#a72438;--redbg:#ffe9ec;--shade:0 3px 7px #15355406,0 12px 36px #15355405;--lift:0 4px 10px #1535540f,0 18px 44px #1535541f}
+        body{margin:0;background:var(--back);color:var(--copy);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+        header,main{width:min(96%,1400px);margin:auto}main{padding-bottom:30px}
+        header{display:flex;align-items:center;justify-content:space-between;gap:0 24px;flex-wrap:wrap}
+        h1{display:flex;gap:12px;align-items:center;font-size:23px;letter-spacing:-.8px;color:var(--ink);margin:34px 0 24px;font-weight:750}
+        h1 span{color:var(--accent);font-weight:500;letter-spacing:-.6px}h1 svg{width:38px;height:42px}
+        nav{display:flex;gap:4px;flex-wrap:wrap}
+        nav a{padding:8px 14px;border-radius:9px;color:var(--muted);font-weight:650;text-decoration:none}
+        nav a:hover{color:var(--ink)}nav a[aria-current]{background:var(--sheet);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
+        .sheet,.card{background:var(--sheet);border:1px solid var(--line);border-radius:13px;box-shadow:var(--shade)}
+        table{--pad:clamp(6px,3vw - 23px,16px);border-collapse:separate;border-spacing:0;width:100%;text-align:left;table-layout:fixed}
+        th,td{padding:16px var(--pad);overflow-wrap:anywhere;vertical-align:middle}
+        thead th{color:var(--muted);font-size:12px;line-height:1.4;font-weight:650;background:var(--head);padding-top:15px;padding-bottom:15px}
+        thead th:first-child{border-radius:12px 0 0}thead th:last-child{border-radius:0 12px 0 0}
+        .certs thead th:first-child{width:19%}.certs thead th:nth-child(2),.renewals thead th:nth-child(2){width:calc(141px + 2 * var(--pad))}
+        .certs thead th:nth-child(3){width:10.5%}.certs thead th:nth-child(6){width:calc(112px + 2 * var(--pad))}.certs thead th:nth-child(7){width:calc(184px + 2 * var(--pad))}
+        .certs thead th:last-child,.renewals thead th:last-child{width:calc(104px + 2 * var(--pad))}
+        .hosts thead th:first-child{width:22%}.hosts thead th:last-child{width:calc(150px + 2 * var(--pad))}
+        .renewals thead th:first-child{width:26%}.requests thead th:first-child{width:calc(64px + 2 * var(--pad))}.requests thead th:last-child{width:calc(96px + 2 * var(--pad))}
+        tbody th,tbody td{border-top:1px solid var(--line)}tbody tr:hover>*{background:var(--hover)}
+        tbody tr:last-child>:first-child{border-radius:0 0 0 12px}tbody tr:last-child>:last-child{border-radius:0 0 12px}
+        tbody th{font-weight:600;color:var(--ink)}.certs tbody th{padding-left:calc(25px + var(--pad));position:relative}
+        .site{color:var(--icon);position:absolute;top:calc(50% - 8px);left:var(--pad)}
+        svg{width:16px;height:16px;flex:none}code{background:var(--code);font-size:12.5px;line-height:1.8;padding:4px 7px;border-radius:5px}
+        .expiry{display:inline-flex;gap:9px;align-items:center;font-size:13px;font-weight:650;padding:6px 12px;border-radius:8px;min-width:141px}
+        small{display:block;font-size:11.5px;font-weight:500}.valid{color:var(--good);background:var(--goodbg)}.soon{color:var(--soon);background:var(--soonbg)}.expired{color:var(--red);background:var(--redbg)}
+        .age{white-space:nowrap;display:inline-flex;gap:7px;align-items:center;font-weight:650;padding:4px 9px;border-radius:7px}.stale{color:var(--soon);background:var(--soonbg)}
+        .label{display:block;font-weight:600;color:var(--ink);margin-bottom:4px}
+        .notice{margin:0 0 18px;padding:12px 16px;border-radius:10px;font-weight:600;color:var(--soon);background:var(--soonbg)}
+        .notice.done{color:var(--good);background:var(--goodbg)}.notice.failed{color:var(--red);background:var(--redbg)}
+        .empty td{display:table-cell;text-align:center;color:var(--muted);padding:56px 16px}
+        .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+        .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:32px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit;font-size:13px;font-weight:650;line-height:1.3;text-decoration:none;cursor:pointer;white-space:nowrap}
+        .btn:hover{border-color:var(--icon)}.btn:focus-visible,summary:focus-visible,a:focus-visible,input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+        .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--onaccent)}
+        .btn.danger{color:var(--red)}.btn.danger.primary{background:var(--red);border-color:var(--red);color:var(--onaccent)}
+        .btn.off{color:var(--muted);background:var(--head);cursor:default;border-color:var(--line)}
+        .btn.icon{width:32px;padding:0}
+        .actions{white-space:nowrap}.actions>*{vertical-align:middle}.actions>*+*{margin-left:6px}
+        .pill{white-space:nowrap;display:inline-flex;gap:6px;align-items:center;padding:4px 10px;border-radius:999px;font-size:12.5px;font-weight:650;color:var(--accent);background:var(--code)}
+        .pill.ok{color:var(--good);background:var(--goodbg)}.pill.wait{color:var(--soon);background:var(--soonbg)}.pill.none{color:var(--muted)}.pill.bad{color:var(--red);background:var(--redbg)}
+        .menu{display:inline-block;position:relative}.menu summary{list-style:none}.menu summary::-webkit-details-marker{display:none}
+        .menu[open] summary{border-color:var(--icon);background:var(--head)}
+        .menu>div{position:absolute;right:0;top:calc(100% + 6px);z-index:5;min-width:196px;padding:6px;background:var(--sheet);border:1px solid var(--line);border-radius:11px;box-shadow:var(--lift);white-space:normal}
+        tbody tr:nth-last-child(-n+2):not(:nth-child(-n+3)) .menu>div{top:auto;bottom:calc(100% + 6px)}
+        .menu a,.menu button{display:block;width:100%;padding:8px 11px;border:0;border-radius:7px;background:none;color:var(--ink);font:inherit;font-weight:600;text-align:left;text-decoration:none;cursor:pointer}
+        .menu a:hover,.menu button:hover{background:var(--head)}.menu a.danger{color:var(--red)}.menu hr{border:0;border-top:1px solid var(--line);margin:6px 0}
+        .menu form,.inline form{margin:0}.why{margin:0;padding:8px 11px;color:var(--muted);font-size:12.5px;max-width:240px}
+        .inline button{min-height:32px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit;font-size:13px;font-weight:650;cursor:pointer}
+        .card a:not(.btn),.bar a:not(.btn),.panel a:not(.btn){color:var(--accent);font-weight:600}
+        .fp{display:block;padding:7px 10px;line-height:1.55}
+        .bar{display:flex;align-items:center;justify-content:space-between;gap:12px 24px;flex-wrap:wrap;margin:0 0 16px}
+        .bar p{margin:0;color:var(--muted)}.bar h2{margin-bottom:8px}
+        h2{margin:0 0 4px;font-size:17px;letter-spacing:-.3px;color:var(--ink)}h3{margin:0 0 4px;font-size:15px;color:var(--ink)}
+        .section{margin:28px 0 12px}.quiet{margin:0;color:var(--muted)}
+        .panel{width:min(100%,620px);margin:0 auto;padding:26px 28px 28px}.panel p{margin:6px 0 0}
+        .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+        .card{padding:22px 24px}.card>p{margin:0 0 14px;color:var(--muted)}
+        dl{display:grid;grid-template-columns:minmax(120px,34%) minmax(0,1fr);gap:0;margin:16px 0 0}
+        dt,dd{margin:0;padding:10px 0;border-top:1px solid var(--line)}dt{color:var(--muted);font-weight:600;padding-right:16px}
+        dd{color:var(--ink);overflow-wrap:anywhere}dd code{white-space:normal;overflow-wrap:anywhere}
+        .hint{display:block;margin-top:4px;color:var(--muted);font-size:12.5px;font-weight:400}
+        form.stack{display:grid;gap:16px;margin-top:20px}.card form.stack{margin-top:0}fieldset{display:grid;gap:10px;border:0;margin:0;padding:0;min-width:0}
+        label{display:grid;gap:6px;color:var(--ink);font-weight:650}
+        input[type=text],input[type=password],input[type=number]{width:100%;min-height:38px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:var(--sheet);color:var(--ink);font:inherit}
+        .choice{display:flex;gap:10px;align-items:flex-start;font-weight:600;padding:12px 14px;border:1px solid var(--line);border-radius:10px}
+        .choice input{margin:3px 0 0;accent-color:var(--accent)}.choice small{font-weight:400;color:var(--muted);font-size:12.5px}
+        .row{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px}.row.top{margin-top:20px}
+        .keybox{display:block;padding:12px 14px;border-radius:9px;background:var(--code);font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;color:var(--ink);user-select:all}
+        .warn{margin:18px 0 0;padding:12px 14px;border-radius:10px;color:var(--soon);background:var(--soonbg);font-weight:600}
+        .warn.red{color:var(--red);background:var(--redbg)}.card>.warn{margin:0 0 14px}
+        @media(prefers-color-scheme:dark){:root{--back:#0b141e;--sheet:#131f2c;--ink:#ecf3fa;--copy:#c7d7e6;--muted:#acc0d3;--line:#2a394b;--head:#192736;--accent:#70d9d5;--onaccent:#0b141e;--icon:#86a4bc;--code:#243648;--hover:#182b3a;--good:#79e7be;--goodbg:#113931;--soon:#ffdc73;--soonbg:#443518;--red:#ffa0ab;--redbg:#48232f;--lift:0 4px 10px #0006,0 18px 44px #0009}}
+        @media(max-width:1180px){.certs thead th:first-child{width:16%}.certs thead th:nth-child(3){width:10%}.certs thead th:nth-child(6){width:8%}}
+        @media(max-width:960px){
+        h1{margin:20px 0 12px;font-size:21px}h1 svg{width:34px;height:36px}nav{margin:0 0 16px -8px}
+        .sheet.list{border:0;background:none;box-shadow:none;border-radius:0}
+        table,tbody{display:block}thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+        tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:1px solid var(--line);background:var(--sheet);border-radius:12px;margin-bottom:14px}
+        tbody tr:last-child{margin-bottom:0}tbody th,tbody td{border-top:0}tbody tr:hover>*{background:none}
+        tbody th,.certs tbody th{grid-column:1/-1;border-bottom:1px solid var(--line);padding:14px 16px;background:var(--head);border-radius:12px 12px 0 0}
+        .certs tbody th{padding-left:42px}tbody tr:hover>th{background:var(--head)}tbody tr:last-child>th:first-child{border-radius:12px 12px 0 0}
+        .site{left:16px}td{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 14px;min-width:0}
+        td:before{content:attr(data-label);font-size:12px;color:var(--muted);font-weight:600}
+        .certs td:nth-child(2),.certs td:nth-child(7),td.actions{grid-column:1/-1;flex-direction:row;align-items:center;justify-content:space-between}
+        .certs td:nth-child(2){padding-top:14px}td.actions{padding:12px 14px;border-top:1px solid var(--line);justify-content:flex-end;gap:8px}
+        td.actions:before{margin-right:auto}.actions>*+*{margin-left:0}
+        .empty td{grid-column:1/-1}.empty td:before{content:none}td>*{max-width:100%}
+        .grid{grid-template-columns:minmax(0,1fr)}.panel{padding:22px 18px}
+        }@media(max-width:325px){.certs td:nth-child(2){flex-direction:column;align-items:start}}
+        </style></head><body>
+        <svg style="display:none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        {{{Dashboard.Symbols}}}
+          <symbol id="more" viewBox="0 0 20 20"><g fill="currentColor"><circle cx="4.5" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="15.5" cy="10" r="1.6"/></g></symbol>
+        </svg>
+        <header><h1>{{{Dashboard.Logo}}}</h1>
+        """;
+}

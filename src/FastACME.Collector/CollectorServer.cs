@@ -70,8 +70,9 @@ internal static class CollectorServer
     }
 
     // With a certificate source, a renewed or imported certificate is served without restart.
+    // The log receives the changes that signed-in users make from the dashboard.
     public static WebApplication Create(Options options, CollectorStore store, X509Certificate2 certificate,
-        CertificateSource? source = null)
+        CertificateSource? source = null, Action<string, string?>? log = null, TimeProvider? clock = null)
     {
         var builder = Builder();
         var fixedContext = source == null ? SslStreamCertificateContext.Create(certificate, null, offline: true) : null;
@@ -90,40 +91,7 @@ internal static class CollectorServer
         }));
 
         var app = builder.Build();
-        app.Run(async context =>
-        {
-            var response = context.Response;
-            var request = context.Request;
-            response.Headers.CacheControl = "no-store";
-            response.Headers.Pragma = "no-cache";
-            response.Headers.XContentTypeOptions = "nosniff";
-            response.Headers.XFrameOptions = "DENY";
-            response.Headers["Referrer-Policy"] = "no-referrer";
-            response.Headers.StrictTransportSecurity = "max-age=31536000";
-            response.Headers.ContentSecurityPolicy =
-                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
-            // The launch flag forces password mode. Otherwise the stored mode applies.
-            bool password = options.RemoteDashboard || store.PasswordMode;
-            if (!HttpMethods.IsGet(request.Method) || request.Path != "/" || (!password && !IsLocal(context)))
-            {
-                response.StatusCode = StatusCodes.Status404NotFound;
-                return;
-            }
-            if (password && !store.Authenticate(request.Headers.Authorization.ToString()))
-            {
-                response.Headers.WWWAuthenticate = "Basic realm=\"FastACME Collector\"";
-                response.Headers.Connection = "close";
-                response.StatusCode = StatusCodes.Status401Unauthorized;
-                return;
-            }
-            response.ContentType = "text/html; charset=utf-8";
-            var expires = (source?.Leaf ?? certificate).NotAfter.ToUniversalTime();
-            string? notice = expires < DateTime.UtcNow.AddDays(30)
-                ? $"The collector's TLS certificate expires on {expires:MMM d, yyyy}. Renew it with renew-cert or import-cert."
-                : null;
-            await response.WriteAsync(Dashboard.Render(store.Rows(), DateTimeOffset.UtcNow, notice, options.StaleHours),
-                context.RequestAborted);
-        });
+        app.Run(new DashboardSite(options, store, () => source?.Leaf ?? certificate, log, clock).Handle);
         return app;
     }
 
@@ -136,13 +104,5 @@ internal static class CollectorServer
         if (!password && !IPAddress.IsLoopback(options.WebListen))
             throw new CollectorException(
                 "Non-loopback --web-listen requires password mode. Run dashboard-auth password or add --remote-dashboard.");
-    }
-
-    private static bool IsLocal(HttpContext context)
-    {
-        var host = context.Request.Host.Host;
-        return context.Connection.RemoteIpAddress is { } remote && IPAddress.IsLoopback(remote) &&
-            (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-             (IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address)));
     }
 }
