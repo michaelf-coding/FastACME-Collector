@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using FastACME.Collector.Alerts;
 
 namespace FastACME.Collector;
 
@@ -25,6 +26,12 @@ internal sealed record RecoveryCodes(byte[][] Digests, DateTimeOffset CreatedAt)
 internal sealed record AccountEvent(DateTimeOffset At, string Kind, string Client, string? Agent = null,
     string? Detail = null, int Count = 1);
 
+// The digest of the code that confirms the email address.
+internal sealed record EmailCode(byte[] Hash, DateTimeOffset ExpiresAt);
+
+// The alerts that a user receives at the confirmed address of the account. Null Hosts means every host.
+internal sealed record PersonalAlerts(Dictionary<string, Delivery> Events, string[]? Hosts = null);
+
 // Epoch changes whenever existing sessions must end. A session is valid only for the epoch it started in.
 internal sealed record Account(string Name, string Id, string Role, string Epoch, DateTimeOffset CreatedAt)
 {
@@ -33,6 +40,9 @@ internal sealed record Account(string Name, string Id, string Role, string Epoch
 
     public bool Disabled { get; init; }
     public string? Email { get; init; }
+    public bool EmailConfirmed { get; init; }
+    public EmailCode? EmailCode { get; init; }
+    public PersonalAlerts? Alerts { get; init; }
     public SetupPassword? Setup { get; init; }
     public PasswordHash? Password { get; init; }
     public AuthenticatorApp? Authenticator { get; init; }
@@ -42,6 +52,7 @@ internal sealed record Account(string Name, string Id, string Role, string Epoch
     public AccountEvent[] Activity { get; init; } = [];
 
     [JsonIgnore] public bool Administrator => Role == AdministratorRole;
+    [JsonIgnore] public string? ConfirmedEmail => EmailConfirmed ? Email : null;
     [JsonIgnore] public bool HasSecondStep => Authenticator != null || Passkeys.Length > 0;
     // A new account is complete after it has a password of its own, a second step and recovery codes.
     [JsonIgnore] public bool Complete => Password != null && HasSecondStep && Recovery != null;
@@ -69,7 +80,7 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
             return false;
         int at = email.IndexOf('@');
         return at is > 0 and <= 64 && at == email.LastIndexOf('@') && at < email.Length - 1 &&
-            Uri.CheckHostName(email[(at + 1)..]) == UriHostNameType.Dns;
+            Uri.CheckHostName(email[(at + 1)..]) == UriHostNameType.Dns && AlertStore.NormalizeAddress(email) != null;
     }
 
     // Creates the folder and turns the password of an earlier version into the setup password of the first account.

@@ -14,8 +14,8 @@ internal sealed partial class DashboardSite
     private readonly AlertStore alerts = new(store.DataPath);
     private readonly AlertEditor editor = new(store, new AlertStore(store.DataPath), mail ?? new SmtpTransport(),
         clock ?? TimeProvider.System);
-    // Confirmation codes and test messages that this process sent recently.
-    private readonly Queue<DateTimeOffset> mailed = new();
+    // Confirmation codes and test messages that this process sent recently, by account.
+    private readonly Dictionary<string, Queue<DateTimeOffset>> mailed = new();
 
     private Task GetAlerts(Route route, HttpContext context, PageView view)
     {
@@ -184,9 +184,9 @@ internal sealed partial class DashboardSite
         {
             string? problem;
             int status = StatusCodes.Status502BadGateway;
-            if (!TakeMail())
+            if (!TakeMail(visitor.Account))
             {
-                problem = $"The dashboard sends at most {MaxMail} messages in {MailWindow.TotalMinutes:0} minutes. Try again later.";
+                problem = MailLimit;
                 status = StatusCodes.Status429TooManyRequests;
             }
             else
@@ -209,16 +209,21 @@ internal sealed partial class DashboardSite
         }
     }
 
-    private bool TakeMail()
+    private static string MailLimit =>
+        $"You can send at most {MaxMail} messages in {MailWindow.TotalMinutes:0} minutes. Try again later.";
+
+    private bool TakeMail(Account account)
     {
         var now = time.GetUtcNow();
         lock (mailed)
         {
-            while (mailed.TryPeek(out var oldest) && now - oldest >= MailWindow)
-                mailed.Dequeue();
-            if (mailed.Count >= MaxMail)
+            if (!mailed.TryGetValue(account.Id, out var sent))
+                sent = mailed[account.Id] = new();
+            while (sent.TryPeek(out var oldest) && now - oldest >= MailWindow)
+                sent.Dequeue();
+            if (sent.Count >= MaxMail)
                 return false;
-            mailed.Enqueue(now);
+            sent.Enqueue(now);
             return true;
         }
     }
@@ -232,7 +237,8 @@ internal sealed partial class DashboardSite
                 smtp.Security switch { SmtpSecurity.StartTls => "starttls", SmtpSecurity.Tls => "tls", _ => "none" },
                 smtp.From, smtp.User ?? "", smtp.PinnedCertificate ?? ""),
             new(string.Join(", ", settings.DueDays), $"{settings.DigestHour}", settings.HideWebsites,
-                settings.DashboardUrl ?? ""), options.StaleHours);
+                settings.DashboardUrl ?? ""), options.StaleHours,
+            Accounts.List().Count(AlertService.WantsAlerts));
     }
 
     // Null when the stored settings cannot be read. The other settings are still shown then.

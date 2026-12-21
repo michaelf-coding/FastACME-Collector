@@ -1,17 +1,23 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using FastACME.Updates;
 
 namespace FastACME.Collector.Alerts;
 
+// Account names the dashboard user in a message about changes to the account.
 internal sealed record PendingMail(string To, AlertEvent[] Events, bool Digest, int Attempts,
-    DateTimeOffset Created, DateTimeOffset NextAttempt);
+    DateTimeOffset Created, DateTimeOffset NextAttempt, string? Account = null);
+
+// The confirmed address of an account and its latest activity at the previous evaluation.
+internal sealed record AccountState(string? Address, DateTimeOffset Latest);
 
 // State that only serve writes: what the monitor has seen, mail waiting for delivery or for the
 // daily summary, recent sends for the hourly limit, and the last delivery result.
 internal sealed record AlertRuntime(MonitorState Monitor, PendingMail[] Outbox,
     Dictionary<string, AlertEvent[]> Digest, DateOnly? LastDigest, Dictionary<string, DateTimeOffset[]> Sent,
-    DateTimeOffset? LastSuccess = null, string? LastError = null, DateTimeOffset? LastErrorAt = null)
+    DateTimeOffset? LastSuccess = null, string? LastError = null, DateTimeOffset? LastErrorAt = null,
+    Dictionary<string, AccountState>? Accounts = null)
 {
     public static AlertRuntime Empty => new(MonitorState.Empty, [], [], null, []);
 }
@@ -28,6 +34,13 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     public const int MaxOutbox = 500;
     public const int MaxDigestEvents = 1000;
     private static readonly TimeSpan GiveUpAfter = TimeSpan.FromHours(24);
+
+    // Account activity that is mailed to the user. Sign-ins and new names are only listed in the profile.
+    private static readonly HashSet<string> SecurityChanges =
+    [
+        "password-changed", "email-changed", "app-added", "app-removed", "passkey-added", "passkey-removed",
+        "recovery-created", "recovery-used", "user-reset", "user-disabled", "user-enabled", "role-changed"
+    ];
 
     private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> refusals = new();
     private byte[]? lastWritten;
@@ -81,9 +94,12 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
 
         var (events, monitor) = AlertMonitor.Evaluate(runtime.Monitor, store.ClientViews(), now, staleAfter,
             settings.DueDays, collectorCertificate(), RefusalCounts(now), updates?.Invoke(), currentVersion);
-        runtime = Route(runtime with { Monitor = monitor }, settings, events, now);
-        runtime = CollectDigest(runtime, settings, now);
-        runtime = await DeliverAsync(runtime, settings, now, cancellationToken);
+        var accounts = store.Accounts.List();
+        var recipients = Recipients(settings, accounts);
+        runtime = Route(runtime with { Monitor = monitor }, recipients, events, now);
+        runtime = AccountChanges(runtime, accounts, now);
+        runtime = CollectDigest(runtime, settings, recipients, now);
+        runtime = await DeliverAsync(runtime, settings, recipients, now, cancellationToken);
         SaveRuntime(runtime);
     }
 
@@ -102,37 +118,84 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
         return counts;
     }
 
-    // Sends each event to every confirmed recipient that chose it, as an instant email or into the
-    // daily summary. A security release does not wait for the summary. Host filters apply to alerts
-    // about a host.
-    internal static AlertRuntime Route(AlertRuntime runtime, AlertSettings settings,
+    // The confirmed recipients by address: those that administrators manage and the users who chose
+    // alerts in their profile. An address can have one entry of each kind.
+    internal static ILookup<string, Recipient> Recipients(AlertSettings settings, IEnumerable<Account> accounts) =>
+        settings.Recipients.Where(r => r.Confirmed).Concat(accounts.Where(WantsAlerts).Select(Personal))
+            .ToLookup(r => r.Address, StringComparer.OrdinalIgnoreCase);
+
+    // True when a user receives the alerts chosen in the profile.
+    public static bool WantsAlerts(Account account) =>
+        account is { Disabled: false, ConfirmedEmail: not null, Alerts: { } alerts } &&
+        AlertCatalog.For(account, alerts.Events).Count > 0;
+
+    private static Recipient Personal(Account account) =>
+        new(account.Email!, true, AlertCatalog.For(account, account.Alerts!.Events), account.Alerts.Hosts);
+
+    // Queues mail about security changes since the previous evaluation. It goes to the address that was
+    // confirmed then, so a change of the address is reported to the earlier one.
+    private static AlertRuntime AccountChanges(AlertRuntime runtime, IReadOnlyList<Account> accounts, DateTimeOffset now)
+    {
+        var states = new Dictionary<string, AccountState>();
+        var outbox = runtime.Outbox.ToList();
+        foreach (var account in accounts)
+        {
+            var latest = account.Activity.Select(entry => entry.At).Append(account.CreatedAt).Max();
+            if (runtime.Accounts?.GetValueOrDefault(account.Id) is { } before)
+            {
+                // An address that was just confirmed learns only about later changes.
+                var since = before.Address != null ? before.Latest : account.Activity
+                    .Where(entry => entry.Kind == "email-confirmed").Select(entry => entry.At).Append(before.Latest).Max();
+                AlertEvent[] changes = [.. account.Activity
+                    .Where(entry => entry.At > since && SecurityChanges.Contains(entry.Kind))
+                    .OrderBy(entry => entry.At).Select(Change)];
+                if (changes.Length > 0 && (before.Address ?? account.ConfirmedEmail) is { } address)
+                    outbox.Add(new(address, changes, false, 0, now, now, account.Name));
+                if (before.Latest > latest)
+                    latest = before.Latest;
+            }
+            states[account.Id] = new(account.ConfirmedEmail, latest);
+        }
+        return runtime with { Accounts = states, Outbox = [.. outbox.TakeLast(MaxOutbox)] };
+    }
+
+    private static AlertEvent Change(AccountEvent entry)
+    {
+        string summary = DashboardPages.Describe(entry);
+        return new("account", null, summary, summary, string.Create(CultureInfo.InvariantCulture,
+            $"{entry.At.UtcDateTime:MMM d, yyyy HH:mm} UTC, {entry.Client}{(entry.Agent == null ? "" : ", " + entry.Agent)}"),
+            entry.At);
+    }
+
+    // Sends each event to every address that chose it, as an instant email or into the daily summary. A
+    // security release does not wait for the summary. Host filters apply to alerts about a host. With two
+    // entries for an address, immediate wins.
+    internal static AlertRuntime Route(AlertRuntime runtime, ILookup<string, Recipient> recipients,
         IReadOnlyList<AlertEvent> events, DateTimeOffset now)
     {
         if (events.Count == 0)
             return runtime;
         var outbox = runtime.Outbox.ToList();
-        var digest = runtime.Digest.ToDictionary(d => d.Key, d => d.Value.ToList());
-        foreach (var recipient in settings.Recipients.Where(r => r.Confirmed))
+        var digest = runtime.Digest.ToDictionary(d => d.Key, d => d.Value.ToList(), StringComparer.OrdinalIgnoreCase);
+        foreach (var recipient in recipients)
         {
             var instant = new List<AlertEvent>();
             foreach (var item in events)
             {
-                if (!recipient.Events.TryGetValue(item.Type, out var delivery) || delivery == Delivery.Off)
-                    continue;
-                if (item.ClientId != null && recipient.Hosts != null && !recipient.Hosts.Contains(item.ClientId))
-                    continue;
-                if (delivery == Delivery.Instant || item.Security)
+                var chosen = recipient.Where(r => item.ClientId == null || r.Hosts?.Contains(item.ClientId) != false)
+                    .Select(r => r.Events.GetValueOrDefault(item.Type)).ToList();
+                if (chosen.Contains(Delivery.Instant) || (item.Security && chosen.Contains(Delivery.Digest)))
                     instant.Add(item);
-                else
+                else if (chosen.Contains(Delivery.Digest))
                 {
-                    var list = digest.TryGetValue(recipient.Address, out var existing) ? existing
-                        : digest[recipient.Address] = [];
+                    var list = digest.TryGetValue(recipient.Key, out var existing) ? existing
+                        : digest[recipient.Key] = [];
                     if (list.Count < MaxDigestEvents)
                         list.Add(item);
                 }
             }
             if (instant.Count > 0)
-                outbox.Add(new(recipient.Address, [.. instant], false, 0, now, now));
+                outbox.Add(new(recipient.Key, [.. instant], false, 0, now, now));
         }
         return runtime with
         {
@@ -142,24 +205,23 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     }
 
     // Moves the collected summary events into the outbox once a day at the configured local hour.
-    private AlertRuntime CollectDigest(AlertRuntime runtime, AlertSettings settings, DateTimeOffset now)
+    private AlertRuntime CollectDigest(AlertRuntime runtime, AlertSettings settings,
+        ILookup<string, Recipient> recipients, DateTimeOffset now)
     {
         var local = TimeZoneInfo.ConvertTime(now, time.LocalTimeZone);
         var today = DateOnly.FromDateTime(local.DateTime);
         if (local.Hour < settings.DigestHour || runtime.LastDigest == today)
             return runtime;
-        var confirmed = settings.Recipients.Where(r => r.Confirmed).Select(r => r.Address).ToHashSet();
         var outbox = runtime.Outbox.ToList();
         foreach (var (address, items) in runtime.Digest)
-            if (items.Length > 0 && confirmed.Contains(address))
+            if (items.Length > 0 && recipients.Contains(address))
                 outbox.Add(new(address, items, true, 0, now, now));
         return runtime with { Outbox = [.. outbox.TakeLast(MaxOutbox)], Digest = [], LastDigest = today };
     }
 
-    private async Task<AlertRuntime> DeliverAsync(AlertRuntime runtime, AlertSettings settings, DateTimeOffset now,
-        CancellationToken cancellationToken)
+    private async Task<AlertRuntime> DeliverAsync(AlertRuntime runtime, AlertSettings settings,
+        ILookup<string, Recipient> recipients, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var current = settings.Recipients.Where(r => r.Confirmed).Select(r => r.Address).ToHashSet();
         var sent = runtime.Sent.ToDictionary(s => s.Key, s => s.Value.Where(t => now - t < TimeSpan.FromHours(1)).ToList());
         var remaining = new List<PendingMail>();
         var failures = new List<AlertEvent>();
@@ -168,9 +230,9 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
         DateTimeOffset? lastSuccess = runtime.LastSuccess, lastErrorAt = runtime.LastErrorAt;
         string? lastError = runtime.LastError;
 
-        foreach (var group in runtime.Outbox.GroupBy(m => (m.To, m.Digest)))
+        foreach (var group in runtime.Outbox.GroupBy(m => (m.To, m.Digest, m.Account)))
         {
-            if (!current.Contains(group.Key.To))
+            if (group.Key.Account == null && !recipients.Contains(group.Key.To))
                 continue; // The recipient was removed or unconfirmed.
             var due = group.Where(m => m.NextAttempt <= now).ToList();
             remaining.AddRange(group.Where(m => m.NextAttempt > now));
@@ -178,7 +240,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
                 continue;
             // Merge waiting mail for the same recipient, so a backlog becomes one message.
             var merged = new PendingMail(group.Key.To, [.. due.SelectMany(m => m.Events)], group.Key.Digest,
-                due.Max(m => m.Attempts), due.Min(m => m.Created), now);
+                due.Max(m => m.Attempts), due.Min(m => m.Created), now, group.Key.Account);
             var recent = sent.TryGetValue(merged.To, out var list) ? list : sent[merged.To] = [];
             if (recent.Count >= MaxPerHour)
             {
@@ -192,7 +254,9 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
             }
             try
             {
-                var message = AlertMail.Build(settings, merged.To, merged.Events, merged.Digest);
+                var message = merged.Account is { } account ? AlertMail.Account(settings, merged.To, account, merged.Events)
+                    : AlertMail.Build(settings, merged.To, merged.Events, merged.Digest,
+                        personal: AlertEditor.Find(settings, merged.To) is not { Confirmed: true });
                 await transport.SendAsync(settings.Smtp!, password, message, cancellationToken);
                 recent.Add(now);
                 lastSuccess = now;
@@ -226,7 +290,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
             Sent = sent.Where(s => s.Value.Count > 0).ToDictionary(s => s.Key, s => s.Value.ToArray()),
             LastSuccess = lastSuccess, LastError = lastError, LastErrorAt = lastErrorAt
         };
-        return failures.Count == 0 ? runtime : Route(runtime, settings, failures, now);
+        return failures.Count == 0 ? runtime : Route(runtime, recipients, failures, now);
     }
 
     internal static string Describe(Exception e)

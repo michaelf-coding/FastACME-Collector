@@ -32,7 +32,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         SignIn, Code, Recovery, PasskeyOptions, PasskeySignIn, SignOut, Confirm, ConfirmPasskeyOptions, ConfirmPasskey,
         Setup, SetupPassword, SetupSecondStep, SetupApp, SetupPasskeyOptions, SetupPasskey, SetupRecovery, SetupRecoveryFile,
         // The profile and user pages, handled by People.
-        Profile, Email, Password, App, RemoveApp, AddPasskeyOptions, AddPasskey, RenamePasskey, RemovePasskey,
+        Profile, Email, ConfirmEmail, EmailCode, MyAlerts, Password, App, RemoveApp, AddPasskeyOptions, AddPasskey, RenamePasskey, RemovePasskey,
         RecoveryCodes, RecoveryFile, EndSessions, Users, AddUser, ChangeUser,
         // The email alert pages, handled by GetAlerts and PostAlerts.
         Alerts, AlertSwitch, AlertRelay, AlertRelayRemove, AlertRules, AlertAdd, AlertRecipient, AlertConfirm,
@@ -89,6 +89,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["/settings/alerts/remove"] = new(Route.AlertRemove, Audience.Administrators, Get: false, Post: true),
         ["/settings/profile"] = new(Route.Profile, Audience.Everyone),
         ["/settings/profile/email"] = new(Route.Email, Audience.Everyone, Post: true),
+        ["/settings/profile/email/confirm"] = new(Route.ConfirmEmail, Audience.Everyone, Post: true),
+        ["/settings/profile/email/code"] = new(Route.EmailCode, Audience.Everyone, Get: false, Post: true),
+        ["/settings/profile/alerts"] = new(Route.MyAlerts, Audience.Everyone, Post: true),
         ["/settings/profile/password"] = new(Route.Password, Audience.Everyone, Post: true),
         ["/settings/profile/app"] = new(Route.App, Audience.Everyone, Post: true),
         ["/settings/profile/app/remove"] = new(Route.RemoveApp, Audience.Everyone, Post: true),
@@ -123,6 +126,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         ["labelled"] = "Label saved.",
         ["welcome"] = "Your account is ready.",
         ["email"] = "Email address saved.",
+        ["email-confirmed"] = "Email address confirmed.",
+        ["my-alerts"] = "Your alert choices are saved.",
         ["password"] = "Password changed. Your other sessions were signed out.",
         ["app"] = "Authenticator app turned on.",
         ["app-removed"] = "Authenticator app removed.",
@@ -261,7 +266,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         view = view with { Notices = notices };
 
         var form = post ? await ReadForm(context, view.Token, status => Refuse(context, view, status),
-            page.Route is Route.AlertAdd or Route.AlertRecipient ? MaxChoiceBytes : MaxFormBytes) : null;
+            page.Route is Route.AlertAdd or Route.AlertRecipient or Route.MyAlerts ? MaxChoiceBytes : MaxFormBytes) : null;
         if (post && form == null)
             return;
         switch (page.Route)
@@ -269,9 +274,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             case Route.Confirm or Route.ConfirmPasskeyOptions or Route.ConfirmPasskey:
                 await Confirm(page.Route, context, view, visitor, form);
                 return;
-            // These pages change nothing, end sessions, or ask for the management passphrase instead.
+            // These pages change nothing that protects the account, or ask for the management passphrase instead.
             case Route.Certificates or Route.Hosts or Route.Host or Route.Settings or Route.Renew or Route.Profile
-                or Route.Users or Route.EndSessions:
+                or Route.Users or Route.EndSessions or Route.ConfirmEmail or Route.EmailCode or Route.MyAlerts:
             case Route.Updates when form!.GetValueOrDefault("action") == "check":
                 break;
             default:

@@ -44,7 +44,7 @@ The TLS certificate must cover that name. [Import one from a certificate authori
 | Role | Access |
 | --- | --- |
 | Administrator | Everything, including users, settings and [dashboard actions](dashboard-actions.md) |
-| Viewer | Certificates, hosts and their own profile. No changes |
+| Viewer | Certificates, hosts and their own profile, including their own email alerts. No other changes |
 
 Administrators manage users under **Settings**, **Users**, or on the command line:
 
@@ -68,13 +68,13 @@ Changes on the command line apply to the next request.
 
 ## Your profile
 
-**Settings**, **My profile** shows your account and lets you change the email address and password, add, rename or remove passkeys, replace the authenticator app and create new recovery codes. It also lists the browsers that are signed in and the recent sign-ins and security changes.
+**Settings**, **My profile** shows your account and lets you change the email address and password, [choose the alerts](alerts.md#alerts-for-dashboard-users) that you receive by email, add, rename or remove passkeys, replace the authenticator app and create new recovery codes. It also lists the browsers that are signed in and the recent sign-ins and security changes.
 
 - A sign-in lasts at most 12 hours and ends after 60 minutes without activity. A page that only refreshes itself does not count as activity. Restarting `serve` ends every sign-in.
 - Security changes, user administration and [dashboard actions](dashboard-actions.md) other than renewals ask for the password or a passkey again when the last confirmation is older than 15 minutes.
 - A new password signs out your other browsers.
 - The last second step cannot be removed. Add another one first.
-- The email address is a contact address. It is not verified and is never used to sign in or to reset a password.
+- The email address receives your alerts and messages about security changes to the account. It must be confirmed with a code first, which needs a [mail relay](alerts.md#set-up-alerts-in-the-dashboard). It is never used to sign in or to reset a password.
 
 ## Recover access
 

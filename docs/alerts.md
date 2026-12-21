@@ -2,7 +2,7 @@
 
 Collector can send email when a certificate is due for renewal or has expired, when a renewal fails or succeeds, when a host stops reporting, and when other events need attention. Alerts are off by default. The `serve` process evaluates them once a minute and sends mail through an SMTP relay that you configure.
 
-Each recipient has its own choice of alerts. Every alert can arrive immediately or in a daily summary, or be turned off. Set alerts up [in the dashboard](#set-up-alerts-in-the-dashboard) or with the commands below. Both change the same settings.
+Each recipient has its own choice of alerts. Every alert can arrive immediately or in a daily summary, or be turned off. Set alerts up [in the dashboard](#set-up-alerts-in-the-dashboard) or with the commands below. Both change the same settings. Dashboard users can also [choose alerts for themselves](#alerts-for-dashboard-users).
 
 ## Alerts
 
@@ -51,7 +51,7 @@ In [password mode](certificates.md#dashboard-access-mode), [administrators](sign
 
 <img alt="The page of the recipient ops@example.net with a choice of Off, Daily or Immediate for each alert and the hosts to include." src="screenshots/alert-recipient.png">
 
-The relay password is stored on the collector and never shown. It must be entered again when the server, port, security, user name or certificate fingerprint changes, so a saved password is never sent to another relay. The dashboard sends at most 10 confirmation codes and test messages in 10 minutes.
+The relay password is stored on the collector and never shown. It must be entered again when the server, port, security, user name or certificate fingerprint changes, so a saved password is never sent to another relay. Each user can send at most 10 confirmation codes and test messages in 10 minutes.
 
 An administrator can change who receives alerts and turn them off. `serve` logs every change with the username and address, for example:
 
@@ -61,7 +61,22 @@ Dashboard: alert recipient ops@example.net added by collector from 10.8.0.20.
 Dashboard: email alerts turned on by collector from 10.8.0.20.
 ```
 
-Passwords and confirmation codes are never logged. The sections below describe the same settings on the command line.
+Passwords and confirmation codes are never logged. The sections from [Configure the relay](#configure-the-relay) on describe the same settings on the command line.
+
+## Alerts for dashboard users
+
+Every [dashboard user](sign-in.md#users-and-roles), including viewers, can receive alerts without being added as a recipient. An administrator sets the relay and turns alerts on. Each user then opens **Settings**, **My profile**:
+
+1. Set the email address, if it is missing, and enter the confirmation code that the address receives.
+2. Under **My alerts**, select **Choose alerts**. Choose **Off**, **Daily** or **Immediate** for each alert and the hosts to include, then select **Save choices**.
+
+- No alerts are sent before the address is confirmed and the choices are saved.
+- `delivery-failed` names other recipients, so only administrators can receive it.
+- Alerts stop when the user is disabled or removed. After a change of the email address they wait until the new address is confirmed.
+- An address that is also a recipient receives each alert once. If the two choices differ, **Immediate** takes precedence over **Daily**.
+- The rules, such as the due thresholds and the time of the daily summary, apply to everyone.
+
+While alerts are on, a user with a confirmed address also receives an email when the password, the email address, a passkey, the authenticator app or the recovery codes of the account change, when a recovery code is used, and when an administrator resets, disables or enables the account or changes its role. These messages cannot be turned off for a single user. A change of the email address is reported to the earlier address.
 
 ## Configure the relay
 
@@ -123,7 +138,7 @@ The stale threshold is the `--stale-after HOURS` option of `serve`, shared with 
 
 Alerts found in the same evaluation are combined into one email per recipient. A recipient receives at most 30 emails per hour; further alerts wait and are combined into the next email. If the relay refuses a message, Collector retries after 1, 2, 4 and up to 60 minutes. After 24 hours it drops the message, logs the error and sends a `delivery-failed` alert to the other recipients.
 
-`alerts status` shows the relay, the rules, each recipient, the time of the last successful delivery, the last error and the mail waiting to be sent.
+`alerts status` shows the relay, the rules, each recipient, the number of dashboard users with alerts of their own, the time of the last successful delivery, the last error and the mail waiting to be sent.
 
 Emails never contain keys, passphrases, pairing keys, signed commands or the relay password. They contain website names, host labels, client IDs, expiry dates and, for failed commands, the reason that the host reported.
 
@@ -136,6 +151,8 @@ Alert state is kept in the `alerts` folder of the data directory:
 | `settings.json` | Relay, rules and recipients | `alerts` commands, dashboard |
 | `smtp.password` | Relay password | `alerts smtp`, dashboard |
 | `runtime.json` | Last evaluated state, waiting mail and daily summary | `serve` |
+
+The choices of dashboard users are part of their [account files](sign-in.md#stored-data).
 
 `serve` reads the settings at every evaluation, so changes apply within a minute without a restart. Turning alerts off clears `runtime.json`, so turning them on again starts with a new baseline.
 

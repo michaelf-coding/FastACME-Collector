@@ -15,7 +15,8 @@ internal sealed partial class DashboardSite
                 Redirect(context, "/settings/profile");
                 return;
             case Route.Profile:
-                await Write(context, DashboardPages.Profile(view, new(account, session, sessions.Of(account), site?.Domain, store.Origin)),
+                await Write(context, DashboardPages.Profile(view, new(account, session, sessions.Of(account), site?.Domain, store.Origin,
+                    AlertSummary())),
                     script: true);
                 return;
 
@@ -28,10 +29,15 @@ internal sealed partial class DashboardSite
                         form == null ? null : "Enter an email address such as name@example.com."), form == null ? 200 : invalid);
                     return;
                 }
-                Change(context, visitor, "email-changed", stored => stored with { Email = email.Length == 0 ? null : email });
-                Done("email");
+                await SaveEmail(context, view, visitor, email.Length == 0 ? null : email);
                 return;
             }
+            case Route.ConfirmEmail or Route.EmailCode:
+                await ConfirmEmail(route, context, view, visitor, form);
+                return;
+            case Route.MyAlerts:
+                await MyAlerts(context, view, visitor, form);
+                return;
 
             case Route.Password:
             {

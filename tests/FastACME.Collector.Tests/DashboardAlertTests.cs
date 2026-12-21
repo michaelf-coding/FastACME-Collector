@@ -32,6 +32,7 @@ internal static class DashboardAlertTests
     {
         Relay(Path.Combine(data, "relay"));
         await Site(Path.Combine(data, "site"));
+        await Personal(Path.Combine(data, "personal"));
     }
 
     // The saved password belongs to one relay and is never sent to another.
@@ -302,6 +303,179 @@ internal static class DashboardAlertTests
         page = await Get("/settings");
         Check(page.Status == 200 && page.Body.Contains("Unreadable") && (await Get("/settings/alerts")).Status == 500,
             "damaged alert settings");
+        await app.StopAsync();
+    }
+
+    // Alerts that users choose in their profile, the address that receives them and mail about account changes.
+    private static async Task Personal(string directory)
+    {
+        var clock = new TestClock();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0);
+        string password = store.Accounts.ResetFirst();
+        string viewerPassword = store.Accounts.Add("dana", Account.ViewerRole, "dana@example.net");
+        store.SetDashboardAuth("password");
+        string web = Pair(store, clock, "Web"), portal = Pair(store, clock, "Portal");
+        var alerts = new AlertStore(directory);
+        var mail = new Transport();
+        var log = new List<string>();
+        using var cert = store.LoadCertificate();
+        var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false);
+        await using var app = CollectorServer.Create(options, store, cert, null,
+            (line, _) => { lock (log) log.Add(line); }, clock, mail: mail);
+        await app.StartAsync();
+        var service = new AlertService(store, alerts, mail, clock, TimeSpan.FromHours(48), () => null, _ => { });
+        async Task Tick()
+        {
+            clock.UtcNow += TimeSpan.FromMinutes(1);
+            mail.Sent.Clear();
+            await service.TickAsync(CancellationToken.None);
+        }
+        using var dana = new DashboardBrowser(app, cert);
+        using var admin = new DashboardBrowser(app, cert);
+        Check((await dana.Get("/settings/profile/alerts")).Location?.StartsWith("/login", StringComparison.Ordinal) == true,
+            "sign-in required for personal alerts");
+        await dana.SetUp("dana", viewerPassword, clock);
+        await admin.SetUp("collector", password, clock);
+        Account Dana() => store.Accounts.Find("dana")!;
+
+        // Without a relay the address cannot be confirmed, but choices can be made.
+        const string confirm = "/settings/profile/email/confirm", choose = "/settings/profile/alerts";
+        var page = await dana.Get("/settings/profile");
+        Check(page.Body.Contains("No alerts chosen") && page.Body.Contains("href=\"/settings/profile/email/confirm\"") &&
+            page.Body.Contains("An administrator can turn them on.") && !page.Body.Contains("href=\"/settings/alerts\""),
+            "profile explains why no alerts arrive");
+        Check((await dana.Get(confirm)).Body.Contains("no mail relay is set") &&
+            (await dana.Submit(confirm, "/settings/profile/email/code")).Status == HttpStatusCode.Conflict && Dana().EmailCode == null,
+            "no code without a relay");
+        alerts.SetRelay(AlertEditor.Relay("smtp.example.net", "587", "starttls", "alerts@example.net", null, null), null);
+        alerts.Update(s => s with { Enabled = true });
+
+        // Choices. Alerts that name other recipients are for administrators.
+        page = await dana.Get(choose);
+        Check(page.Status == HttpStatusCode.OK && AlertCatalog.For(Dana()).All(type => page.Body.Contains(
+                $"name={type.Id} value={type.Default.ToString().ToLowerInvariant()} checked")) &&
+            !page.Body.Contains("name=delivery-failed") && page.Body.Contains("These are the defaults.") && Dana().Alerts == null,
+            "personal alerts start with the defaults");
+        Check((await admin.Get(choose)).Body.Contains("name=delivery-failed"), "administrators can choose every alert");
+        page = await dana.Submit(choose, choose, ("scope", "all"), ("preset", "all"));
+        Check(page.Status == HttpStatusCode.OK && page.Body.Contains("Choices filled in.") && Dana().Alerts == null, "filled in, not saved");
+        Check((await dana.Submit(choose, choose, ("scope", "some"), ("host-stale", "instant"))).Status == HttpStatusCode.BadRequest &&
+            (await dana.Submit(choose, choose, ("scope", "some"), ("client-AAAAAAAAAAAAAAAAAAAAAA", "1"))).Status ==
+                HttpStatusCode.BadRequest && Dana().Alerts == null, "refused hosts");
+        Check((await dana.Post(choose, new() { ["scope"] = "all" })).Status == HttpStatusCode.Forbidden, "form token required");
+        var saved = await dana.Submit(choose, choose, ("scope", "some"), ("client-" + web, "1"), ("host-stale", "instant"),
+            ("certificate-renewed", "digest"), ("delivery-failed", "instant"), ("certificate-due", "off"));
+        Check(saved.Location == "/settings/profile?done=my-alerts" && Dana().Alerts is { Events.Count: 2, Hosts: [var only] } &&
+            only == web && Dana().Alerts!.Events["certificate-renewed"] == Delivery.Digest, "personal choices saved");
+        page = await dana.Get(saved.Location!);
+        Check(page.Body.Contains("1 alert immediately, 1 in the daily summary") && page.Body.Contains("1 selected host"), "profile summary");
+        Check(Regex.IsMatch(File.ReadAllText(Path.Combine(directory, StateFiles.Accounts, "user-dana.json")),
+            "\"certificate-renewed\":\"Digest\""), "choices stored by name");
+
+        // Nothing is sent before the address is confirmed.
+        var stale = new AlertEvent("host-stale", web, "Web stopped", "Web stopped", "", clock.UtcNow);
+        AlertRuntime Routed(params AlertEvent[] events) => AlertService.Route(AlertRuntime.Empty,
+            AlertService.Recipients(alerts.Load(), store.Accounts.List()), events, clock.UtcNow);
+        Check(Routed(stale).Outbox.Length == 0, "no alerts to an unconfirmed address");
+        Check((await dana.Submit(confirm, "/settings/profile/email/code")).Location == confirm + "?done=code-sent" &&
+            mail.Sent is [("dana@example.net", _, _)] && mail.Sent[0].Message.TextBody!.Contains("dashboard account dana"), "code sent");
+        string first = mail.Code();
+        page = await dana.Get(confirm + "?done=code-sent");
+        Check(page.Body.Contains("Confirmation code sent.") && !page.Body.Contains(first), "code is not shown on the page");
+        Check((await dana.Submit(confirm, confirm, ("code", "AAAAAAAAAA"))).Status == HttpStatusCode.BadRequest && !Dana().EmailConfirmed,
+            "wrong code refused");
+        await dana.Submit(confirm, "/settings/profile/email/code");
+        Check((await dana.Submit(confirm, confirm, ("code", first))).Status == HttpStatusCode.BadRequest, "earlier code refused");
+        Check((await dana.Submit(confirm, confirm, ("code", " " + mail.Code().ToLowerInvariant()))).Location ==
+            "/settings/profile?done=email-confirmed" && Dana() is { EmailConfirmed: true, EmailCode: null }, "address confirmed");
+        Check((await dana.Get(confirm)).Location == "/settings/profile", "nothing left to confirm");
+
+        // Routing: host filter, both kinds of recipient at one address, roles and disabled accounts.
+        Check(Routed(stale, stale with { ClientId = portal }).Outbox is [{ To: "dana@example.net", Events.Length: 1 }], "personal host filter");
+        alerts.Update(s => s with { Recipients = [new("Dana@example.net", true, new() { ["host-stale"] = Delivery.Digest })] });
+        var both = Routed(stale, stale with { ClientId = portal });
+        Check(both.Outbox is [{ Events.Length: 1 }] && both.Digest.Single().Value is [{ ClientId: var other }] && other == portal,
+            "one address with two entries receives each alert once");
+        alerts.Update(s => s with { Recipients = [] });
+        Check((await admin.Get("/settings/alerts")).Body.Contains("1 dashboard user also receives"), "administrators see the number of users");
+        var output = new StringWriter();
+        await AlertCommand.RunAsync(["status", "--data", directory], mail, clock, output);
+        Check(output.ToString().Contains("Dashboard users with alerts of their own: 1"), "status counts users");
+        store.Accounts.Change("collector", account => account with
+        {
+            Email = "admin@example.net", EmailConfirmed = true, Alerts = new(new() { ["delivery-failed"] = Delivery.Instant })
+        });
+        var undelivered = new AlertEvent("delivery-failed", null, "x", "x", "", clock.UtcNow);
+        Check(Routed(undelivered).Outbox is [{ To: "admin@example.net" }], "administrators receive delivery failures");
+        store.Accounts.Change("collector", account => account with { Role = Account.ViewerRole });
+        Check(Routed(undelivered).Outbox.Length == 0, "viewers do not, also after a change of the role");
+        store.Accounts.Change("collector", account => account with { Role = Account.AdministratorRole, Email = null, EmailConfirmed = false });
+
+        // Security changes are mailed once, and not those from before alerts were turned on.
+        await Tick();
+        Check(mail.Sent.Count == 0, "earlier account activity is not mailed");
+        store.Accounts.Note("dana", "sign-in", "10.8.0.20", null, "a passkey");
+        store.Accounts.Note("dana", "recovery-created", "10.8.0.20", "Firefox on Linux");
+        await Tick();
+        Check(mail.Sent is [("dana@example.net", _, _)] && mail.Sent[0].Message.Subject!.EndsWith("Recovery codes created", StringComparison.Ordinal) &&
+            mail.Sent[0].Message.TextBody!.Contains("UTC, 10.8.0.20, Firefox on Linux") &&
+            !mail.Sent[0].Message.TextBody!.Contains("Signed in"), "security change mailed");
+        await Tick();
+        Check(mail.Sent.Count == 0, "security change mailed once");
+        mail.Failure = new IOException("relay unavailable");
+        store.Accounts.SetDisabled("dana", true);
+        store.Accounts.Note("dana", "user-disabled", "command line");
+        await Tick();
+        mail.Failure = null;
+        await Tick();
+        Check(mail.Sent is [("dana@example.net", _, var disabled)] && disabled.TextBody!.Contains("Account disabled") &&
+            Routed(stale).Outbox.Length == 0, "change is retried and a disabled account receives no alerts");
+        store.Accounts.SetDisabled("dana", false);
+
+        // A new address must be confirmed. The earlier one learns about the change.
+        await dana.SignIn("dana", DashboardBrowser.Password);
+        await dana.Submit("/login/code", "/login/code", ("code", OneTimeCode.Generate(Dana().Authenticator!.Secret, clock.UtcNow)));
+        await Tick();
+        var renamed = await dana.Submit("/settings/profile/email", "/settings/profile/email", ("email", "new@example.net"));
+        Check(renamed.Location == confirm + "?done=code-sent" && mail.Sent is [("new@example.net", _, _)] &&
+            Dana() is { Email: "new@example.net", EmailConfirmed: false, Alerts: not null }, "new address needs a code");
+        Check(Routed(stale).Outbox.Length == 0, "alerts wait for the new address");
+        string code = mail.Code();
+        await Tick();
+        Check(mail.Sent is [("dana@example.net", _, var moved)] && moved.TextBody!.Contains("Email address changed"),
+            "earlier address told about the change");
+        store.Accounts.Note("dana", "recovery-created", "10.8.0.20");
+        clock.UtcNow += TimeSpan.FromSeconds(1);
+        await dana.Submit(confirm, confirm, ("code", code));
+        clock.UtcNow += TimeSpan.FromSeconds(1);
+        store.Accounts.Note("dana", "app-added", "10.8.0.20");
+        await Tick();
+        Check(mail.Sent is [("new@example.net", _, var later)] && later.TextBody!.Contains("Authenticator app turned on") &&
+            !later.TextBody!.Contains("Recovery codes"), "a new address learns only about later changes");
+        Check(Routed(stale).Outbox is [{ To: "new@example.net" }], "alerts continue at the new address");
+        await dana.Submit("/settings/profile/email", "/settings/profile/email", ("email", "new@example.net"));
+        Check(Dana().EmailConfirmed, "saving the same address keeps it confirmed");
+
+        // Limits and failures of the confirmation mail.
+        clock.UtcNow += TimeSpan.FromMinutes(11);
+        await dana.Submit("/confirm?next=/", "/confirm", ("next", "/"), ("password", DashboardBrowser.Password));
+        mail.Failure = new IOException("relay <unavailable>");
+        page = await dana.Submit("/settings/profile/email", "/settings/profile/email", ("email", "third@example.net"));
+        Check(page.Status == HttpStatusCode.BadGateway && page.Body.Contains("relay &lt;unavailable&gt;") &&
+            Dana().Email == "third@example.net", "relay failure shown");
+        mail.Failure = null;
+        int accepted = 0;
+        for (int i = 0; i < 12; ++i)
+            if ((await dana.Submit(confirm, "/settings/profile/email/code")).Status == HttpStatusCode.SeeOther)
+                ++accepted;
+        Check(accepted == 9, "message limit for each user");
+        clock.UtcNow += TimeSpan.FromHours(25);
+        Check(!AlertStore.Matches("third@example.net", Dana().EmailCode!.Hash, Dana().EmailCode!.ExpiresAt, mail.Code(), clock.UtcNow),
+            "code expires");
+        lock (log)
+            Check(log.Any(line => line.Contains("alerts for user dana changed by dana from 127.0.0.1")) &&
+                !log.Any(line => line.Contains(first) || line.Contains(code)), "changes logged without codes");
         await app.StopAsync();
     }
 

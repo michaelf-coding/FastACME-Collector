@@ -139,9 +139,19 @@ internal sealed class AlertEditor(CollectorStore store, AlertStore alerts, IMail
         return s with { Recipients = [.. s.Recipients.Where(r => r != current)] };
     });
 
-    // Both return null when the relay accepted the message, otherwise what went wrong.
+    // The choices of a dashboard user, limited to the alerts that the user may receive.
+    public PersonalAlerts Personal(Account account, Dictionary<string, Delivery> events, string[]? hosts)
+    {
+        CheckHosts(hosts);
+        return new(AlertCatalog.For(account, events), hosts);
+    }
+
+    // These return null when the relay accepted the message, otherwise what went wrong.
     public Task<string?> SendCode(AlertSettings settings, string address, string code, CancellationToken cancellationToken) =>
         Send(settings, () => AlertMail.Confirmation(settings, address, code), cancellationToken);
+
+    public Task<string?> SendAccountCode(AlertSettings settings, Account account, string code, CancellationToken cancellationToken) =>
+        Send(settings, () => AlertMail.Confirmation(settings, account.Email!, code, account.Name), cancellationToken);
 
     public Task<string?> SendTest(AlertSettings settings, string address, CancellationToken cancellationToken) =>
         Send(settings, () => AlertMail.Test(settings, address), cancellationToken);

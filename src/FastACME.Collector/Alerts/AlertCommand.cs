@@ -89,7 +89,8 @@ internal static class AlertCommand
         switch (action)
         {
             case "status":
-                write.Write(Status(alerts.Load(), AlertService.LoadRuntime(alerts), alerts.Password() != null));
+                write.Write(Status(alerts.Load(), AlertService.LoadRuntime(alerts), alerts.Password() != null,
+                    users: store.Accounts.List().Count(AlertService.WantsAlerts)));
                 return;
             case "events":
                 foreach (var group in AlertCatalog.Types.GroupBy(t => t.Group))
@@ -102,7 +103,8 @@ internal static class AlertCommand
                 return;
             case "on" or "off":
                 var toggled = editor.Switch(action == "on");
-                write.WriteLine(action == "off" ? "Alerts are off." : toggled.Recipients.Any(r => r.Confirmed)
+                write.WriteLine(action == "off" ? "Alerts are off." : toggled.Recipients.Any(r => r.Confirmed) ||
+                    store.Accounts.List().Any(AlertService.WantsAlerts)
                     ? "Alerts are on. serve applies the change within a minute."
                     : "Alerts are on, but no recipient is confirmed yet. Add one with alerts add.");
                 return;
@@ -229,7 +231,7 @@ internal static class AlertCommand
     }
 
     internal static string Status(AlertSettings settings, AlertRuntime? runtime, bool hasPassword,
-        bool recipients = true)
+        bool recipients = true, int users = 0)
     {
         var text = new StringBuilder();
         text.AppendLine($"Alerts: {(settings.Enabled ? "on" : "off")}");
@@ -269,6 +271,7 @@ internal static class AlertCommand
                     $"{r.Events.Count(e => e.Value == Delivery.Instant)} instant, " +
                     $"{r.Events.Count(e => e.Value == Delivery.Digest)} in daily summary" +
                     (r.Hosts == null ? "" : $", {r.Hosts.Length} hosts"));
+            text.AppendLine($"Dashboard users with alerts of their own: {users}");
         }
         return text.ToString();
     }

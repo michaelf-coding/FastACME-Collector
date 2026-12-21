@@ -9,7 +9,7 @@ internal sealed record RelayForm(string Host, string Port, string Security, stri
 internal sealed record RulesForm(string DueDays, string Hour, bool HideWebsites, string DashboardUrl);
 
 internal sealed record AlertsView(AlertSettings Settings, AlertRuntime Runtime, bool HasPassword, RelayForm Relay,
-    RulesForm Rules, int StaleHours, string? RelayError = null, string? RulesError = null);
+    RulesForm Rules, int StaleHours, int Users, string? RelayError = null, string? RulesError = null);
 
 internal sealed record HostName(string Id, string? Label);
 
@@ -46,7 +46,7 @@ internal static partial class DashboardPages
                 .Append(settings.Enabled ? "" : " primary").Append("\" type=submit>Turn alerts ")
                 .Append(settings.Enabled ? "off" : "on").Append("</button></form>");
         html.Append("</div>");
-        if (settings.Enabled && !settings.Recipients.Any(r => r.Confirmed))
+        if (settings.Enabled && alerts.Users == 0 && !settings.Recipients.Any(r => r.Confirmed))
             html.Append("<p class=notice>No recipient is confirmed yet, so no alerts are sent.</p>");
         if (settings.Enabled && runtime.LastError != null && !(runtime.LastErrorAt < runtime.LastSuccess))
             html.Append("<p class=\"notice failed\">The last delivery failed")
@@ -56,7 +56,13 @@ internal static partial class DashboardPages
         html.Append("<div class=grid>");
         AppendRelay(html, view, alerts);
         AppendRules(html, view, alerts);
-        html.Append("</div><div class=\"bar section\"><h2>Recipients</h2>")
+        html.Append("</div><div class=\"bar section\"><div><h2>Recipients</h2><p>")
+            .Append(alerts.Users switch
+            {
+                0 => "Dashboard users can also choose alerts for themselves in My profile.",
+                1 => "1 dashboard user also receives alerts chosen in My profile.",
+                _ => $"{alerts.Users} dashboard users also receive alerts chosen in My profile."
+            }).Append("</p></div>")
             .Append("<a class=\"btn primary\" href=\"/settings/alerts/add\">Add recipient</a></div>")
             .Append("""
                 <div class="sheet list"><table class=recipients aria-label="Recipients"><thead><tr>
@@ -157,18 +163,29 @@ internal static partial class DashboardPages
                 "Receives a confirmation code. Alerts start after the code is entered here.", "alerts@example.net", required: true);
         else
             html.Append(Hidden("address", saved.Address));
+        AppendChoices(html, AlertCatalog.Types, recipient.Events, recipient.Hosts, recipient.Known);
+        html.Append("<div class=row><a class=btn href=\"/settings/alerts\">").Append(saved == null ? "Cancel" : "Back")
+            .Append("</a><button class=\"btn primary\" type=submit>").Append(saved == null ? "Add recipient" : "Save choices")
+            .Append("</button></div></form></section></div>");
+        return Page(saved == null ? "Add a recipient" : saved.Address, "/settings", view, html);
+    }
+
+    // The choice for each alert and the hosts to include, inside a form.
+    private static void AppendChoices(StringBuilder html, IEnumerable<AlertType> types, Dictionary<string, Delivery> events,
+        string[]? hosts, IReadOnlyList<HostName> known)
+    {
         html.Append("<div class=presets role=group aria-labelledby=presets><span id=presets>Fill in</span>");
         foreach (var (value, text) in new[] { ("defaults", "Defaults"), ("problems", "Problems only"),
             ("all", "Everything"), ("none", "Nothing") })
             html.Append("<button class=btn type=submit name=preset value=").Append(value).Append(" formnovalidate>")
                 .Append(text).Append("</button>");
         html.Append("</div>");
-        foreach (var group in AlertCatalog.Types.GroupBy(type => type.Group))
+        foreach (var group in types.GroupBy(type => type.Group))
         {
             html.Append("<div><h3>").Append(E(group.Key)).Append("</h3>");
             foreach (var type in group)
             {
-                var chosen = recipient.Events.GetValueOrDefault(type.Id, Delivery.Off);
+                var chosen = events.GetValueOrDefault(type.Id, Delivery.Off);
                 html.Append("<div class=pick role=radiogroup aria-labelledby=t-").Append(type.Id).Append("><span id=t-")
                     .Append(type.Id).Append('>').Append(E(type.Title)).Append("</span><span class=seg>");
                 foreach (var (value, text, delivery) in new[] { ("off", "Off", Delivery.Off),
@@ -179,29 +196,20 @@ internal static partial class DashboardPages
             }
             html.Append("</div>");
         }
-        AppendHostChoice(html, recipient);
-        html.Append("<div class=row><a class=btn href=\"/settings/alerts\">").Append(saved == null ? "Cancel" : "Back")
-            .Append("</a><button class=\"btn primary\" type=submit>").Append(saved == null ? "Add recipient" : "Save choices")
-            .Append("</button></div></form></section></div>");
-        return Page(saved == null ? "Add a recipient" : saved.Address, "/settings", view, html);
-    }
-
-    private static void AppendHostChoice(StringBuilder html, RecipientView recipient)
-    {
         html.Append("<fieldset><legend class=legend>Hosts to include</legend><label class=choice><input type=radio name=scope value=all")
-            .Append(recipient.Hosts == null ? " checked" : "")
+            .Append(hosts == null ? " checked" : "")
             .Append("><span>All hosts<small>Includes hosts that are paired later.</small></span></label>")
-            .Append("<label class=choice><input type=radio name=scope value=some").Append(recipient.Hosts != null ? " checked" : "")
+            .Append("<label class=choice><input type=radio name=scope value=some").Append(hosts != null ? " checked" : "")
             .Append("><span>Only the selected hosts<small>Collector alerts are always included.</small></span></label>");
-        if (recipient.Known.Count == 0)
+        if (known.Count == 0)
             html.Append("<p class=quiet>No hosts are paired yet.</p>");
         else
             html.Append("<div class=hostlist>");
-        foreach (var host in recipient.Known)
+        foreach (var host in known)
             html.Append("<label class=tick><input type=checkbox name=client-").Append(E(host.Id)).Append(" value=1")
-                .Append(recipient.Hosts?.Contains(host.Id) == true ? " checked" : "").Append("><bdi>")
+                .Append(hosts?.Contains(host.Id) == true ? " checked" : "").Append("><bdi>")
                 .Append(E(host.Label ?? host.Id)).Append("</bdi></label>");
-        if (recipient.Known.Count > 0)
+        if (known.Count > 0)
             html.Append("</div>");
         html.Append("</fieldset>");
     }

@@ -360,10 +360,10 @@ internal static class AlertTests
         var limit = AlertService.Route(AlertRuntime.Empty with
         {
             Sent = new() { ["ops@example.net"] = [.. Enumerable.Repeat(clock.UtcNow, AlertService.MaxPerHour)] }
-        }, alerts.Load(), [new("host-stale", null, "x", "x", "x", clock.UtcNow)], clock.UtcNow);
+        }, AlertService.Recipients(alerts.Load(), []), [new("host-stale", null, "x", "x", "x", clock.UtcNow)], clock.UtcNow);
         Check(limit.Outbox.Length == 2, "routing to each recipient");
         var update = new AlertEvent("update-available", null, "x", "x", "x", clock.UtcNow);
-        bool Immediate(AlertEvent item) => AlertService.Route(AlertRuntime.Empty, alerts.Load(), [item], clock.UtcNow)
+        bool Immediate(AlertEvent item) => AlertService.Route(AlertRuntime.Empty, AlertService.Recipients(alerts.Load(), []), [item], clock.UtcNow)
             .Outbox.Any(m => m.To == "ops@example.net");
         Check(!Immediate(update) && Immediate(update with { Security = true }),
             "security release does not wait for the daily summary");
