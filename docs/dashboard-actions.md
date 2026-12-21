@@ -48,7 +48,7 @@ On narrow screens, each table row becomes a card with the same actions.
 
 <img alt="Certificate cards on a phone, with the row menu of one card open." src="screenshots/certificates-mobile.png" width="320"> <img alt="The renewal request form on a phone." src="screenshots/request-renewal-mobile.png" width="320">
 
-These stay on the command line: the dashboard password and access mode, the TLS certificate, reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`.
+These stay on the command line: the dashboard password and access mode, the TLS certificate, [email alerts](alerts.md), reporting key rotation, the management key, [offline signing](management.md#sign-commands-on-another-machine), API readers and every command other than `renew`.
 
 ## Pair and revoke hosts
 

@@ -35,11 +35,15 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private readonly StateFiles management = new(data, StateFiles.Management);
     private readonly StateFiles clients = new(data, StateFiles.Clients);
     private readonly StateFiles published = new(data, StateFiles.Published);
+    private readonly StateFiles alerts = new(data, StateFiles.Alerts);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly object cacheLock = new();
 
     // Idle polls are quiet. Reports, rejections and command events are logged.
     public Action<string, string?>? Log { get; set; }
+
+    // Called with the client ID and reason code when a known client's request is refused.
+    public Action<string, string>? RequestRefused { get; set; }
     private Dictionary<string, Access> keys = new();
     private long nextRefresh;
     private readonly object keyLock = new();
@@ -60,6 +64,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         management.Create();
         clients.Create();
         published.Create();
+        alerts.Create();
         using var guard = files.Lock();
         if (files.Exists(IdentityFile) || files.ClientFiles().Any() || clients.ClientFiles().Any())
             throw new CollectorException("Already initialized. Existing server keys have been preserved.");
@@ -435,6 +440,8 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private Outcome? Refused(SignedRequest request, string? code, string reason)
     {
         Log?.Invoke($"Request rejected from {request.ClientId}: {reason}.", request.ClientId);
+        if (code != null)
+            RequestRefused?.Invoke(request.ClientId, code);
         if (code == null)
             return null;
         if (request.Version == 1)
@@ -537,7 +544,10 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         clients.Create();
         published.Create();
         if (moveManagementKey)
+        {
             management.Create();
+            alerts.Create();
+        }
         using var guard = files.Lock();
         foreach (var name in files.ClientFiles())
             files.MoveTo(name, clients);

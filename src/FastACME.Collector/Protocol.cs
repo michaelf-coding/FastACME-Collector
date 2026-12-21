@@ -15,7 +15,12 @@ internal sealed record Report(string ClientId, DateTimeOffset ReportedAt, string
     string FastAcmeVersion, CertificateRow[] Certificates);
 
 internal sealed record CertificateRow(string Website, DateTimeOffset ExpiresAt,
-    string CertificateType, string ChallengeType, string? RenewalId = null, string? ChallengeProfile = null);
+    string CertificateType, string ChallengeType, string? RenewalId = null, string? ChallengeProfile = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LastRenewal? LastRenewal = null);
+
+// Outcome of the latest renewal attempt the host made for the row's renewal. Failures counts the
+// consecutive failed attempts that end with the latest one, and is 0 after a success.
+internal sealed record LastRenewal(DateTimeOffset At, string Status, int Failures);
 
 // Version 2 request body. A poll carries no certificates and leaves the stored snapshot unchanged.
 internal sealed record ManagedReport(int Protocol, string Kind, string ClientId, DateTimeOffset ReportedAt,
@@ -64,6 +69,8 @@ internal static class Protocol
     public static readonly TimeSpan MaxCommandLifetime = TimeSpan.FromDays(30);
     public static readonly string[] Actions = ["renew", "setChallengeProfile", "requestCsr", "installCertificate"];
     public static readonly string[] Outcomes = ["applied", "failed", "rejected"];
+    public static readonly string[] RenewalOutcomes = ["succeeded", "failed"];
+    public const int MaxRenewalFailures = 10_000;
 
     // Reason codes of a refused request. They are sent only to a sender that holds the client secret.
     public const string Signature = "signature", Invalid = "invalid", Clock = "clock", Stale = "stale",
@@ -132,7 +139,7 @@ internal static class Protocol
         try
         {
             var report = JsonSerializer.Deserialize<Report>(body, Lenient);
-            // Version 1 rows never carry management fields.
+            // Version 1 rows never carry management fields. They may carry lastRenewal.
             return report != null && ValidReport(id, report) &&
                 report.Certificates.All(c => c.RenewalId == null && c.ChallengeProfile == null) ? report : null;
         }
@@ -188,7 +195,12 @@ internal static class Protocol
         report.Certificates is { Length: <= 4096 } && report.Certificates.All(c => c != null &&
             validWebsite(c.Website) && IsValid(c.CertificateType, 80) && IsValid(c.ChallengeType, 40) &&
             (c.RenewalId == null || IsValid(c.RenewalId, 128)) &&
-            (c.ChallengeProfile == null || IsValid(c.ChallengeProfile, 64)));
+            (c.ChallengeProfile == null || IsValid(c.ChallengeProfile, 64)) &&
+            (c.LastRenewal == null || ValidLastRenewal(c.LastRenewal)));
+
+    private static bool ValidLastRenewal(LastRenewal renewal) =>
+        renewal.At.Offset == TimeSpan.Zero && RenewalOutcomes.Contains(renewal.Status) &&
+        (renewal.Status == "succeeded" ? renewal.Failures == 0 : renewal.Failures is > 0 and <= MaxRenewalFailures);
 
     private static bool ValidManaged(string id, ManagedReport report) =>
         report.Protocol == 2 && report.Kind is ("report" or "poll") &&
