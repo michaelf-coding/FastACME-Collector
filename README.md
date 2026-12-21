@@ -12,14 +12,16 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
-  <img alt="Eleven certificates in expiry order with client labels and IDs. One has expired and two expire within a month. The dashboard flags the Portal report as over two days old." src="docs/dashboard.png">
+  <img alt="Eleven certificates in expiry order with client labels and IDs. One has expired and two expire within a month. The dashboard flags the Portal report as over two days old and shows that two hosts can be updated to FastACME 2.9.0." src="docs/dashboard.png">
 </picture>
 
 **Reporting only** is the default after pairing. You can track expiry dates on the dashboard or query the [read-only API](docs/api.md) with a trusted client certificate. Scheduled renewals stay on each host.
 
-**Remote renewal** is optional. Each host administrator decides whether to accept signed requests for existing renewals. [Enable it per host](#request-a-renewal) when you need to trigger a renewal from the collector.
+**Remote actions** are optional. Each host administrator decides whether to accept signed requests to run an existing renewal or to [update FastACME](#updates). [Enable them per host](#request-a-renewal) when you need to start a renewal or an update from the collector.
 
-**Dashboard actions** are optional and off by default. [Turn them on](#dashboard-actions) to pair, label and revoke hosts, request renewals from the browser.
+**Dashboard actions** are optional and off by default. [Turn them on](#dashboard-actions) to pair, label and revoke hosts and to request renewals and updates from the browser.
+
+**[Email alerts](#email-alerts)** are optional too. They report certificates that expire soon, failed renewals and hosts that stop reporting.
 
 ## Quick start
 
@@ -165,6 +167,11 @@ Once a day, Collector checks GitHub for newer releases of Collector and FastACME
 A collector from the Windows installer or the Debian package installs a new release with one click on the Settings page, or with the `update` command. Every download is verified against the [signed manifest](docs/update-manifest.md) of the release, and the previous version is restored when the new one does not start. See [install an update](docs/deployment.md#install-an-update).
 
 Hosts with FastACME 2.9.0 or later that allow it can be updated from the collector too, one at a time or together. The collector sends a signed request, and each host downloads and verifies the release itself. See [update FastACME on a host](docs/management.md#update-fastacme-on-a-host).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hosts-dark.png">
+  <img alt="The Hosts page with an Update hosts button. Two hosts run FastACME 2.8.0 and show that 2.9.0 is available. The Remote actions column shows which hosts allow renewals and updates." src="docs/screenshots/hosts.png">
+</picture>
 
 ## Dashboard access and TLS
 
