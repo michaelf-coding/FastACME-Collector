@@ -55,6 +55,7 @@ try
     await Test.Section("processes", () => CheckProcesses(data.CreateSubdirectory("processes").FullName));
     await Test.Section("service and installers", () => ServiceTests.Run(data.CreateSubdirectory("service").FullName));
     await Test.Section("RFC 9180 known answers", CipherTests.Run);
+    await Test.Section("update manifest", UpdateManifestTests.Run);
     await Test.Section("fuzzing", () => FuzzTests.Run(data.CreateSubdirectory("fuzz").FullName, iterations));
 }
 finally
