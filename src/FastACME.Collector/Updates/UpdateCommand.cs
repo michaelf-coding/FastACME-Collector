@@ -9,12 +9,12 @@ internal static class UpdateCommand
 {
     public const string Usage = """
           update [--yes] [--data PATH]             Install the latest Collector release
-          update --status [--data PATH]            Show the result of the last update
+          update --status [--data PATH]            Show update progress or the latest result
           update --rollback [--yes] [--data PATH]  Restore the version that the last update replaced
         """;
 
-    private static readonly TimeSpan DownloadLimit = TimeSpan.FromMinutes(20), StartLimit = TimeSpan.FromSeconds(30),
-        ResultLimit = TimeSpan.FromMinutes(40);
+    private static readonly TimeSpan DownloadLimit = TimeSpan.FromMinutes(20), StartLimit = TimeSpan.FromSeconds(30);
+    private static TextReader? InteractiveInput => Console.IsInputRedirected ? null : Console.In;
 
     public static async Task<int> RunAsync(string[] args)
     {
@@ -51,12 +51,29 @@ internal static class UpdateCommand
         var store = new CollectorStore(Options.LocalDirectory(data ?? Options.DefaultData()));
         if (flags.Contains("--status"))
         {
-            Console.WriteLine(installation.Result() is { } result ? $"{result.At:u} {SelfUpdater.Describe(result)}"
-                : "No update was installed by this command.");
+            Console.WriteLine(Status(new UpdateRequests(store, installation, TimeProvider.System)));
             return 0;
         }
         return flags.Contains("--rollback") ? await Rollback(installation, flags.Contains("--yes"))
             : await Update(installation, store, flags.Contains("--yes"));
+    }
+
+    internal static string Status(UpdateRequests requests)
+    {
+        var progress = requests.Progress();
+        return progress.Result is { } result ? $"{result.At:u} {progress.Description}" : progress.Description;
+    }
+
+    // Validate the result before asking for confirmation, including when --yes was given.
+    internal static AvailableUpdate? CheckUpdate(UpdateState state, string installed, IReadOnlyList<string> problems)
+    {
+        // A problem with the other product is not a reason to stop.
+        if (state.CheckFailed(UpdateManifest.Collector))
+            throw new CollectorException(string.Join(Environment.NewLine, problems));
+        var update = state.For(UpdateManifest.Collector, installed);
+        if (update?.InstallBlocked is { } reason)
+            throw new CollectorException($"{reason} See {update.Notes}");
+        return update;
     }
 
     private static async Task<int> Update(PackageInstallation installation, CollectorStore store, bool confirmed)
@@ -64,20 +81,17 @@ internal static class UpdateCommand
         store.Settings();
         var checker = new UpdateChecker(store, TimeProvider.System, _ => { });
         var (state, problems) = await checker.CheckAsync(CancellationToken.None);
-        if (state.For(UpdateManifest.Collector, checker.Installed) is not { } update)
+        if (CheckUpdate(state, checker.Installed, problems) is not { } update)
         {
-            // A problem with the other product is not a reason to stop.
-            if (state.Collector?.CheckedAt != state.AttemptedAt)
-                throw new CollectorException(string.Join(Environment.NewLine, problems));
             Console.WriteLine($"FastACME Collector {checker.Installed} is the latest release.");
             return 0;
         }
         Console.WriteLine($"Installed version: {checker.Installed}");
         Console.WriteLine($"New version: {update.Version}{(update.Security ? " (security release)" : "")}");
         Console.WriteLine($"Release notes: {update.Notes}");
-        if (!Confirm($"Install FastACME Collector {update.Version}?", confirmed))
+        if (!ConfirmUpdate(update, confirmed, InteractiveInput, Console.Out))
             return 1;
-        var request = store.RequestUpdate(update.Version.ToString());
+        var request = store.RequestUpdate(update.Version.ToString(), checker.Installed);
         if (OperatingSystem.IsWindows() && !WindowsHost.StartUpdateService())
             throw new CollectorException("The update service did not start. Use an elevated prompt.");
         return await Follow(installation, request);
@@ -90,28 +104,44 @@ internal static class UpdateCommand
         if (UpdateFiles.Read<PreviousVersion>(installation.PreviousFile) is not { } previous ||
             previous.ReplacedBy != UpdateState.InstalledCollector)
             throw new CollectorException("There is no previous version to restore.");
-        if (!Confirm($"Restore FastACME Collector {previous.Version} and remove {previous.ReplacedBy}?", confirmed))
+        if (!Confirm($"Restore FastACME Collector {previous.Version} and remove {previous.ReplacedBy}?", confirmed,
+            InteractiveInput, Console.Out))
             return 1;
-        var request = new UpdateRequest(Guid.NewGuid().ToString("N"), previous.Version, DateTimeOffset.UtcNow, Rollback: true);
-        UpdateFiles.Write(installation.RequestFile, request);
+        var request = new UpdateRequest(Guid.NewGuid().ToString("N"), previous.Version, DateTimeOffset.UtcNow,
+            Rollback: true, From: previous.ReplacedBy);
+        using (installation.TryLock() ?? throw new CollectorException("Another update is running."))
+        {
+            if (UpdateFiles.Read<UpdateRequest>(installation.RequestFile) is { } pending &&
+                (request.RequestedAt - pending.RequestedAt).Duration() < SelfUpdater.RequestAge)
+                throw new CollectorException("A rollback has already been requested. Check update --status.");
+            UpdateFiles.Write(installation.RequestFile, request);
+        }
         bool started = OperatingSystem.IsWindows() ? WindowsHost.StartUpdateService()
             : (await PackageHost.Run(DebianHost.Systemctl, ["start", "--no-block", DebianHost.UpdateService], StartLimit)).ExitCode == 0;
         if (!started)
         {
-            File.Delete(installation.RequestFile);
+            using var guard = installation.TryLock();
+            if (guard != null && UpdateFiles.Read<UpdateRequest>(installation.RequestFile)?.Id == request.Id)
+                File.Delete(installation.RequestFile);
             throw new CollectorException("The update service did not start.");
         }
         return await Follow(installation, request);
     }
 
-    private static bool Confirm(string question, bool confirmed)
+    internal static bool ConfirmUpdate(AvailableUpdate update, bool confirmed, TextReader? input, TextWriter output)
+    {
+        output.WriteLine($"Warning: {UpdateWarnings.Collector}");
+        return Confirm($"Install FastACME Collector {update.Version}?", confirmed, input, output);
+    }
+
+    private static bool Confirm(string question, bool confirmed, TextReader? input, TextWriter output)
     {
         if (confirmed)
             return true;
-        if (Console.IsInputRedirected)
+        if (input == null)
             throw new CollectorException("Add --yes to continue without a prompt.");
-        Console.Write($"{question} [y/N] ");
-        return Console.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes";
+        output.Write($"{question} [y/N] ");
+        return input.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes";
     }
 
     // Waits for the update service. On Windows this program has to end first, because setup cannot replace
@@ -125,19 +155,16 @@ internal static class UpdateCommand
             return 0;
         }
         Console.WriteLine("The update service is working. This takes a few minutes.");
-        var timer = Stopwatch.StartNew();
         while (true)
         {
-            var result = installation.Result();
-            if (result?.RequestId == request.Id && result.Outcome != UpdateOutcome.Running)
+            var progress = UpdateProgress.Read(installation, request, DateTimeOffset.UtcNow, followRequest: true);
+            if (progress.Stage == UpdateStage.Finished)
             {
-                Console.WriteLine(SelfUpdater.Describe(result));
-                return result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ? 0 : 1;
+                Console.WriteLine(progress.Description);
+                return progress.Result!.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ? 0 : 1;
             }
-            if (result?.RequestId != request.Id && timer.Elapsed > StartLimit)
-                throw new CollectorException($"The update service did not start. Check it with: journalctl -u {DebianHost.UpdateService}");
-            if (timer.Elapsed > ResultLimit)
-                throw new CollectorException($"There is no result yet. Check it with: journalctl -u {DebianHost.UpdateService}");
+            if (!progress.Active)
+                throw new CollectorException($"{progress.Description} Check it with: journalctl -u {DebianHost.UpdateService}");
             await Task.Delay(TimeSpan.FromMilliseconds(500));
         }
     }
@@ -168,7 +195,7 @@ internal static class UpdateCommand
         // Undoing an interrupted update is a success for the service that does it.
         bool recovery = File.Exists(installation.JournalFile);
         using var limit = new CancellationTokenSource(DownloadLimit);
-        var result = await updater.RunAsync(new CollectorStore(data).UpdateRequested(), limit.Token);
+        var result = await updater.RunAsync(new CollectorStore(data).UpdateRequested, limit.Token);
         return result == null || result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ||
             (recovery && result.Outcome == UpdateOutcome.Restored) ? 0 : 1;
     }

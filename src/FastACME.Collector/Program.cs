@@ -11,6 +11,7 @@ internal static class Program
           init [--data PATH] [--port N] [--days N] [--name HOST]...
                                                    Create keys, pick a UDP port if N is 0 or omitted
           status [--data PATH]                     Show configured port, TLS certificate and clients
+          migrate [--data PATH]                    Upgrade an existing data directory before starting services
           server-cert [--staged] [--data PATH]     Print public dashboard/API certificate chain in PEM format
           renew-cert [--days N] [--name HOST]... [--stage] [--data PATH]
                                                    Create a new self-signed TLS certificate (default 730 days)
@@ -23,7 +24,8 @@ internal static class Program
                                                    Without --key, the key from new-csr is used.
           setup [--check] [--data PATH]            Enable sign-in. First setup also enables host controls and
                                                    prints a single-use administrator link valid for 15 minutes.
-                                                   With --check, exit with code 3 if there is no administrator.
+                                                   With --check, inspect without changes and exit with code 3
+                                                   if no administrator has completed setup.
           dashboard-auth local|password [--data PATH]
                                                    Select the dashboard access mode
           dashboard-actions on|off [--data PATH]   Enable or disable host controls in the dashboard
@@ -187,8 +189,15 @@ internal static class Program
             }
 
             var store = new CollectorStore(options.Data!);
+            // A status probe must not upgrade, lock or clean the data directory.
+            if (options.Check)
+            {
+                bool needed = store.CheckSetup();
+                Console.WriteLine(needed ? "The dashboard has no administrator yet. Run setup." : "The dashboard has an administrator.");
+                return needed ? SetupNeeded : 0;
+            }
             // service-access upgrades after it has opened the folders to administrators.
-            if (options.Command is not ("init" or "serve" or "api" or "service-access"))
+            if (options.Command is not ("init" or "serve" or "api" or "service-access" or "migrate"))
                 store.Upgrade(moveManagementKey: true);
             switch (options.Command)
             {
@@ -197,6 +206,11 @@ internal static class Program
                     break;
                 case "status":
                     Console.Write(store.Status());
+                    break;
+                case "migrate":
+                    store.Settings();
+                    store.Upgrade(moveManagementKey: true);
+                    Console.WriteLine("The data directory is up to date.");
                     break;
                 case "server-cert":
                     Console.WriteLine(store.CertificateChainPem(options.Staged));
@@ -221,7 +235,7 @@ internal static class Program
                         : "Active. Clients must trust the issuer of this certificate.");
                     break;
                 case "setup":
-                    return SetUp(options, store);
+                    return SetUp(store);
                 case "dashboard-auth":
                     store.SetDashboardAuth(options.Arguments[0]);
                     Console.WriteLine(options.Arguments[0] == "password"
@@ -262,6 +276,8 @@ internal static class Program
                     break;
                 case "dashboard-origin":
                     string? origin = store.SetDashboardOrigin(options.Clear ? null : options.Arguments[0]);
+                    if (OperatingSystem.IsWindows())
+                        store.PublishDashboardOrigin();
                     Console.WriteLine(origin == null ? "Address cleared. Passkeys work only on this host at https://localhost."
                         : $"Passkeys work at {origin}. Browsers must trust the certificate for this name.");
                     if (store.Accounts.List().Any(account => account.Passkeys.Length > 0))
@@ -303,6 +319,7 @@ internal static class Program
                     // folder, so access is applied again afterwards.
                     store.Upgrade(moveManagementKey: true);
                     store.GrantServiceAccess();
+                    store.PublishDashboardOrigin();
                     Console.WriteLine("The collector service and administrators can use the data directory. " + management switch
                     {
                         true => "The service can use the management key.",
@@ -376,14 +393,8 @@ internal static class Program
     private const int SetupNeeded = 3;
 
     // The link or address is the only line on standard output, so an installer can open it.
-    private static int SetUp(Options options, CollectorStore store)
+    private static int SetUp(CollectorStore store)
     {
-        if (options.Check)
-        {
-            bool needed = store.Accounts.NeedsSetup();
-            Console.WriteLine(needed ? "The dashboard has no administrator yet. Run setup." : "The dashboard has an administrator.");
-            return needed ? SetupNeeded : 0;
-        }
         var (address, user) = store.SetUpDashboard();
         Console.WriteLine(address);
         Console.Error.WriteLine(user == null
@@ -415,6 +426,12 @@ internal static class Program
         return true;
     }
 
+    internal static Alerts.CollectorCertificateView CertificateSnapshot(CertificateSource source)
+    {
+        var leaf = source.Leaf;
+        return new(leaf.GetCertHashString(HashAlgorithmName.SHA256), leaf.NotAfter.ToUniversalTime());
+    }
+
     // Warns once a day while the TLS certificate is within 30 days of expiry.
     private static async Task WatchExpiry(CertificateSource source, CancellationToken cancellationToken)
     {
@@ -422,8 +439,8 @@ internal static class Program
         {
             while (true)
             {
-                var expires = source.Leaf.NotAfter.ToUniversalTime();
-                if (expires < DateTime.UtcNow.AddDays(30))
+                var expires = CertificateSnapshot(source).ExpiresAt;
+                if (expires < DateTimeOffset.UtcNow.AddDays(30))
                     EventLog.Write($"The TLS certificate expires on {expires:yyyy-MM-dd}. Run renew-cert or import-cert.");
                 await Task.Delay(TimeSpan.FromHours(24), cancellationToken);
             }
@@ -542,6 +559,16 @@ internal static class Program
         };
         string renewal = arguments.Length > 0 ? arguments[0] : "";
         string? chain = options.Certificate == null ? null : ReadFile(options.Certificate);
+        Version? update = null;
+        if (action == "update")
+        {
+            var host = store.Host(options.Id!) ?? throw new CollectorException("Unknown client ID.");
+            var state = store.Updates();
+            update = store.UpdateTarget(host, state, store.Commands(host.Id), out string? blocked)
+                ?? throw new CollectorException(blocked!);
+            Console.Error.WriteLine($"FastACME {update} on host {host.Id}");
+            Console.Error.WriteLine($"Warning: {UpdateWarnings.Hosts(state.FastAcme!.Rules!.RollbackSafe)}");
+        }
         if (options.Export != null)
         {
             WriteNew(options.Export, store.ExportCommand(options.Id!, action, renewal, options.Force,
@@ -554,8 +581,18 @@ internal static class Program
             throw new CollectorException(store.SignsOffline
                 ? "The management private key is not on this host. Use --export and sign-command."
                 : "Run manage-key first.");
-        var queued = store.QueueCommand(options.Id!, action, renewal, Passphrase.Read("Management passphrase"),
-            options.Force, arguments.Length > 1 ? arguments[1] : null, chain, TimeSpan.FromHours(options.Hours));
+        string passphrase = Passphrase.Read("Management passphrase");
+        var lifetime = TimeSpan.FromHours(options.Hours);
+        QueuedCommand queued;
+        if (update != null)
+        {
+            // As in the dashboard, only sign the release shown before the passphrase prompt.
+            var result = store.QueueUpdates([options.Id!], update, passphrase, lifetime).Single();
+            queued = result.Command ?? throw new CollectorException(result.Problem!);
+        }
+        else
+            queued = store.QueueCommand(options.Id!, action, renewal, passphrase, options.Force,
+                arguments.Length > 1 ? arguments[1] : null, chain, lifetime);
         Console.WriteLine($"Queued command {queued.Sequence}{(Protocol.ChangesProgram(action) ? $" ({action} to {queued.Detail})" : "")} " +
             $"for {options.Id}. It expires {queued.ExpiresAt:O}.");
     }
@@ -566,28 +603,29 @@ internal static class Program
         store.Upgrade(moveManagementKey: false);
         CollectorServer.CheckListener(options, store);
         store.ReportingKeys();
+        store.Log = EventLog.Write;
         store.PublishAll();
         foreach (var warning in store.ExposureWarnings(api: false))
             EventLog.Write(warning);
-        var endpoint = new IPEndPoint(options.Listen, options.Port == 0 ? port : options.Port);
+        var endpoint = options.ReportingEndpoint(() => port);
         using var source = new CertificateSource(store, EventLog.Write);
         var updates = new UpdateChecker(store, TimeProvider.System, EventLog.Write);
         var install = new UpdateRequests(store, PackageInstallation.Current, TimeProvider.System);
-        await using var app = CollectorServer.Create(options, store, source.Leaf, source, EventLog.Write,
+        await using var app = CollectorServer.Create(options with { Port = endpoint.Port }, store, source.Leaf, source, EventLog.Write,
             signIns: EventLog.SignIn, updates: updates, install: install);
         using var stop = WindowsService.Stopping.Register(app.Lifetime.StopApplication);
         await app.StartAsync();
         _ = WatchExpiry(source, app.Lifetime.ApplicationStopping);
+        _ = store.RetryPublicationsAsync(app.Lifetime.ApplicationStopping);
         _ = updates.RunAsync(app.Lifetime.ApplicationStopping);
         var alerts = new Alerts.AlertService(store, new Alerts.AlertStore(options.Data!), new Alerts.SmtpTransport(),
             TimeProvider.System, TimeSpan.FromHours(options.StaleHours),
-            () => new(source.Leaf.GetCertHashString(HashAlgorithmName.SHA256), source.Leaf.NotAfter.ToUniversalTime()),
+            () => CertificateSnapshot(source),
             EventLog.Write, updates.Current, updates.Installed);
         store.RequestRefused = alerts.RecordRefusal;
-        _ = alerts.RunAsync(app.Lifetime.ApplicationStopping);
+        var delivery = alerts.RunAsync(app.Lifetime.ApplicationStopping);
         try
         {
-            store.Log = EventLog.Write;
             var listener = ReportListener.RunAsync(endpoint, store, app.Lifetime.ApplicationStopping, EventLog.Write);
             if (!listener.IsCompleted)
             {
@@ -603,8 +641,15 @@ internal static class Program
         }
         finally
         {
-            await app.StopAsync();
-            CryptographicOperations.ZeroMemory(pkcs8);
+            app.Lifetime.StopApplication();
+            try
+            {
+                await Task.WhenAll(app.StopAsync(), delivery);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pkcs8);
+            }
         }
     }
 }
@@ -629,7 +674,7 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
 
     private static readonly string[] Commands =
     [
-        "init", "server-cert", "api", "status", "key", "dashboard-key", "revoke", "serve",
+        "init", "server-cert", "api", "status", "migrate", "key", "dashboard-key", "revoke", "serve",
         "manage-key", "show", "csr", "command", "renew-cert", "new-csr", "import-cert", "dashboard-auth",
         "sign-command", "import-signature", "label", "rotate-reporting-key", "dashboard-actions", "service-access",
         "dashboard-user", "dashboard-origin", "update-check", "setup"
@@ -646,6 +691,8 @@ internal sealed record Options(string Command, string? Data, string? Id, IPAddre
 
     // Positional values after the client ID.
     public string[] Arguments => Values ?? [];
+
+    public IPEndPoint ReportingEndpoint(Func<int> configuredPort) => new(Listen, Port == 0 ? configuredPort() : Port);
 
     public static Options Parse(string[] args)
     {

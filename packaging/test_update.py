@@ -108,7 +108,7 @@ def sign(manifest):
 def build():
     create_key(ROOT / "src" / "FastACME.Collector" / "Updates" / "UpdateManifest.cs")
     policy = WORK / "policy.json"
-    policy.write_text(json.dumps({"security": False, "oneClick": True, "rollbackSafe": True, "minUpdateFrom": "1.3.0", "requires": {}}))
+    policy.write_text(json.dumps({"security": False, "oneClick": True, "rollbackSafe": True, "minUpdateFrom": "89.0.0", "requires": {}}))
     runtime = "win-x64" if WINDOWS else "linux-x64"
     for version in (OLD, NEW, BROKEN):
         program = WORK / f"program-{NEW if version == BROKEN else version}"

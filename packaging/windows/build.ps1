@@ -3,6 +3,9 @@
 Builds the Windows installer from a published win-x64 directory.
 
 .DESCRIPTION
+Use -TestWizard on the disposable CI host to check the setup UI and service path parser.
+The fixture shares the installer code without installing the Collector or registering services.
+
 Requires Inno Setup 6 (https://jrsoftware.org/isdl.php). The directory must contain the
 self-contained collector and the tray application, published into the same folder:
 
@@ -13,7 +16,8 @@ self-contained collector and the tray application, published into the same folde
 param(
     [Parameter(Mandatory)] [string] $Source,
     [Parameter(Mandatory)] [string] $Version,
-    [Parameter(Mandatory)] [string] $Output
+    [Parameter(Mandatory)] [string] $Output,
+    [switch] $TestWizard
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +44,17 @@ if (-not $compiler) {
 }
 
 $Output = (New-Item -ItemType Directory -Force -Path $Output).FullName
+if ($TestWizard) {
+    # Keep the test program separate from the installer and all uploaded artifacts.
+    $fixture = [IO.Directory]::CreateTempSubdirectory('collector-wizard-')
+    & $compiler /Qp "/O$($fixture.FullName)" (Join-Path $PSScriptRoot 'test-wizard.iss')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the wizard fixture.' }
+    $program = Join-Path $fixture.FullName 'test-wizard.exe'
+    $check = Start-Process -FilePath $program -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/LOG'
+    )
+    if ($check.ExitCode -ne 0) { throw "Wizard checks failed with exit code $($check.ExitCode)." }
+}
 & $compiler /Qp "/DAppVersion=$Version" "/DFileVersion=$fileVersion" "/DSourceDir=$Source" "/DOutputDir=$Output" `
     (Join-Path $PSScriptRoot 'collector.iss')
 if ($LASTEXITCODE -ne 0) {

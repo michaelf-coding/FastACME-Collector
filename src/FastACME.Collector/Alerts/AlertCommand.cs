@@ -89,7 +89,8 @@ internal static class AlertCommand
         switch (action)
         {
             case "status":
-                write.Write(Status(alerts.Load(), AlertService.LoadRuntime(alerts), alerts.Password() != null,
+                var current = alerts.Load();
+                write.Write(Status(current, AlertService.LoadRuntime(alerts, current), alerts.Password() != null,
                     users: store.Accounts.List().Count(AlertService.WantsAlerts)));
                 return;
             case "events":
@@ -262,6 +263,8 @@ internal static class AlertCommand
                 text.AppendLine($"Last error: {runtime.LastErrorAt:O} {runtime.LastError}");
             text.AppendLine($"Waiting: {runtime.Outbox.Length} emails, " +
                 $"{runtime.Digest.Sum(d => d.Value.Length)} alerts for the daily summary");
+            if (runtime.DroppedAlerts > 0)
+                text.AppendLine($"Alerts dropped at queue limits: {runtime.DroppedAlerts}");
         }
         if (recipients)
         {

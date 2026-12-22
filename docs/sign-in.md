@@ -25,7 +25,7 @@ Run these commands under the collector account with the same `--data` directory 
 
 `setup` is not part of Collector 1.4.0. There, run `dashboard-key`, `dashboard-auth password` and `dashboard-actions on`, and sign in as `collector` with the setup password that `dashboard-key` prints. The setup password is valid for one sign-in within 7 days and also works in later versions.
 
-Until an access mode is chosen, a notice above the certificates explains how to set up the sign-in. To keep the dashboard without a sign-in and hide the notice, run `dashboard-auth local`.
+Until you choose an access mode, a notice above the certificates explains how to set up sign-in. Setting or clearing the dashboard address leaves the notice in place. To keep the dashboard without a sign-in and hide the notice, run `dashboard-auth local`.
 
 The first sign-in has three steps, and no other page opens until they are complete.
 
@@ -59,6 +59,8 @@ Browsers bind a passkey to a host name. They need a DNS name and a certificate t
 ```
 
 The TLS certificate must cover that name. [Import one from a certificate authority](certificates.md#certificate-from-a-certificate-authority), or issue a self-signed certificate with `renew-cert --name` and add it to the trusted certificates of each device. A running `serve` applies the address within a second.
+
+`setup` uses this address, including its port. On Windows, run `dashboard-origin` from the installed collector command prompt to update the tray icon and Start menu shortcut too. They can read the public address without access to the private data directory. Run `dashboard-origin --clear` to use the dashboard listener address again.
 
 - Passkeys work only at this address. At any other address the dashboard offers the password with an authenticator app or a recovery code.
 - Changing the host name makes existing passkeys unusable. Changing only the port keeps them.

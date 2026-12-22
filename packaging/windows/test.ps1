@@ -3,24 +3,30 @@
 Installs, upgrades and removes the collector with the Windows installer and checks each step.
 
 .DESCRIPTION
-Run from an elevated PowerShell 7 prompt on a machine without a collector installation, such
-as a CI runner. The test installs the service, changes the firewall and deletes the collector
-data directory at the end.
+Run from an elevated 64-bit PowerShell 7 prompt on a disposable CI runner. The test
+installs the service, changes the firewall and removes its own data. To cover a real
+upgrade before the candidate reinstall, pass a verified previous release installer.
 #>
 param(
     [Parameter(Mandatory)] [string] $Installer,
-    [string] $Logs = (Join-Path ([IO.Path]::GetTempPath()) 'fastacme-collector-installer-test')
+    [string] $Logs = (Join-Path ([IO.Path]::GetTempPath()) 'fastacme-collector-installer-test'),
+    [string] $PreviousInstaller
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'test-data.ps1')
+if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell.' }
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
-$Logs = (New-Item -ItemType Directory -Force -Path $Logs).FullName
+if ($PreviousInstaller) {
+    $PreviousInstaller = (Resolve-Path -LiteralPath $PreviousInstaller).Path
+    if ($Installer -eq $PreviousInstaller) { throw 'Provide a separate previous release installer.' }
+}
 
 $service = 'FastACMECollector'
 $updateService = 'FastACMECollectorUpdate'
 $rule = 'FastACME Collector reports'
-$app = Join-Path $env:ProgramFiles 'FastACME-Collector'
-$data = Join-Path $env:ProgramData 'FastACME-Collector'
+$app = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FastACME-Collector'
+$data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FastACME-Collector'
 $collector = Join-Path $app 'FastACME.Collector.exe'
 $tray = Join-Path $app 'FastACME.Collector.Tray.exe'
 $failed = 0
@@ -36,8 +42,17 @@ function Check([bool] $condition, [string] $name) {
 
 function Invoke-Setup([string] $program, [string] $log) {
     $process = Start-Process -FilePath $program -Wait -PassThru `
-        -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$(Join-Path $Logs $log)"
+        -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="' + (Join-Path $Logs $log) + '"')
     return $process.ExitCode
+}
+
+function Assert-InstalledVersion([string] $setup) {
+    $expected = (Get-Item -LiteralPath $setup).VersionInfo.ProductVersion
+    $actual = & $collector --version
+    if ($LASTEXITCODE -ne 0 -or -not $expected -or $actual -cne $expected) {
+        throw "Installed version '$actual' does not match installer '$expected'."
+    }
+    Write-Host "PASS installed Collector $actual"
 }
 
 function Wait-Until([scriptblock] $condition, [int] $seconds = 60) {
@@ -65,12 +80,49 @@ function Get-Port {
     return $line.Matches[0].Groups[1].Value
 }
 
-if (Get-Service -Name $service -ErrorAction SilentlyContinue) {
-    throw 'A collector service is already installed on this machine.'
+function Get-InstalledIdentity {
+    $status = & $collector status --data $data
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the installed collector identity.' }
+    return Get-CollectorIdentity $status
 }
 
+function Test-Upgrade([string] $before, [string] $command) {
+    Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'service started by installer'
+    Restart-Service -Name $service
+    Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'service restarted after upgrade'
+    Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after upgrade'
+    Check ((Get-CimInstance Win32_Service -Filter "Name='$service'").PathName -ceq $command) 'service data path and options kept'
+    Check ([Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine') -eq $data) 'CLI and updater data path kept'
+    Check (-not (Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 49743)) 'optional API stays disabled'
+    Check ((Get-InstalledIdentity) -ceq $before) 'client IDs, reporting key and dashboard certificate kept'
+}
+
+if ((Get-Service -Name $service, $updateService -ErrorAction SilentlyContinue) -or
+    (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B1C9A3D4-5E7F-4A26-9D30-6F2C8E41A7B5}_is1') -or
+    [Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine')) {
+    throw 'A collector installation is already registered on this machine.'
+}
+
+& (Join-Path $PSScriptRoot 'test-preflight.ps1')
+$marker = New-CollectorTestData $app $data
+$Logs = (New-Item -ItemType Directory -Force -Path $Logs).FullName
+
 Write-Host '== Install'
-Check ((Invoke-Setup $Installer 'install.log') -eq 0) 'installer exit code'
+if ($PreviousInstaller) {
+    if ((Invoke-Setup $PreviousInstaller 'previous.log') -ne 0) { throw 'Previous installation failed.' }
+    Assert-CollectorTestData $data $marker
+    Assert-InstalledVersion $PreviousInstaller
+    Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'previous dashboard answers'
+    Check (-not (Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 49743)) 'previous API disabled'
+    $previousService = Get-CimInstance Win32_Service -Filter "Name='$service'"
+    & $collector key --label 'Previous release' --data $data | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create a previous release client.' }
+    $previousIdentity = Get-InstalledIdentity
+}
+if ((Invoke-Setup $Installer 'install.log') -ne 0) { throw 'Candidate installation failed.' }
+Assert-CollectorTestData $data $marker
+Assert-InstalledVersion $Installer
+if ($PreviousInstaller) { Test-Upgrade $previousIdentity $previousService.PathName }
 $installed = Get-CimInstance Win32_Service -Filter "Name='$service'"
 Check ($null -ne $installed) 'service registered'
 Check ($installed.StartMode -eq 'Auto') 'service starts automatically'
@@ -107,7 +159,8 @@ Check ($rootAccess -notmatch 'BUILTIN\\Users|Everyone|Authenticated Users|CREATO
 
 Check ($null -ne (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) 'firewall rule'
 Check ([Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine') -eq $data) 'data directory variable'
-$env:FASTACME_COLLECTOR_DATA = $data
+$env:FASTACME_COLLECTOR_DATA = [Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA', 'Machine')
+if ($env:FASTACME_COLLECTOR_DATA -ne $data) { throw 'Unexpected CLI data directory.' }
 $status = & $collector status
 Check ($LASTEXITCODE -eq 0 -and ($status -join "`n").Contains("UDP port: $port")) 'status without --data'
 & $collector alerts status | Out-Null
@@ -153,11 +206,12 @@ Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after res
 
 Write-Host '== Upgrade'
 & $collector service-access --management on --data $data | Out-Null
-Check ((Invoke-Setup $Installer 'upgrade.log') -eq 0) 'second installation exit code'
-Check (Wait-Until { (Get-Service -Name $service).Status -eq 'Running' }) 'service running after upgrade'
-Check ((Get-Port) -eq $port) 'reporting identity kept'
+$identityBefore = Get-InstalledIdentity
+if ((Invoke-Setup $Installer 'upgrade.log') -ne 0) { throw 'Candidate reinstall failed.' }
+Assert-InstalledVersion $Installer
+Test-Upgrade $identityBefore $installed.PathName
+Check ((Get-Port) -eq $port) 'reporting port kept'
 Check (((icacls (Join-Path $data 'management')) -join "`n") -match [regex]::Escape("NT SERVICE\${service}:(OI)(CI)(RX)")) 'granted access to the management folder kept'
-Check (Wait-Until { $null -ne (Get-Dashboard) } 30) 'dashboard answers after upgrade'
 
 Write-Host '== Uninstall'
 Check ((Invoke-Setup (Join-Path $app 'unins000.exe') 'uninstall.log') -eq 0) 'uninstaller exit code'
@@ -169,6 +223,7 @@ Check ($null -eq [Environment]::GetEnvironmentVariable('FASTACME_COLLECTOR_DATA'
 Check (Test-Path -LiteralPath (Join-Path $data 'state\identity.json')) 'collector data kept'
 
 Write-Host '== Move a manual installation to the service'
+Assert-CollectorTestData $data $marker
 # The data directory left behind now belongs to another account, as after a manual installation.
 $account = 'fastacme-test'
 $folders = 'state', 'clients', 'rows', 'alerts', 'management'
@@ -201,6 +256,7 @@ foreach ($folder in $folders) {
 }
 $readable = try { [IO.File]::ReadAllBytes($identity).Length -gt 0 } catch { $false }
 Check (-not $readable) 'administrator has no access to the manual installation'
+Assert-CollectorTestData $data $marker
 takeown /f $data /a /r /d y | Out-Null
 Check ((Invoke-Setup $Installer 'manual.log') -eq 0) 'installer exit code on existing data'
 Check (Wait-Until { (Get-Service -Name $service -ErrorAction SilentlyContinue).Status -eq 'Running' }) 'service running on existing data'
@@ -213,6 +269,7 @@ Check (Wait-Until { $null -eq (Get-Service -Name $service -ErrorAction SilentlyC
 Remove-LocalUser -Name $account
 
 # A failed check can leave folders that only another account may open.
+Assert-CollectorTestData $data $marker
 takeown /f $data /a /r /d y | Out-Null
 icacls $data /reset /t /c /q | Out-Null
 if (Test-Path -LiteralPath $log) {
@@ -220,6 +277,7 @@ if (Test-Path -LiteralPath $log) {
     Get-Content -LiteralPath $log | Select-Object -Last 40 | Write-Host
     Copy-Item -LiteralPath $log -Destination $Logs
 }
+Assert-CollectorTestData $data $marker
 Remove-Item -LiteralPath $data -Recurse -Force
 
 Write-Host "$failed failed. Setup logs are in $Logs."

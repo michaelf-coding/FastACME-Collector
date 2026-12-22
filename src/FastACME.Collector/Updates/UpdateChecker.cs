@@ -56,14 +56,15 @@ internal sealed class UpdateChecker(CollectorStore store, TimeProvider time, Act
         try
         {
             var now = time.GetUtcNow();
-            var found = new List<UpdateManifest>();
+            string[] products = [UpdateManifest.Collector, UpdateManifest.FastAcme];
+            var found = new Dictionary<string, UpdateManifest>();
             var problems = new List<string>();
-            foreach (var product in new[] { UpdateManifest.Collector, UpdateManifest.FastAcme })
+            foreach (var product in products)
             {
                 string name = product == UpdateManifest.Collector ? "FastACME Collector" : "FastACME";
                 try
                 {
-                    found.Add(await (fetch ?? FetchLatestAsync)(product, cancellationToken));
+                    found.Add(product, await (fetch ?? FetchLatestAsync)(product, cancellationToken));
                 }
                 catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.NotFound)
                 {
@@ -83,8 +84,12 @@ internal sealed class UpdateChecker(CollectorStore store, TimeProvider time, Act
             {
                 before = state;
                 state = state with { AttemptedAt = now };
-                foreach (var manifest in found)
-                    state = state.With(manifest.Product, state.Product(manifest.Product).With(manifest, now));
+                foreach (var product in products)
+                {
+                    var previous = state.Product(product);
+                    state = state.With(product, found.TryGetValue(product, out var manifest)
+                        ? previous.With(manifest, now) : previous with { Failed = true });
+                }
                 return state;
             });
             foreach (var problem in problems)

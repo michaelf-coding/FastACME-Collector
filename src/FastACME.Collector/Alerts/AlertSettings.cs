@@ -20,7 +20,8 @@ internal sealed record Recipient(string Address, bool Confirmed, Dictionary<stri
     string[]? Hosts = null, byte[]? CodeHash = null, DateTimeOffset? CodeExpires = null);
 
 internal sealed record AlertSettings(bool Enabled, SmtpSettings? Smtp, int[] DueDays, int DigestHour,
-    bool HideWebsites, string? DashboardUrl, Recipient[] Recipients)
+    bool HideWebsites, string? DashboardUrl, Recipient[] Recipients,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Guid ResetId = default)
 {
     public static readonly int[] DefaultDueDays = [30, 14, 7, 3, 1];
     public const int MaxRecipients = 64;
@@ -54,7 +55,7 @@ internal sealed class AlertStore(string data)
         files.Check();
         try
         {
-            var settings = JsonSerializer.Deserialize<AlertSettings>(files.Read(SettingsFile), Json);
+            var settings = JsonSerializer.Deserialize<AlertSettings>(CompatibleState.Read(files, SettingsFile), Json);
             if (settings != null && Valid(settings))
                 return settings;
         }
@@ -70,12 +71,28 @@ internal sealed class AlertStore(string data)
         files.Create();
         files.Check();
         using var guard = files.Lock();
-        var updated = change(Load());
+        var settings = Load();
+        var updated = ResetOnDisable(settings, change(settings));
         if (!Valid(updated))
             throw new CollectorException("The alert settings are not valid.");
-        files.Write(SettingsFile, JsonSerializer.SerializeToUtf8Bytes(updated, Json));
+        Save(settings, updated);
         return updated;
     }
+
+    private void Save(AlertSettings previous, AlertSettings updated)
+    {
+        // A rollback can happen before the next evaluation. Older workers cannot
+        // see the reset ID, so remove their queue under the same lock as a disable.
+        if (previous.Enabled && !updated.Enabled)
+            CompatibleState.Delete(files, AlertService.RuntimeFile);
+        CompatibleState.Write(files, SettingsFile, LegacyAlerts.Settings(updated),
+            JsonSerializer.SerializeToUtf8Bytes(updated, Json));
+    }
+
+    // Save the reset with the settings, even if serve misses the entire disabled interval.
+    // Files written before this marker was introduced share the default (empty) ID.
+    private static AlertSettings ResetOnDisable(AlertSettings previous, AlertSettings updated) =>
+        previous.Enabled && !updated.Enabled ? updated with { ResetId = Guid.NewGuid() } : updated;
 
     public string? Password()
     {
@@ -97,12 +114,12 @@ internal sealed class AlertStore(string data)
         if (relay?.User != null && string.IsNullOrEmpty(password) && !keep)
             throw new AlertInputException("Enter the relay password. It is required again when the server, port, " +
                 "security, user name or certificate fingerprint changes.");
-        var updated = settings with { Smtp = relay, Enabled = relay != null && settings.Enabled };
+        var updated = ResetOnDisable(settings, settings with { Smtp = relay, Enabled = relay != null && settings.Enabled });
         if (!Valid(updated))
             throw new CollectorException("The alert settings are not valid.");
         if (!keep && files.Exists(PasswordFile))
             files.Delete(PasswordFile);
-        files.Write(SettingsFile, JsonSerializer.SerializeToUtf8Bytes(updated, Json));
+        Save(settings, updated);
         if (!keep && relay?.User != null)
             files.Write(PasswordFile, Encoding.UTF8.GetBytes(password!));
     }

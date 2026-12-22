@@ -120,7 +120,7 @@ jobs:
         path: out/win-x64
     - name: Build the installer
       shell: pwsh
-      run: packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer
+      run: packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer -TestWizard
     - name: Install, upgrade and uninstall
       shell: pwsh
       run: packaging/windows/test.ps1 -Installer (Get-Item out/installer/*-setup.exe).FullName
@@ -130,9 +130,16 @@ jobs:
         path: out/installer/*-setup.exe
         if-no-files-found: error
 
+  package-upgrade:
+    needs: [debian, installer]
+    uses: ./.github/workflows/package-upgrade.yml
+    with:
+      debian-artifact: archives
+      windows-artifact: installer
+
   checksums:
     name: Collect the release files
-    needs: [build, debian, installer]
+    needs: [build, debian, installer, package-upgrade]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

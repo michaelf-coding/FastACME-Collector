@@ -26,6 +26,17 @@ if [ "$1" = configure ]; then
     if [ ! -e "$data/state/identity.json" ]; then
         runuser -u "$account" -- "$collector" init --data "$data" >/dev/null
         created=yes
+    elif ! runuser -u "$account" -- "$collector" migrate --data "$data" >/dev/null; then
+        echo "fastacme-collector: Could not migrate $data. Services have not been started." >&2
+        exit 1
+    fi
+
+    # Check before requesting startup. Exit code 3 is a valid result, not a migration failure.
+    setup=0
+    runuser -u "$account" -- "$collector" setup --check --data "$data" >/dev/null || setup=$?
+    if [ "$setup" -ne 0 ] && [ "$setup" -ne 3 ]; then
+        echo "fastacme-collector: Could not check dashboard setup (exit $setup)." >&2
+        exit 1
     fi
 
     deb-systemd-helper unmask "$unit" >/dev/null || true
@@ -51,9 +62,14 @@ if [ "$1" = configure ]; then
         systemctl --system daemon-reload >/dev/null || true
         deb-systemd-invoke start fastacme-collector-update.path >/dev/null || true
         if [ -n "$2" ]; then
-            deb-systemd-invoke restart "$unit" "$api" >/dev/null || true
+            deb-systemd-invoke restart "$unit" >/dev/null || true
         else
             deb-systemd-invoke start "$unit" >/dev/null || true
+        fi
+        # An enabled manual API can predate the first package installation.
+        if systemctl is-enabled --quiet "$api"; then
+            deb-systemd-invoke start "$api" >/dev/null ||
+                echo "fastacme-collector: Check the enabled API with systemctl status $api." >&2
         fi
         # Loads the filter and jail for dashboard sign-ins.
         if systemctl is-active --quiet fail2ban.service; then
@@ -77,12 +93,7 @@ if [ "$1" = configure ]; then
         echo "The collector checks github.com for new releases once a day."
         echo "  Install one:   sudo fastacme-collector update"
         echo "  Turn off:      sudo fastacme-collector update-check off"
-    else
-        # Exit code 3 means that no administrator exists.
-        setup=0
-        runuser -u "$account" -- "$collector" setup --check --data "$data" >/dev/null 2>&1 || setup=$?
-        if [ "$setup" -eq 3 ]; then
-            echo "The dashboard has no administrator yet. Create one with: sudo fastacme-collector setup"
-        fi
+    elif [ "$setup" -eq 3 ]; then
+        echo "The dashboard has no administrator yet. Create one with: sudo fastacme-collector setup"
     fi
 fi

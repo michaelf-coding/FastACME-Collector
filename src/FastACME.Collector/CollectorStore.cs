@@ -1,4 +1,5 @@
 using System.Buffers.Text;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -54,12 +55,23 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
     private readonly object rowLock = new();
     private readonly Dictionary<string, ((DateTime, long) Stamp, DashboardRow[] Rows)> rowCache = new();
     private readonly Dictionary<string, ((DateTime, long) Stamp, DashboardRow[] Rows)> publishedCache = new();
+    private readonly ConcurrentDictionary<string, byte> pendingPublications = new();
     private const string IdentityFile = "identity.json";
     private const string PreviousIdentityFile = "identity-previous.json";
     private const string CertificateFile = "dashboard.pfx";
 
     // The people who can sign in to the dashboard.
     public AccountStore Accounts => field ??= new(files, accountFiles, time);
+
+    // A legacy password would become a pending administrator. Inspecting it needs no migration.
+    public bool CheckSetup()
+    {
+        if (Directory.Exists(files.FolderPath))
+            files.CheckAccess();
+        if (Directory.Exists(accountFiles.FolderPath))
+            accountFiles.CheckAccess();
+        return Accounts.NeedsSetup();
+    }
 
     public int Initialize(int port, int days = DefaultDays, string[]? names = null)
     {
@@ -150,19 +162,27 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         Publish(id);
     }
 
-    public void Revoke(string id)
+    public void Revoke(string id) => TryRevoke(id, expectedPaired: null);
+
+    // Dashboard confirmations apply only to the pairing state shown to the operator.
+    // The CLI can also finish a partial deletion after the client record is gone.
+    public bool TryRevoke(string id, bool? expectedPaired)
     {
         ReadIdentity();
         using var guard = files.Lock();
         string name = FileName(id);
         string queue = QueueName(id);
+        if (expectedPaired is bool paired &&
+            (ReadClient(name) is not { } client || (client.Access.PendingUntil == null) != paired))
+            return false;
         // A previous attempt may have removed access before a row or queue deletion failed.
         if (!clients.Exists(name) && !published.Exists(name) && !files.Exists(queue))
             throw new CollectorException("Unknown client ID.");
         clients.Delete(name);
         lock (cacheLock) keys.Remove(id);
         published.Delete(name);
-        files.Delete(queue);
+        CompatibleState.Delete(files, queue);
+        return true;
     }
 
     public string Status()
@@ -372,7 +392,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             ReceivedAt = now,
             Nonces = client!.Nonces.Append(report.Nonce).TakeLast(64).ToArray()
         });
-        Publish(id);
+        TryPublish(id);
         Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.", id);
         return new(true, NewReportingKey(request) is { } key
             ? Protocol.Encode(new StatusBody("ok", ReportingKey: key)) : null);
@@ -486,10 +506,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             if (!cache.TryGetValue(name, out var entry) || entry.Stamp != stamp)
             {
                 var fresh = read(name);
-                // A file replaced while it was read, or changed so recently that a second change
-                // could keep its time stamp, is read again on the next request.
-                bool settled = folder.Stamp(name) == stamp && DateTime.UtcNow - stamp.Modified > TimeSpan.FromSeconds(2);
-                entry = (settled ? stamp : default, fresh);
+                entry = (folder.StableStamp(name, stamp), fresh);
                 cache[name] = entry;
             }
             rows.AddRange(entry.Rows);
@@ -511,6 +528,54 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             published.Delete(FileName(id));
         else
             published.Write(FileName(id), JsonSerializer.SerializeToUtf8Bytes(ClientRows(client).ToArray()));
+    }
+
+    // A saved report is authoritative even if the separate API copy cannot be written.
+    // Remember only IDs. A retry rereads the latest state under the same lock as reports and revocations.
+    private void TryPublish(string id)
+    {
+        try
+        {
+            Publish(id);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            if (pendingPublications.TryAdd(id, 0))
+                Log?.Invoke($"Could not publish API rows for {id} ({e.GetType().Name}). Will retry.", id);
+            return;
+        }
+        if (pendingPublications.TryRemove(id, out _))
+            Log?.Invoke($"API rows synchronized for {id}.", id);
+    }
+
+    public async Task RetryPublicationsAsync(CancellationToken stopping)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30), time);
+            while (await timer.WaitForNextTickAsync(stopping))
+                RetryPublications(stopping);
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+    }
+
+    internal void RetryPublications(CancellationToken stopping)
+    {
+        foreach (string id in pendingPublications.Keys)
+        {
+            stopping.ThrowIfCancellationRequested();
+            try
+            {
+                using var guard = files.Lock();
+                if (pendingPublications.ContainsKey(id))
+                    TryPublish(id);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log?.Invoke($"Could not lock the state to retry API publication ({e.GetType().Name}).", null);
+                return;
+            }
+        }
     }
 
     // Moves files from the layout of earlier versions into their own folders. The command line
@@ -547,7 +612,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
         foreach (var name in clients.ClientFiles())
         {
             current.Add(name);
-            Publish(ClientId(name));
+            TryPublish(ClientId(name));
         }
         foreach (var name in published.ClientFiles().Where(name => !current.Contains(name)).ToList())
             published.Delete(name);

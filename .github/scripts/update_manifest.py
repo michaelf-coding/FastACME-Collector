@@ -51,7 +51,7 @@ def required(product):
     return {("archive", "linux-x64"), ("archive", "win-x64")}
 
 
-def read_policy(path, version):
+def read_policy(path, product, version):
     with open(path, encoding="utf-8") as stream:
         policy = json.load(stream)
     expected = {"security": bool, "oneClick": bool, "rollbackSafe": bool, "minUpdateFrom": str, "requires": dict}
@@ -64,6 +64,14 @@ def read_policy(path, version):
         raise ManifestError(f"{path}: minUpdateFrom is not a version")
     if parts(policy["minUpdateFrom"]) >= parts(version):
         raise ManifestError(f"{path}: minUpdateFrom must be older than the release")
+    # The package updater restores the previous version if startup fails. It must
+    # be able to read any data the candidate wrote before the failure.
+    if product == "fastacme-collector":
+        if policy["oneClick"] and not policy["rollbackSafe"]:
+            raise ManifestError(f"{path}: Collector one-click updates require rollbackSafe.")
+        if (parts(policy["minUpdateFrom"]) < (1, 4, 0) < parts(version)
+                and (policy["oneClick"] or policy["rollbackSafe"])):
+            raise ManifestError(f"{path}: the first supported package upgrade starts at Collector 1.4.0.")
     for name, value in policy["requires"].items():
         if name not in REPOSITORIES or not isinstance(value, str) or not VERSION.fullmatch(value):
             raise ManifestError(f"{path}: requires has an unknown product or an invalid version")
@@ -107,7 +115,7 @@ def build(product, version, folder, policy, published):
         "version": version,
         "published": published.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "notes": f"https://github.com/michaelf-coding/{REPOSITORIES[product]}/releases/tag/v{version}",
-        **read_policy(policy, version),
+        **read_policy(policy, product, version),
         "files": files,
     }
 

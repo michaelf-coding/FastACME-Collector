@@ -16,6 +16,7 @@ internal static class UpdateCheckTests
         Arguments();
         await Checker(Path.Combine(directory, "checker"));
         await Site(Path.Combine(directory, "site"));
+        await PartialChecksAndEligibility(Path.Combine(directory, "eligibility"));
     }
 
     private static void Compare()
@@ -29,6 +30,10 @@ internal static class UpdateCheckTests
         foreach (var installed in new[] { "1.5.0", "1.6.0", "1.6.0-rc.1", "", null, "unknown", "1.4" })
             Check(For(installed) == null, $"no update for '{installed}'");
         Check(state.For(UpdateManifest.FastAcme, "2.8.0") == null, "no result for the other product");
+        Check(For("1.4.0")?.InstallBlocked?.Contains("not known") == true, "unknown release rules require another check");
+        var previous = DateTimeOffset.UnixEpoch;
+        var legacy = new UpdateState(true, previous.AddDays(1), new(previous, "1.5.0"));
+        Check(legacy.CheckFailed(UpdateManifest.Collector), "legacy check state identifies a stale result by time");
         var seen = new ProductState().With(Manifest(UpdateManifest.FastAcme, "2.9.1", true), DateTimeOffset.UnixEpoch)
             .With(Manifest(UpdateManifest.FastAcme, "2.8.0"), DateTimeOffset.UnixEpoch);
         Check(seen is { Latest: "2.9.1", LatestSecurity: "2.9.1" }, "an older manifest does not hide a known release");
@@ -111,6 +116,15 @@ internal static class UpdateCheckTests
         using (var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(500)))
             await checker.RunAsync(stop.Token);
         Check(requests.Count == before + 2 && store.Updates().Collector?.Latest == "1.5.0", "background check");
+
+        store.IssueKey("Pending");
+        Report(store, clock, "unknown");
+        Report(store, clock, "2.9.0-rc.1");
+        var snapshot = store.Hosts();
+        Report(store, clock, "2.8.1");
+        Check(store.OutdatedHosts(state, snapshot).Select(item => item.Host.FastAcmeVersion).Order(StringComparer.Ordinal)
+            .SequenceEqual(["2.8.0", "2.9.0-rc.1"]), "the snapshot excludes pending, current, unknown and later hosts");
+        Check(store.OutdatedHosts(state).Count == 3, "a fresh update check includes the later report");
     }
 
     private static async Task Site(string directory)
@@ -192,6 +206,100 @@ internal static class UpdateCheckTests
         Check(!page.Contains(" is available") && !page.Contains("class=\"update"), "nothing shown while off");
         Check((await Get("/settings?done=updates-off")).Contains("value=on>Turn on"), "can be turned on again");
         Check(await Post("on", token) is { Location: "/settings?done=updates-on" } && store.Updates().Enabled, "turned on");
+    }
+
+    private static async Task PartialChecksAndEligibility(string directory)
+    {
+        var clock = new TestClock();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0);
+        string password = store.Accounts.ResetFirst();
+        store.SetDashboardAuth("password");
+        string? offline = null;
+        var collector = Manifest(UpdateManifest.Collector, "1.4.0");
+        var checker = new UpdateChecker(store, clock, _ => { }, (product, _) => product == offline
+            ? Task.FromException<UpdateManifest>(new HttpRequestException("offline"))
+            : Task.FromResult(product == UpdateManifest.Collector ? collector : Manifest(product, "2.9.0")), "1.4.0");
+        var package = new PackageInstallation("deb", directory, Path.Combine(directory, "home"));
+        Directory.CreateDirectory(package.Home);
+        int starts = 0;
+        using var cert = store.LoadCertificate();
+        var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false);
+        await using var app = CollectorServer.Create(options, store, cert, null, null, clock, updates: checker,
+            install: new UpdateRequests(store, package, clock, () => ++starts > 0));
+        await app.StartAsync();
+        using var user = new DashboardBrowser(app, cert);
+        await user.SetUp("collector", password, clock);
+        string token = await user.Token("/settings");
+        async Task<string> Get(string path) => (await user.Get(path)).Body;
+        void CommandRefuses(string reason, IReadOnlyList<string> problems)
+        {
+            string? refusal = null;
+            try { UpdateCommand.CheckUpdate(store.Updates(), checker.Installed, problems); }
+            catch (CollectorException e) { refusal = e.Message; }
+            Check(refusal?.Contains(reason) == true, "command refuses before confirmation: " + reason);
+        }
+
+        offline = UpdateManifest.FastAcme;
+        var first = await checker.CheckAsync(CancellationToken.None);
+        Check((await Get("/settings")).Contains("No successful check yet") &&
+            store.DescribeUpdates(first.State, checker.Installed).Contains("no successful check yet"),
+            "a failed initial check has no earlier result");
+        offline = null;
+        await checker.CheckAsync(CancellationToken.None);
+        foreach (string failed in new[] { UpdateManifest.Collector, UpdateManifest.FastAcme })
+        {
+            var previous = clock.UtcNow;
+            clock.UtcNow += TimeSpan.FromMinutes(2);
+            offline = failed;
+            await checker.CheckAsync(CancellationToken.None);
+            bool collectorFailed = failed == UpdateManifest.Collector;
+            string page = await Get("/settings");
+            string Field(string label) => Regex.Match(page, $"<dt>{label}</dt><dd>(.*?)</dd>").Groups[1].Value;
+            string stale = Field(collectorFailed ? "Collector version" : "Latest FastACME");
+            string fresh = Field(collectorFailed ? "Latest FastACME" : "Collector version");
+            Check(Field("Last attempt").Contains(Dashboard.Iso(clock.UtcNow)) &&
+                stale.Contains("Stale") && stale.Contains(Dashboard.Iso(previous)) && !stale.Contains("Up to date") &&
+                !fresh.Contains("Stale") && fresh.Contains(Dashboard.Iso(clock.UtcNow)) && (collectorFailed || fresh.Contains("Up to date")),
+                "settings distinguish last success from failed attempt for " + failed);
+            string text = store.DescribeUpdates(store.Updates(), checker.Installed);
+            Check(text.Contains($"last attempt {clock.UtcNow:O}") && text.Contains($"last successful check {previous:O}") &&
+                text.Contains($"last successful check {clock.UtcNow:O}") && Regex.Count(text, "stale") == 1 &&
+                text.Contains("up to date") != collectorFailed, "command shows partial results for " + failed);
+        }
+
+        collector = Manifest(UpdateManifest.Collector, "1.5.0");
+        var partial = await checker.CheckAsync(CancellationToken.None);
+        Check(partial.Problems.Count == 1 && UpdateCommand.CheckUpdate(partial.State, checker.Installed, partial.Problems) != null &&
+            (await Get("/settings/update")).Contains("Install update</button>"), "a FastACME failure does not block a Collector update");
+        // A failed retry can share a timestamp with the preceding success.
+        offline = UpdateManifest.Collector;
+        var response = await user.Post("/settings/updates", new() { ["csrf"] = token, ["action"] = "check" });
+        Check(response.Body.Contains("Stale") && !response.Body.Contains(">Install</a>") &&
+            !(await Get("/settings/update")).Contains("Install update</button>"), "failed retry removes the cached install offer");
+        CommandRefuses("offline", ["Collector offline"]);
+
+        offline = null;
+        foreach (var (release, reason) in new[]
+        {
+            (Manifest(UpdateManifest.Collector, "1.5.0", oneClick: false), "needs manual steps"),
+            (Manifest(UpdateManifest.Collector, "1.5.0", rollbackSafe: false), "needs manual steps"),
+            (Manifest(UpdateManifest.Collector, "1.5.0", from: "1.4.5"), "Update to 1.4.5 first")
+        })
+        {
+            collector = release;
+            var check = await checker.CheckAsync(CancellationToken.None);
+            CommandRefuses(reason, check.Problems);
+            string notice = await Get("/");
+            string settings = await Get("/settings");
+            string install = await Get("/settings/update");
+            Check(notice.Contains("1.5.0 is available") && !notice.Contains(">Install</a>") &&
+                settings.Contains(reason) && !settings.Contains(">Install</a>") &&
+                install.Contains("Automatic update unavailable") && install.Contains(reason) &&
+                !install.Contains("Install update</button>"), "dashboard explains " + reason);
+        }
+        await user.Post("/settings/update", new() { ["csrf"] = token, ["version"] = "1.5.0" });
+        Check(starts == 0 && store.UpdateRequested() == null, "a previously offered release now requires a manual step");
     }
 
     internal static UpdateManifest Manifest(string product, string version, bool security = false,

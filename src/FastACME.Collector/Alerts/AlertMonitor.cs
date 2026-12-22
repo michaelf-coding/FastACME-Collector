@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 using FastACME.Updates;
 
 namespace FastACME.Collector.Alerts;
@@ -17,17 +18,25 @@ internal sealed record MonitorState(bool Baselined, Dictionary<string, HostState
 }
 
 internal sealed record HostState(string? Label, bool Paired, DateTimeOffset? ReceivedAt, bool Stale,
-    bool PendingAlerted, Dictionary<string, GroupState> Groups, Dictionary<string, string?> Commands);
+    bool PendingAlerted, Dictionary<string, string?> Commands, CertificateState[]? Certificates = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, GroupState>? Groups = null);
 
-// The certificates of one renewal on one host, or one row when the host reports no renewal ID.
+// Read the legacy renewal-level minimum once when upgrading an existing runtime.
 internal sealed record GroupState(string[] Websites, DateTimeOffset ExpiresAt, int[] DueSent, bool ExpiredSent,
     DateTimeOffset? FailureAt);
+
+internal sealed record CertificateState(string Website, string? RenewalId, string? CertificateType,
+    string? ChallengeType, DateTimeOffset ExpiresAt, int[] DueSent, bool ExpiredSent, DateTimeOffset? FailureAt)
+{
+    // A legacy minimum cannot establish a previous expiry for any particular order.
+    internal bool SharedExpiry { get; init; }
+}
 
 internal sealed record CollectorCertificateView(string Thumbprint, DateTimeOffset ExpiresAt);
 
 // Derives alerts by comparing the current client views with the state of the previous evaluation.
 // The first evaluation records a baseline and reports only current problems: due and expired
-// certificates, failed scheduled renewals and quiet hosts.
+// certificates, failed renewal attempts and quiet hosts.
 internal static class AlertMonitor
 {
     public static readonly int[] CollectorThresholds = [30, 7];
@@ -85,73 +94,7 @@ internal static class AlertMonitor
                     now));
             }
 
-            var groups = new Dictionary<string, GroupState>();
-            foreach (var group in view.Certificates.GroupBy(GroupKey))
-            {
-                var websites = group.Select(c => c.Website).Distinct().Order(StringComparer.Ordinal).ToArray();
-                var expires = group.Min(c => c.ExpiresAt).ToUniversalTime();
-                var last = group.Select(c => c.LastRenewal).Where(r => r != null).MaxBy(r => r!.At);
-                GroupState? old = null;
-                before?.Groups.TryGetValue(group.Key, out old);
-                var state = old == null ? new GroupState(websites, expires, [], false, null)
-                    : old with { Websites = websites };
-                string names = Names(websites);
-
-                if (old != null && expires > old.ExpiresAt.AddDays(1))
-                {
-                    events.Add(new("certificate-renewed", view.Id, $"{names} renewed on {host}",
-                        $"A certificate was renewed on {host}",
-                        $"The certificate for {names} on {host} now expires {Date(expires)}, previously " +
-                        $"{Date(old.ExpiresAt)}.", now));
-                    state = state with { ExpiresAt = expires, DueSent = [], ExpiredSent = false };
-                }
-                state = state with { ExpiresAt = expires };
-
-                if (last is { Status: "failed" } && (state.FailureAt == null || last.At > state.FailureAt))
-                {
-                    state = state with { FailureAt = last.At };
-                    events.Add(new("renewal-failed", view.Id, $"Scheduled renewal failed for {names} on {host}",
-                        $"A scheduled renewal failed on {host}",
-                        $"The renewal attempt at {Time(last.At)} failed" +
-                        (last.Failures > 1 ? $", {last.Failures} attempts in a row" : "") +
-                        $". The current certificate expires {Date(expires)} ({Remaining(expires - now)}). " +
-                        "Check the FastACME log on the host for the cause.", now));
-                }
-
-                if (expires <= now)
-                {
-                    if (!state.ExpiredSent)
-                    {
-                        events.Add(new("certificate-expired", view.Id, $"{names} expired on {host}",
-                            $"A certificate expired on {host}",
-                            $"The certificate for {names} on {host} expired {Date(expires)}. " +
-                            $"Last report from the host: {Time(view.ReceivedAt!.Value)}.", now));
-                        state = state with { ExpiredSent = true, DueSent = thresholds };
-                    }
-                }
-                else
-                {
-                    var crossed = thresholds.Where(t => expires - now <= TimeSpan.FromDays(t)).ToArray();
-                    var fresh = crossed.Except(state.DueSent).ToArray();
-                    if (fresh.Length > 0)
-                    {
-                        events.Add(new("certificate-due", view.Id, $"{names} expires in {Remaining(expires - now)}",
-                            $"A certificate on {host} expires in {Remaining(expires - now)}",
-                            $"The certificate for {names} on {host} expires {Date(expires)}. FastACME normally " +
-                            "renews certificates well before this point, so check scheduled renewals on the host. " +
-                            $"Last report from the host: {Time(view.ReceivedAt!.Value)}.", now));
-                        state = state with { DueSent = [.. state.DueSent.Union(crossed).OrderDescending()] };
-                    }
-                }
-                groups[group.Key] = state;
-            }
-
-            if (before != null && reported)
-                foreach (var (key, removed) in before.Groups.Where(g => !groups.ContainsKey(g.Key)))
-                    events.Add(new("certificate-removed", view.Id, $"{Names(removed.Websites)} removed from {host}",
-                        $"A certificate was removed from {host}",
-                        $"The latest report from {host} no longer lists {Names(removed.Websites)}, which expired " +
-                        $"{Date(removed.ExpiresAt)}.", now));
+            var certificates = Inventory(view, before, reported, host, now, thresholds, events);
 
             var commands = new Dictionary<string, string?>();
             foreach (var command in view.Commands)
@@ -171,9 +114,18 @@ internal static class AlertMonitor
                 if (baseline || command.Status == previousStatus || command.Status is null or "cancelled")
                     continue;
                 if (command.Status == "applied")
-                    events.Add(new("command-applied", view.Id, $"{action} succeeded on {host}",
-                        $"{action} succeeded on {host}",
-                        $"Command {sequence}{subject} was applied by {host}.", now));
+                {
+                    string summary = (command.Action, command.Reason) switch
+                    {
+                        ("renew", "not-due") => $"Renewal not due on {host}",
+                        ("renew", _) => $"Renewal command applied on {host}",
+                        _ => $"{action} succeeded on {host}"
+                    };
+                    string detail = command is { Action: "renew", Reason: "not-due" }
+                        ? $"{host} completed the check for command {sequence}{subject}. Renewal was not due."
+                        : $"Command {sequence}{subject} was applied by {host}.";
+                    events.Add(new("command-applied", view.Id, summary, summary, detail, now));
+                }
                 else
                     events.Add(new("command-failed", view.Id, $"{action} {command.Status} on {host}",
                         $"{action} {command.Status} on {host}",
@@ -182,7 +134,7 @@ internal static class AlertMonitor
                         (command.Message != null ? $": {Protocol.Printable(command.Message)}" : "") + ".", now));
             }
 
-            hosts[view.Id] = new(view.Label, true, view.ReceivedAt, stale, false, groups, commands);
+            hosts[view.Id] = new(view.Label, true, view.ReceivedAt, stale, false, commands, certificates);
         }
 
         if (!baseline)
@@ -222,7 +174,7 @@ internal static class AlertMonitor
             string host = HostName(id, refused.Label);
             events.Add(new("reports-refused", id, $"Reports from {host} are being refused",
                 $"Reports from {host} are being refused",
-                $"The collector refused {count} requests from {host} within an hour. Run status on the collector " +
+                $"The collector refused at least {count} requests from {host} within an hour. Run status on the collector " +
                 "and wacs --collector status on the host, and check both clocks.", now));
         }
 
@@ -259,8 +211,175 @@ internal static class AlertMonitor
         return (events, new(true, hosts, collectorThumbprint, collectorSent, latest, refusalAlerts, latestFastAcme));
     }
 
-    internal static string GroupKey(CertificateRow row) =>
-        row.RenewalId != null ? "r:" + row.RenewalId : $"w:{row.Website}|{row.CertificateType}|{row.ChallengeType}";
+    private static CertificateState[] Inventory(ClientView view, HostState? before, bool reported, string host,
+        DateTimeOffset now, int[] thresholds, List<AlertEvent> events)
+    {
+        var current = view.Certificates.Select(row => new CertificateState(row.Website, row.RenewalId,
+            row.CertificateType, row.ChallengeType, row.ExpiresAt.ToUniversalTime(), [], false, null)).ToArray();
+        var previous = before?.Certificates ?? LegacyInventory(before?.Groups).ToArray();
+        var matches = Match(previous, current, out var missing);
+
+        // A failed attempt belongs to the renewal, even if its set of orders changes. The report
+        // does not identify the attempt as scheduled, manual or requested by a particular command.
+        var failures = previous.ToLookup(RenewalKey, c => c.FailureAt);
+        foreach (var renewal in Enumerable.Range(0, current.Length).GroupBy(i => RenewalKey(current[i])))
+        {
+            var failureAt = renewal.Select(i => matches[i]?.FailureAt).Concat(failures[renewal.Key]).Max();
+            var last = renewal.Select(i => view.Certificates[i].LastRenewal).OfType<LastRenewal>().MaxBy(r => r.At);
+            if (last is { Status: "failed" } && (failureAt == null || last.At > failureAt))
+            {
+                failureAt = last.At;
+                string names = Names(renewal.Select(i => current[i].Website));
+                var expires = current[renewal.First()].ExpiresAt;
+                string expiry = renewal.All(i => current[i].ExpiresAt == expires)
+                    ? $" The reported expiry is {Date(expires)} ({Remaining(expires - now)})." : "";
+                events.Add(new("renewal-failed", view.Id, $"Latest renewal attempt failed for {names} on {host}",
+                    $"Latest renewal attempt failed on {host}",
+                    $"The latest recorded renewal attempt at {Time(last.At)} failed" +
+                    (last.Failures > 1 ? $", {last.Failures} attempts in a row" : "") + "." + expiry +
+                    " Check the FastACME log on the host for the cause.", now));
+            }
+            foreach (int i in renewal)
+                current[i] = current[i] with { FailureAt = failureAt };
+        }
+
+        var changes = new List<(string Type, CertificateState Row, DateTimeOffset? From)>();
+        for (int i = 0; i < current.Length; i++)
+        {
+            var row = current[i];
+            var old = matches[i];
+            if (old != null && !old.SharedExpiry && row.ExpiresAt - old.ExpiresAt > TimeSpan.FromDays(1))
+                changes.Add(("certificate-renewed", row, old.ExpiresAt));
+            else if (old != null && (!old.SharedExpiry || row.ExpiresAt == old.ExpiresAt))
+                row = row with { DueSent = old.DueSent, ExpiredSent = old.ExpiredSent };
+
+            if (row.ExpiresAt <= now)
+            {
+                if (!row.ExpiredSent)
+                {
+                    changes.Add(("certificate-expired", row, null));
+                    row = row with { ExpiredSent = true, DueSent = thresholds };
+                }
+            }
+            else
+            {
+                var crossed = thresholds.Where(t => row.ExpiresAt - now <= TimeSpan.FromDays(t)).ToArray();
+                if (crossed.Except(row.DueSent).Any())
+                {
+                    changes.Add(("certificate-due", row, null));
+                    row = row with { DueSent = [.. row.DueSent.Union(crossed).OrderDescending()] };
+                }
+            }
+            current[i] = row;
+        }
+        if (reported)
+            foreach (var removed in missing)
+                changes.Add(("certificate-removed", removed, null));
+
+        // Names may share a message only after determining the outcome of each row.
+        foreach (var group in changes.GroupBy(c => (c.Type, Renewal: RenewalKey(c.Row), c.Row.ExpiresAt, c.From)))
+        {
+            string names = Names(group.Select(c => c.Row.Website));
+            var expires = group.Key.ExpiresAt;
+            string type = group.Key.Type;
+            switch (type)
+            {
+                case "certificate-renewed":
+                    events.Add(new(type, view.Id, $"{names} renewed on {host}",
+                        $"A certificate was renewed on {host}",
+                        $"The certificate for {names} on {host} now expires {Date(expires)}, previously " +
+                        $"{Date(group.Key.From!.Value)}.", now));
+                    break;
+                case "certificate-expired":
+                    events.Add(new(type, view.Id, $"{names} expired on {host}",
+                        $"A certificate expired on {host}",
+                        $"The certificate for {names} on {host} expired {Date(expires)}. " +
+                        $"Last report from the host: {Time(view.ReceivedAt!.Value)}.", now));
+                    break;
+                case "certificate-due":
+                    events.Add(new(type, view.Id, $"{names} expires in {Remaining(expires - now)}",
+                        $"A certificate on {host} expires in {Remaining(expires - now)}",
+                        $"The certificate for {names} on {host} expires {Date(expires)}. FastACME normally " +
+                        "renews certificates well before this point, so check scheduled renewals on the host. " +
+                        $"Last report from the host: {Time(view.ReceivedAt!.Value)}.", now));
+                    break;
+                case "certificate-removed":
+                    events.Add(new(type, view.Id, $"{names} removed from {host}",
+                        $"A certificate was removed from {host}",
+                        $"The latest report from {host} no longer lists the certificate for {names}." +
+                        (group.First().Row.SharedExpiry ? "" : $" Its reported expiry was {Date(expires)}."), now));
+                    break;
+            }
+        }
+        return current;
+    }
+
+    private static (string? Id, string? Website, string? CertificateType, string? ChallengeType)
+        RenewalKey(CertificateState row) => row.RenewalId != null
+            ? (row.RenewalId, null, null, null)
+            : (null, row.Website, row.CertificateType, row.ChallengeType);
+
+    private static CertificateState?[] Match(CertificateState[] previous, CertificateState[] current,
+        out HashSet<CertificateState> missing)
+    {
+        var remaining = new HashSet<CertificateState>(previous, ReferenceEqualityComparer.Instance);
+        var matches = new CertificateState?[current.Length];
+        // First reserve unchanged rows, including repeated names with different expiries. With no
+        // order ID in the protocol, only pair changed rows where there is one candidate either way.
+        Pair(c => (c.RenewalId, c.Website, c.CertificateType, c.ChallengeType, c.ExpiresAt), identical: true);
+        Pair(c => (c.RenewalId, c.Website, c.CertificateType, c.ChallengeType));
+        // A managed renewal can change its challenge or key type.
+        Pair(c => (c.RenewalId, c.Website, c.ExpiresAt), (old, _) => old.RenewalId != null && !old.SharedExpiry);
+        Pair(c => (c.RenewalId, c.Website), (old, _) => old.RenewalId != null);
+
+        // A reporter can switch between managed reports and reports without renewal IDs.
+        Pair(c => (c.Website, c.CertificateType, c.ChallengeType, c.ExpiresAt), ChangedFormat);
+        Pair(c => (c.Website, c.CertificateType, c.ChallengeType), ChangedFormat);
+        if (remaining.Any(c => c.CertificateType == null))
+            Pair(c => c.Website, (old, row) => old.CertificateType == null && ChangedFormat(old, row));
+        missing = remaining;
+        return matches;
+
+        static bool ChangedFormat(CertificateState old, CertificateState row) =>
+            (old.RenewalId == null) != (row.RenewalId == null);
+
+        void Pair<TKey>(Func<CertificateState, TKey> key, Func<CertificateState, CertificateState, bool>? accept = null,
+            bool identical = false)
+        {
+            if (remaining.Count == 0)
+                return;
+            var candidates = remaining.ToLookup(key);
+            foreach (var group in Enumerable.Range(0, current.Length).Where(i => matches[i] == null)
+                .GroupBy(i => key(current[i])))
+            {
+                var old = candidates[group.Key];
+                if (!identical && (group.Count() != 1 || old.Count() != 1))
+                    continue;
+                foreach (var (i, prior) in group.Zip(old))
+                    if (accept == null || accept(prior, current[i]))
+                    {
+                        matches[i] = prior;
+                        remaining.Remove(prior);
+                    }
+            }
+        }
+    }
+
+    private static IEnumerable<CertificateState> LegacyInventory(Dictionary<string, GroupState>? groups)
+    {
+        if (groups == null)
+            yield break;
+        foreach (var (key, group) in groups)
+        {
+            string? id = key.StartsWith("r:", StringComparison.Ordinal) ? key[2..] : null;
+            // Only the old ID-less key contains the certificate and challenge types.
+            var fields = id == null ? key.Split('|', 3) : [];
+            foreach (var name in group.Websites)
+                yield return new(name, id, fields.ElementAtOrDefault(1), fields.ElementAtOrDefault(2),
+                    group.ExpiresAt, group.DueSent, group.ExpiredSent, group.FailureAt)
+                { SharedExpiry = group.Websites.Length > 1 };
+        }
+    }
 
     internal static string HostName(string id, string? label) =>
         label == null ? id : $"{Protocol.Printable(label)} ({id})";
@@ -276,12 +395,16 @@ internal static class AlertMonitor
         _ => "Command"
     };
 
-    private static string Names(string[] websites) => websites.Length switch
+    private static string Names(IEnumerable<string> names)
     {
-        1 => websites[0],
-        2 => $"{websites[0]} and {websites[1]}",
-        _ => $"{websites[0]} and {websites.Length - 1} more names"
-    };
+        var websites = names.Distinct().Order(StringComparer.Ordinal).ToArray();
+        return websites.Length switch
+        {
+            1 => websites[0],
+            2 => $"{websites[0]} and {websites[1]}",
+            _ => $"{websites[0]} and {websites.Length - 1} more names"
+        };
+    }
 
     private static string Count(int count, string noun) => count == 1 ? $"1 {noun}" : $"{count} {noun}s";
 

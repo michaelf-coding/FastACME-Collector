@@ -44,6 +44,8 @@ internal static class ServiceTests
             Options.Parse(["setup", "--check", "--data", directory]).Check, "installers and tray use the setup command");
         Check(Resource("tray-service.cs").Contains($"Name = \"{FolderTrust.ServiceName}\""), "tray service name");
         Check(Resource("tray-actions.cs").Contains(Options.DataVariable), "tray data directory variable");
+        Check(Resource("tray-menu.cs").Contains("case Command.Update: Actions.RunCommand(service, \"update\")"),
+            "the tray uses the interactive update command without --yes");
         Check(Resource("debian-command").Contains(Options.DataVariable) &&
             Resource("debian-postinst").Contains("unit=fastacme-collector.service"), "Debian package names");
     }
