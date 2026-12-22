@@ -1,6 +1,6 @@
 # Dashboard actions
 
-By default the dashboard only displays certificates. With dashboard actions on, [administrators](sign-in.md#users-and-roles) can also pair, label and revoke hosts and queue or cancel renewal and update requests from the browser. [Email alerts](alerts.md#set-up-alerts-in-the-dashboard) and [users](sign-in.md#users-and-roles) are managed in Settings and do not need this option. Everything else stays on the command line.
+Dashboard actions let [administrators](sign-in.md#users-and-roles) pair, label and revoke hosts and queue or cancel renewals, FastACME updates and rollbacks on hosts. In password mode, administrators can manage [email alerts](alerts.md#set-up-alerts-in-the-dashboard), [users](sign-in.md#users-and-roles) and [Collector updates](deployment.md#install-an-update) in Settings even with dashboard actions off.
 
 Dashboard actions are available from Collector 1.4.0.
 
@@ -8,18 +8,18 @@ Dashboard actions are available from Collector 1.4.0.
 
 Actions require [password mode](certificates.md#dashboard-access-mode), so that every request belongs to a sign-in. Run these commands under the collector account with the same `--data` directory as `serve`. With the [Debian package](deployment.md#debian-package), use `sudo fastacme-collector` as the command. With the [Windows installer](deployment.md#windows-installer), use the collector command prompt from the tray icon. Neither needs `--data`.
 
-[Setting up the first administrator](sign-in.md#set-up-the-first-administrator) with `setup` or the Windows installer turns actions on. If the dashboard already has an administrator, run these commands.
+[Setting up the first administrator](sign-in.md#set-up-the-first-administrator) with `setup` or the Windows installer's browser option turns actions on. To keep local mode or enable sign-in without host controls, choose a different [initial setup path](certificates.md#dashboard-access-mode). If the dashboard already has an administrator, `setup` preserves the actions setting. To enable actions explicitly, run these commands.
 
 ```sh
 ./FastACME.Collector dashboard-auth password
 ./FastACME.Collector dashboard-actions on
 ```
 
-`status` shows `Dashboard actions: on`. A running `serve` applies the change within a second and needs no restart. `dashboard-actions off` returns the dashboard to read-only.
+`status` shows `Dashboard actions: on`. A running `serve` applies the change within a second and needs no restart. `dashboard-actions off` disables host controls.
 
 - `dashboard-auth local` is refused while actions are on. Turn actions off first.
 - `serve --remote-dashboard` forces password mode for one process but does not turn actions on. The stored mode must be `password`.
-- If the settings cannot be read, the dashboard requires a sign-in and stays read-only. Collector 1.3.0 and earlier treat a settings file with actions on the same way.
+- If the settings cannot be read, the dashboard requires a sign-in and disables host controls. Collector 1.3.0 and earlier treat a settings file with actions on the same way.
 
 ## What administrators can do
 

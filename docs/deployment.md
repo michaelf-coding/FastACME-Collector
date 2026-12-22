@@ -340,9 +340,11 @@ Environment=HTTPS_PROXY=http://proxy.example.net:3128
 
 Allow inbound UDP only from intended reporter networks. Keep TCP 9443 and the optional [API](api.md) port behind a firewall. Prefer a local tunnel to the dashboard.
 
-Anyone with loopback access can view the default dashboard. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, run `setup`, which turns on password mode and prints a link that creates the first administrator, `collector`. In password mode everyone [signs in](sign-in.md) with an account and a second step, including on loopback. `serve --remote-dashboard` forces password mode for one process without changing the stored mode. See [dashboard access mode](certificates.md#dashboard-access-mode).
+Anyone with loopback access can view the default dashboard. To keep local mode on a new collector, skip `setup`. A local reverse proxy may make remote users appear local. On shared hosts or behind a proxy, use password mode. Everyone then [signs in](sign-in.md) with an account and a second step, including on loopback. `serve --remote-dashboard` forces password mode for one process without changing the stored mode.
 
-The dashboard is read-only unless you turn on [dashboard actions](dashboard-actions.md), which need password mode. The systemd unit and the Windows service cannot read the management key, so renewals and updates of hosts from the browser also need [access to it](dashboard-actions.md#let-the-service-read-the-management-key).
+For the first administrator, `setup` enables password mode and [dashboard actions](dashboard-actions.md) and prints a link to create the account. To start with sign-in alone, use `dashboard-key` and then `dashboard-auth password` on a new collector. With an existing administrator, `setup` preserves the actions setting. To return to local mode, run `dashboard-actions off` before `dashboard-auth local`. See [dashboard access mode](certificates.md#dashboard-access-mode).
+
+Administrators can manage users, email alerts and [Collector updates](#install-an-update) in password mode. Dashboard actions additionally allow pairing, labeling and revoking hosts and queuing or canceling renewals, FastACME updates and rollbacks on hosts. To queue these requests, the systemd unit or Windows service also needs [access to the management key](dashboard-actions.md#let-the-service-read-the-management-key).
 
 Both HTTPS listeners accept HTTP/1.1 only and at most 8 concurrent connections from one client address. Idle connections close after 30 seconds, and request headers must arrive within 10 seconds and stay under 8 KiB. The dashboard sends `Strict-Transport-Security`.
 

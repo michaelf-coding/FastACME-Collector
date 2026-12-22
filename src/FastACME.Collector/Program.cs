@@ -21,12 +21,12 @@ internal static class Program
           import-cert --pfx FILE [--stage] [--data PATH]
                                                    Install a CA-issued TLS certificate after validation.
                                                    Without --key, the key from new-csr is used.
-          setup [--check] [--data PATH]            Turn on the dashboard sign-in and print a link that creates the
-                                                   first administrator. The link works once within 15 minutes.
+          setup [--check] [--data PATH]            Enable sign-in. First setup also enables host controls and
+                                                   prints a single-use administrator link valid for 15 minutes.
                                                    With --check, exit with code 3 if there is no administrator.
           dashboard-auth local|password [--data PATH]
                                                    Select the dashboard access mode
-          dashboard-actions on|off [--data PATH]   Allow or stop changes from the dashboard (password mode only)
+          dashboard-actions on|off [--data PATH]   Enable or disable host controls in the dashboard
           dashboard-origin URL|--clear [--data PATH]
                                                    Set the dashboard address that passkeys belong to,
                                                    such as https://collector.example.net:9443
@@ -85,13 +85,21 @@ internal static class Program
         https://127.0.0.1:9443 accepts only local requests in local mode.
         Password mode, set with dashboard-auth password or forced by
         --remote-dashboard, requires a sign-in for every request, including
-        local requests. The setup command turns it on. The first sign-in uses the
-        link from setup or the setup password from dashboard-key or dashboard-user,
-        which is valid for 7 days, and asks for a new password and a second step. Running processes load a renewed
-        or imported certificate within a second. The dashboard is read-only
-        unless dashboard-actions on allows administrators to pair, label and
-        revoke hosts and to queue or cancel requests. With --trusted-proxy, the
-        client address comes from the X-Forwarded-For header of that proxy.
+        local requests. For local mode on a new collector, skip setup. To start
+        with sign-in alone, run dashboard-key then dashboard-auth password.
+        The first sign-in uses the link from setup or a setup password valid
+        for 7 days and asks for a new password and a second step. With an
+        existing administrator, setup enables password mode and preserves
+        the host controls setting.
+
+        In password mode, administrators always have access to settings for
+        users, email alerts and Collector updates.
+        Dashboard actions also allow pairing, labeling and revoking hosts and
+        queuing or canceling renewals, FastACME updates and rollbacks on hosts.
+        Run dashboard-actions off before switching to dashboard-auth local.
+        Running processes load a renewed or imported certificate within a second.
+        With --trusted-proxy, the client address comes from the X-Forwarded-For
+        header of that proxy.
         Once a day serve downloads the signed release information of FastACME and
         FastACME Collector from github.com. It installs nothing. The update command
         and the dashboard install a new Collector release on request when the
@@ -224,9 +232,10 @@ internal static class Program
                 case "dashboard-actions":
                     store.SetDashboardActions(options.Arguments[0] == "on");
                     Console.WriteLine(options.Arguments[0] == "on"
-                        ? "Dashboard actions on. Administrators can pair, label and revoke hosts and queue or " +
-                          "cancel renewals. Queuing a renewal also needs the management passphrase."
-                        : "Dashboard actions off. The dashboard is read-only.");
+                        ? "Dashboard actions on. Administrators can pair, label and revoke hosts and queue or cancel " +
+                          "renewals, FastACME updates and rollbacks on hosts. Queuing requires the management passphrase."
+                        : "Dashboard actions off. Host controls are disabled. In password mode, administrators can " +
+                          "still manage users, email alerts and Collector updates.");
                     break;
                 case "update-check":
                     return await CheckUpdates(options, store);
@@ -380,10 +389,13 @@ internal static class Program
         Console.Error.WriteLine(user == null
             ? "An administrator already exists. Sign in at this address."
             : $"Open this link within 15 minutes to create the administrator {user}. It works once.");
-        if (!OperatingSystem.IsWindows() && new Uri(address) is { IsLoopback: true, Port: var port })
-            Console.Error.WriteLine($"From another computer, forward the port first: ssh -L {port}:127.0.0.1:{port} USER@THIS-HOST");
+        if (!OperatingSystem.IsWindows() && SetupTunnel(new Uri(address)) is { } tunnel)
+            Console.Error.WriteLine($"From another computer, forward the port first: {tunnel}");
         return 0;
     }
+
+    internal static string? SetupTunnel(Uri address) => address.IsLoopback
+        ? $"ssh -L {address.Port}:{address.Host}:{address.Port} USER@THIS-HOST" : null;
 
     // Writes the message for an expected failure. Returns false for an exception that is not handled here.
     private static bool Reported(Exception e)
