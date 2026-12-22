@@ -23,7 +23,7 @@ Run these commands under the collector account with the same `--data` directory 
 - **Linux without a browser.** Forward the port from your computer with `ssh -L 9443:127.0.0.1:9443 USER@HOST`, then open the link there.
 - **Existing administrator.** `setup` only turns on password mode and prints the dashboard address. It changes no account. `setup --check` changes nothing and ends with exit code 3 if no administrator has completed the first sign-in.
 
-`setup` is not part of Collector 1.4.0. There, run `dashboard-key`, `dashboard-auth password` and `dashboard-actions on`, and sign in as `collector` with the setup password that `dashboard-key` prints. The setup password is valid for one sign-in within 7 days and also works in later versions.
+`setup` is available from Collector 1.5.0. In 1.4.0, run `dashboard-key`, `dashboard-auth password` and `dashboard-actions on`, and sign in as `collector` with the setup password that `dashboard-key` prints. The setup password is valid for one sign-in within 7 days and also works in later versions.
 
 Until an access mode is chosen, a notice above the certificates explains how to set up the sign-in. To keep the dashboard without a sign-in and hide the notice, run `dashboard-auth local`.
 

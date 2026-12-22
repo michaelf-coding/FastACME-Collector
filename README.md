@@ -27,14 +27,14 @@ FastACME Collector is a self-hosted HTTPS dashboard for [FastACME](https://githu
 
 If you already run Collector, [back up and migrate your data](#upgrade-an-existing-collector) before starting the new version.
 
-These examples target Collector 1.4.0 from the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases).
+These examples target Collector 1.5.0 from the [releases page](https://github.com/michaelf-coding/FastACME-Collector/releases).
 
 ### Install with a package
 
 Each release includes a Windows installer and a Debian package. Download one of them and `SHA256SUMS.txt` from the same release and [verify both files](docs/deployment.md#verify-a-release) first.
 
-- **Windows.** Run `FastACME-Collector.v1.4.0.win-x64-setup.exe`. Setup creates the collector keys, registers the **FastACME Collector** service and starts it. Use the tray icon to open the dashboard, create a pairing key or show the status with the certificate fingerprint. See the [Windows installer](docs/deployment.md#windows-installer) guide.
-- **Debian and Ubuntu.** Run `sudo apt install ./fastacme-collector_1.4.0_amd64.deb`. The package creates the service account and the collector keys, then enables and starts `fastacme-collector.service`. Run commands with `sudo fastacme-collector`, for example `sudo fastacme-collector status` and `sudo fastacme-collector key`. See the [Debian package](docs/deployment.md#debian-package) guide.
+- **Windows.** Run `FastACME-Collector.v1.5.0.win-x64-setup.exe`. Setup creates the collector keys, registers the **FastACME Collector** service and starts it. On its last page, setup offers to create the administrator account in the browser. Use the tray icon to open the dashboard, create a pairing key or show the status with the certificate fingerprint. See the [Windows installer](docs/deployment.md#windows-installer) guide.
+- **Debian and Ubuntu.** Run `sudo apt install ./fastacme-collector_1.5.0_amd64.deb`. The package creates the service account and the collector keys, then enables and starts `fastacme-collector.service`. Run commands with `sudo fastacme-collector`, for example `sudo fastacme-collector setup` to create the administrator account, `sudo fastacme-collector status` and `sudo fastacme-collector key`. See the [Debian package](docs/deployment.md#debian-package) guide.
 
 The service starts with the system. Continue with [pairing a reporter](#pair-a-reporter). In the commands of this guide, replace `./FastACME.Collector` with `sudo fastacme-collector` for the package, or with `FastACME.Collector.exe` in the command prompt from the Windows tray icon.
 
@@ -76,15 +76,17 @@ To name a host on the dashboard, create its key with `key --label "Web server"` 
 
 ## Upgrade an existing collector
 
-**Upgrade Collector to 1.4.0 first, then the reporting hosts to FastACME 2.9.0.** Keep existing pairings. Follow the [platform instructions](docs/deployment.md#upgrade-to-the-separated-folder-layout) before using the new binary. An existing installation from an archive can stay one, or [move to the package](docs/deployment.md#move-a-manual-installation-to-the-package) or the [Windows installer](docs/deployment.md#move-a-manual-installation-to-the-service), which can install later releases with one click.
+**Upgrade Collector to 1.5.0 first, then the reporting hosts to FastACME 2.9.0.** Keep existing pairings. Follow the [platform instructions](docs/deployment.md#upgrade-to-the-separated-folder-layout) before using the new binary. An existing installation from an archive can stay one, or [move to the package](docs/deployment.md#move-a-manual-installation-to-the-package) or the [Windows installer](docs/deployment.md#move-a-manual-installation-to-the-service), which can install later releases with one click.
+
+A collector 1.4.0 from the Windows installer or the Debian package can [install the update itself](docs/deployment.md#install-an-update). It needs no manual steps. For other installations and older versions, follow these steps.
 
 1. Review `command list` if you use management and pause the reporters. Stop `api` if used, then `serve`. Back up the complete Collector data directory and each host's reporter state with permissions intact. Keep the matching binaries and service settings.
 2. Install the verified Collector release. On Linux, update both installed units and preserve local overrides. Run `./FastACME.Collector status` as the collector account with the existing data directory. Collector 1.2.0 already uses the four folders. On older installations `status` moves files.
 3. Verify client IDs and the dashboard certificate fingerprint. Start `serve` to rebuild the published rows, then `api` if used. [Update each paired host](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md#upgrade-a-paired-host) without repeating `setup`. Confirm the next report under the same ID.
 
-**In password mode**, the dashboard password becomes the setup password of the user `collector`. See [coming from Collector 1.3.0](docs/sign-in.md#coming-from-collector-130).
+**In password mode**, when you upgrade from 1.3.0 or earlier, the dashboard password becomes the setup password of the user `collector`. See [coming from Collector 1.3.0](docs/sign-in.md#coming-from-collector-130).
 
-**Plan for rollback.** Restore the matching pre-upgrade backup with the older binaries and settings. Collector 1.3.0 does not know dashboard users, and Collector 1.2.0 rejects client records rewritten by later versions. If you keep Collector after it has accepted a timed report or poll, returning that host to FastACME 2.7.1 or earlier requires [a fresh pairing](docs/deployment.md#roll-back-a-reporting-host).
+**Plan for rollback.** Restore the matching pre-upgrade backup with the older binaries and settings. Collector 1.4.0 can also read the data of 1.5.0. Collector 1.3.0 does not know dashboard users, and Collector 1.2.0 rejects client records rewritten by later versions. If you keep Collector after it has accepted a timed report or poll, returning that host to FastACME 2.7.1 or earlier requires [a fresh pairing](docs/deployment.md#roll-back-a-reporting-host).
 
 ## Read the dashboard
 
@@ -181,7 +183,7 @@ By default, anyone with loopback access can view the dashboard without a passwor
 ./FastACME.Collector setup
 ```
 
-`setup` is not part of Collector 1.4.0. There, use `dashboard-key` and `dashboard-auth password` as described in [set up the first administrator](docs/sign-in.md#set-up-the-first-administrator).
+`setup` is available from Collector 1.5.0. In 1.4.0, use `dashboard-key` and `dashboard-auth password` as described in [set up the first administrator](docs/sign-in.md#set-up-the-first-administrator).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sign-in-dark.png">
@@ -228,7 +230,7 @@ Run `./FastACME.Collector --help` for the full command reference or `./FastACME.
 
 | Document | Contents |
 | --- | --- |
-| [Release notes](docs/release-notes/1.4.0.md) | Changes in Collector 1.4.0 and upgrade instructions |
+| [Release notes](docs/release-notes/1.5.0.md) | Changes in Collector 1.5.0 and upgrade instructions |
 | [Deployment](docs/deployment.md) | Windows installer, Debian package, manual installation, large reports, logs, update check, folder migration, key rotation, backups and recovery |
 | [Sign in to the dashboard](docs/sign-in.md) | Users, passkeys, authenticator apps, recovery, fail2ban and reverse proxies |
 | [Access mode and TLS certificate](docs/certificates.md) | Access mode, certificate renewal, staging and import |
