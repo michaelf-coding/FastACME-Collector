@@ -47,7 +47,8 @@ function Invoke-Setup([string] $program, [string] $log) {
 }
 
 function Assert-InstalledVersion([string] $setup) {
-    $expected = (Get-Item -LiteralPath $setup).VersionInfo.ProductVersion
+    # Inno Setup pads the version resource with spaces.
+    $expected = ([string](Get-Item -LiteralPath $setup).VersionInfo.ProductVersion).TrimEnd(' ')
     $actual = & $collector --version
     if ($LASTEXITCODE -ne 0 -or -not $expected -or $actual -cne $expected) {
         throw "Installed version '$actual' does not match installer '$expected'."
