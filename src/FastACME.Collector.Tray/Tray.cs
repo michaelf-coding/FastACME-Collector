@@ -3,6 +3,23 @@ using static FastACME.Collector.Tray.Native;
 
 namespace FastACME.Collector.Tray;
 
+// The menu, timer and Start menu shortcut must all update the icon when they see a new state.
+internal sealed class TrayStatus(Func<ServiceSnapshot> query, Action<ServiceSnapshot> showIcon)
+{
+    public ServiceSnapshot Current { get; private set; } = query();
+
+    public ServiceSnapshot Refresh(bool added)
+    {
+        var current = query();
+        if (current != Current || !added)
+        {
+            Current = current;
+            showIcon(current);
+        }
+        return current;
+    }
+}
+
 // Notification area icon with a menu for the collector service. The icon belongs to a hidden
 // window that receives the icon's messages, a timer and requests from later instances.
 internal sealed class Tray
@@ -42,10 +59,14 @@ internal sealed class Tray
     private readonly nint running = LoadIcon("collector.ico");
     private readonly nint stopped = LoadIcon("collector-stopped.ico");
     private nint window;
-    private ServiceSnapshot service = CollectorService.Query();
+    private readonly TrayStatus status;
     private bool added;
 
-    private Tray() => procedure = Handle;
+    private Tray()
+    {
+        procedure = Handle;
+        status = new(CollectorService.Query, ShowIcon);
+    }
 
     // Shows the icon until the user exits. A second instance in the same session ends at once
     // and, on request, asks the first one to open the dashboard.
@@ -62,7 +83,7 @@ internal sealed class Tray
         var tray = new Tray();
         tray.Create();
         if (open)
-            Actions.OpenDashboard(tray.service);
+            Actions.OpenDashboard(tray.status.Current);
         while (GetMessageW(out var message, 0, 0, 0) > 0)
         {
             TranslateMessage(ref message);
@@ -118,7 +139,7 @@ internal sealed class Tray
         window = CreateWindowExW(0, WindowClassName, Title, 0, 0, 0, 0, 0, 0, 0, instance, 0);
         if (window == 0)
             throw new InvalidOperationException("Could not create the window.");
-        ShowIcon();
+        ShowIcon(status.Current);
         SetTimer(window, RefreshTimer, 2000, 0);
     }
 
@@ -136,7 +157,7 @@ internal sealed class Tray
                         ShowMenu((short)(wParam & 0xFFFF), (short)((wParam >> 16) & 0xFFFF));
                     return 0;
                 case WmTimer when wParam == RefreshTimer:
-                    Refresh();
+                    status.Refresh(added);
                     return 0;
                 case WmCopyData:
                     var data = Marshal.PtrToStructure<CopyData>(lParam);
@@ -154,12 +175,12 @@ internal sealed class Tray
             if (message == TaskbarCreated)
             {
                 added = false;
-                ShowIcon();
+                ShowIcon(status.Current);
                 return 0;
             }
             if (message == OpenMessage)
             {
-                Actions.OpenDashboard(service);
+                Actions.OpenDashboard(status.Refresh(added));
                 return 0;
             }
         }
@@ -171,18 +192,9 @@ internal sealed class Tray
         return DefWindowProcW(handle, message, wParam, lParam);
     }
 
-    private void Refresh()
-    {
-        var current = CollectorService.Query();
-        if (current == service && added)
-            return;
-        service = current;
-        ShowIcon();
-    }
-
     // Adds the icon, or updates it after a state change. Explorer may not be running yet at
     // sign-in. The timer and the TaskbarCreated broadcast repeat the attempt.
-    private void ShowIcon()
+    private void ShowIcon(ServiceSnapshot service)
     {
         var data = new NotifyIconData
         {
@@ -220,7 +232,7 @@ internal sealed class Tray
 
     private void ShowMenu(int x, int y)
     {
-        service = CollectorService.Query();
+        var service = status.Refresh(added);
         bool installed = service.State != ServiceState.NotInstalled;
         bool active = service.State is ServiceState.Running or ServiceState.Starting;
         nint menu = CreatePopupMenu();
@@ -274,6 +286,7 @@ internal sealed class Tray
 
     private void Run(Command command)
     {
+        var service = status.Current;
         switch (command)
         {
             case Command.Open: Actions.OpenDashboard(service); break;

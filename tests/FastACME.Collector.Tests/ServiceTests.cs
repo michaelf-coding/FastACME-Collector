@@ -10,6 +10,7 @@ internal static class ServiceTests
 {
     public static void Run(string directory)
     {
+        TrayTests.Run(Path.Combine(directory, "tray"));
         Names(directory);
         Arguments(directory);
         Log(Directory.CreateDirectory(Path.Combine(directory, "logs")).FullName);

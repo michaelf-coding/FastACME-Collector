@@ -14,6 +14,7 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="FastACME.Collector.Tests" />
     <None Include="../../packaging/windows/collector.ico" Link="collector.ico" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../packaging/windows/collector-stopped.ico" Link="collector-stopped.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

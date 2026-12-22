@@ -17,5 +17,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/FastACME.Collector/FastACME.Collector.csproj" />
+    <ProjectReference Include="../../src/FastACME.Collector.Tray/FastACME.Collector.Tray.csproj" />
   </ItemGroup>
 </Project>
