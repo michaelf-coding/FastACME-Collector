@@ -78,6 +78,11 @@ banned() {
     fail2ban-client status fastacme-collector | grep 'Banned IP list' | grep -q '127\.0\.0\.2'
 }
 
+# fail2ban lists an address shortly before the firewall rule is in place.
+blocked() {
+    ! client -o /dev/null https://127.0.0.1:9443/login
+}
+
 identity() {
     fastacme-collector status | grep -E '^(UDP port|Reporting key SHA256|Dashboard certificate SHA256): '
 }
@@ -190,7 +195,7 @@ check "sign-in log" sh -c "journalctl -u $unit --no-pager | grep -q 'auth: failu
 check "filter matches the journal" sh -c \
     "fail2ban-regex systemd-journal /etc/fail2ban/filter.d/fastacme-collector.conf | grep -Eq '^Lines: .* [1-9][0-9]* matched'"
 check "address banned" eventually banned
-check "banned address blocked" sh -c "! curl -sk --noproxy '*' --interface 127.0.0.2 --max-time 5 -o /dev/null https://127.0.0.1:9443/login"
+check "banned address blocked" eventually blocked
 check "other addresses not blocked" curl -sk --noproxy '*' --max-time 5 -o /dev/null https://127.0.0.1:9443/login
 
 if [ "$failed" -ne 0 ]; then

@@ -135,7 +135,7 @@ FastACME.Collector.exe service-access --management on
 
 The change applies without a restart, and later upgrades keep it. `service-access --management off` withdraws the access.
 
-Collector 1.4.0 has neither the menu entry nor the `--management` option. There, create the key with `manage-key` and grant the access with `icacls`:
+The menu entry and the `--management` option are available from Collector 1.5.0. In 1.4.0, create the key with `manage-key` and grant the access with `icacls`:
 
 ```bat
 icacls "C:\ProgramData\FastACME-Collector\management" /grant "NT SERVICE\FastACMECollector:(OI)(CI)RX"
