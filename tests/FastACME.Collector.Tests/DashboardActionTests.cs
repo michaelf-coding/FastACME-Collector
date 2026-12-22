@@ -15,6 +15,7 @@ internal static class DashboardActionTests
     public static async Task Run(string data)
     {
         Setting(Path.Combine(data, "setting"));
+        await PairingPort(Path.Combine(data, "port"));
         await Help(Path.Combine(data, "help"));
         await Site(Path.Combine(data, "site"));
     }
@@ -110,6 +111,28 @@ internal static class DashboardActionTests
             Reject(() => Options.Parse(invalid), "arguments " + string.Join(' ', invalid));
     }
 
+    private static async Task PairingPort(string directory)
+    {
+        var clock = new TestClock();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(51877);
+        string setup = store.Accounts.ResetFirst();
+        store.SetDashboardAuth("password");
+        store.SetDashboardActions(true);
+        using var cert = store.LoadCertificate();
+        var options = Options.Parse(["serve", "--data", directory, "--listen", "127.0.0.1", "--port", "51878"]);
+        Check(options.ReportingEndpoint(store.ReportingPort).Port == 51878, "listener uses the UDP override");
+        await using var app = CollectorServer.Create(options with { WebPort = 0 }, store, cert, clock: clock);
+        await app.StartAsync();
+        using var user = new DashboardBrowser(app, cert);
+        await user.SetUp("collector", setup, clock);
+        var settings = await user.Get("/settings");
+        var pairing = await user.Submit("/pair", "/pair");
+        Check(settings.Body.Contains("<code>127.0.0.1:51878</code> UDP") && pairing.Body.Contains("<code>51878</code>") &&
+            store.ReportingPort() == 51877, "settings and pairing use the UDP override without changing the stored port");
+        await app.StopAsync();
+    }
+
     private static async Task Site(string directory)
     {
         var clock = new TestClock();
@@ -130,6 +153,7 @@ internal static class DashboardActionTests
             Base64Url.EncodeToString(ReportCipher.Point(replyKey)), 0, ["renew"], null, [], null, kind == "poll" ? null :
             [
                 new("a.example", now.AddDays(40), "ECDSA P-256", "http-01", "renewal-a"),
+                new("expired.example", now.AddDays(-1), "RSA 2048", "dns-01", "renewal-a"),
                 new("b.example", now.AddDays(50), "RSA 2048", "dns-01", "renewal b&c")
             ]);
         ReplyBody Send(string kind)
@@ -155,6 +179,7 @@ internal static class DashboardActionTests
         var log = new List<string>();
         using var cert = store.LoadCertificate();
         var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false);
+        Check(options.ReportingEndpoint(store.ReportingPort).Port == store.ReportingPort(), "listener uses the stored UDP port");
         await using var app = CollectorServer.Create(options, store, cert, null,
             (line, _) => { lock (log) log.Add(line); }, clock);
         await app.StartAsync();
@@ -218,6 +243,7 @@ internal static class DashboardActionTests
             hosts.Body.Contains("Reporting only") && hosts.Body.Contains("Renewals"), "host list");
         var settings = await Get(user, "/settings");
         Check(settings.Body.Contains(store.ReportingFingerprints().Current) && settings.Body.Contains("On this collector") &&
+            settings.Body.Contains($"<code>127.0.0.1:{store.ReportingPort()}</code> UDP") &&
             settings.Body.Contains(cert.GetCertHashString(HashAlgorithmName.SHA256)) &&
             settings.Body.Contains($"<code>{origin}</code>") && settings.Body.Contains("1 of 2"), "settings page");
         var details = await Get(user, "/host?client=" + managed);
@@ -298,6 +324,24 @@ internal static class DashboardActionTests
         Check(store.GetKey(issued) != null, "issued pairing key is usable");
         Check((await Post("/pair", Form(("label", "a\u0000b")))).Status == HttpStatusCode.BadRequest, "invalid pairing label");
 
+        // A first report between displaying and submitting a withdrawal changes what would be deleted.
+        Dictionary<string, string> Removal(Answer page) => Form(("client", DashboardBrowser.Field(page.Body, "client")),
+            ("action", DashboardBrowser.Field(page.Body, "action")));
+        var withdraw = await Get(user, "/revoke?client=" + issued);
+        Check(withdraw.Body.Contains("Withdraw key") && Removal(withdraw)["action"] == "withdraw",
+            "unused key confirmation specifies withdrawal");
+        report = Protocol.Encode(new Report(issued, clock.GetUtcNow(), Nonce(), "2.5.0",
+            [new("backup.example", now.AddDays(30), "RSA 2048", "http-01")]));
+        Check(store.Accept(issued, plainKey.ExportSubjectPublicKeyInfo(),
+            plainKey.SignData(report, HashAlgorithmName.SHA256), report), "first report before withdrawal");
+        var changed = await Post("/revoke", Removal(withdraw));
+        Check(changed.Status == HttpStatusCode.Conflict && changed.Body.Contains("backup.example") &&
+            changed.Body.Contains("1 row will be removed") && Removal(changed)["action"] == "revoke" &&
+            store.Host(issued) is { Paired: true } && store.GetKey(issued) != null &&
+            store.PublishedRows().Any(row => row.ClientId == issued), "stale withdrawal preserves host and asks to revoke");
+        Check((await Post("/revoke", Removal(changed))).Location == "/hosts?done=revoked" && store.Host(issued) == null,
+            "new confirmation revokes the now paired host");
+
         // Renewals need the management passphrase for every request.
         Dictionary<string, string> Renewal(string renewal, string passphrase, string mode = "due", string ttl = "48",
             string? client = null) => Form(("client", client ?? managed), ("renewal", renewal), ("mode", mode),
@@ -305,6 +349,11 @@ internal static class DashboardActionTests
         var form = await Get(user, $"/renew?client={managed}&renewal=renewal-a&force=1");
         Check(form.Status == HttpStatusCode.OK && form.Body.Contains("value=force checked") &&
             form.Body.Contains("type=password name=passphrase autocomplete=off"), "renewal form");
+        bool ShowsExpiry(string site, string status, int days) => form.Body.Contains(
+            $"""<bdi>{site}</bdi><span class=hint>{status} <time datetime="{Dashboard.Iso(now.AddDays(days))}">""");
+        Check(ShowsExpiry("a.example", "Expires", 40) && ShowsExpiry("expired.example", "Expired", -1) &&
+            !form.Body.Contains("b.example"),
+            "renewal confirmation pairs each affected site with its own expiry");
         Check((await Post("/renew", Renewal("renewal-a", "not the passphrase"))).Status == HttpStatusCode.Forbidden,
             "wrong passphrase");
         Check((await Post("/renew", Renewal("renewal-a", ""))).Status == HttpStatusCode.BadRequest, "missing passphrase");
@@ -316,7 +365,19 @@ internal static class DashboardActionTests
             "renewal for a host that does not report it");
         Check(store.Commands(managed)!.Count == 0, "refused renewals queue nothing");
 
-        var queued = await Post("/renew", Renewal("renewal-a", Passphrase, "force", "24"));
+        string queueFile = Path.Combine(directory, "state", $"commands-{Convert.ToHexString(Base64Url.DecodeFromChars(managed))}.json");
+        File.WriteAllText(queueFile, "{");
+        Check((await Get(user, "/")).Body.Contains("request queue of this host cannot be read") &&
+            (await Post("/renew", Renewal("renewal-a", Passphrase))).Status == HttpStatusCode.Conflict,
+            "an unreadable queue does not allow renewal");
+        File.Delete(queueFile);
+
+        var submissions = await Task.WhenAll(Post("/renew", Renewal("renewal-a", Passphrase, "force", "24")),
+            Post("/renew", Renewal("renewal-a", Passphrase, "force", "24")));
+        Check(submissions.Count(a => a.Status == HttpStatusCode.SeeOther) == 1 &&
+            submissions.Count(a => a.Status == HttpStatusCode.Conflict && a.Body.Contains("already open")) == 1 &&
+            store.Commands(managed)!.Count == 1, "concurrent dashboard renewals queue exactly one command");
+        var queued = submissions.First(a => a.Status == HttpStatusCode.SeeOther);
         var command = store.Commands(managed)!.Single();
         Check(queued.Status == HttpStatusCode.SeeOther && queued.Location == "/?done=queued" &&
             command is { Sequence: 1, Action: "renew", RenewalId: "renewal-a", Detail: "forced", Outcome: null } &&
@@ -367,21 +428,34 @@ internal static class DashboardActionTests
         File.Move(keyFile, keyFile + ".away");
         page = await Get(user, "/");
         Check(!page.Body.Contains(">Renew</a>") && page.Body.Contains("signs requests offline") &&
+            page.Body.Contains("action=\"/cancel\"") &&
             (await Get(user, "/settings")).Body.Contains("Signed offline") &&
             (await Post("/renew", Renewal("renewal b&c", Passphrase))).Status == HttpStatusCode.Conflict,
             "no renewals without the management key");
         File.Move(keyFile + ".away", keyFile);
 
+        // Force a stable stamp. Advancing the clock must still close the cached command.
+        File.SetLastWriteTimeUtc(queueFile, DateTime.UtcNow.AddMinutes(-1));
+        var open = store.Commands(managed)!.Single(c => c.Outcome == null);
+        var beforeExpiry = clock.UtcNow;
+        clock.UtcNow = open.ExpiresAt;
+        Check(store.Commands(managed)!.Single(c => c.Sequence == open.Sequence).Outcome?.Status == "expired",
+            "cached command expires without a file change");
+        clock.UtcNow = beforeExpiry;
+
         // Revocation.
         var confirm = await Get(user, "/revoke?client=" + plain);
         Check(confirm.Status == HttpStatusCode.OK && confirm.Body.Contains("1 row will be removed") &&
             store.Host(plain) != null, "revocation asks first");
-        var revoked = await Post("/revoke", Form(("client", plain)));
+        Check((await Post("/revoke", Form(("client", plain)))).Status == HttpStatusCode.BadRequest &&
+            store.Host(plain) != null, "missing removal action cannot revoke a host");
+        var revoked = await Post("/revoke", Removal(confirm));
         Check(revoked.Location == "/hosts?done=revoked" && store.Host(plain) == null && store.GetKey(plain) == null,
             "host revoked");
-        Check((await Post("/revoke", Form(("client", pending)))).Location == "/hosts?done=withdrawn" &&
+        var unused = await Get(user, "/revoke?client=" + pending);
+        Check((await Post("/revoke", Removal(unused))).Location == "/hosts?done=withdrawn" &&
             store.Host(pending) == null, "pairing key withdrawn");
-        Check((await Post("/revoke", Form(("client", plain)))).Status == HttpStatusCode.NotFound, "second revocation");
+        Check((await Post("/revoke", Removal(confirm))).Status == HttpStatusCode.NotFound, "second revocation");
         Check((await Get(user, "/hosts?done=revoked")).Body.Contains("Host revoked.") &&
             !(await Get(user, "/hosts?done=<b>")).Body.Contains("<b>"), "confirmations come from a fixed list");
 
@@ -408,6 +482,16 @@ internal static class DashboardActionTests
         Check((await Post("/label", Form(("client", managed), ("label", "Late")))).Status == HttpStatusCode.NotFound &&
             !(await Get(user, "/hosts")).Body.Contains("/pair") && store.Host(managed)!.Label == "Web <prod>" &&
             !(await Get(user, "/")).Body.Contains(">Actions<"), "actions off again");
+
+        // An empty report produces no certificate rows, but its host can still go quiet.
+        var previous = new TestClock { UtcNow = clock.UtcNow.AddHours(-49) };
+        DashboardAlertTests.Pair(new CollectorStore(directory, previous), previous, "Empty");
+        const string quiet = "1 host has not reported for more than 2 days";
+        page = await Get(user, "/");
+        Check(page.Body.Contains("a.example") && page.Body.Contains(quiet), "empty stale host on signed-in dashboard");
+        store.SetDashboardAuth("local");
+        page = await Get(guest, "/");
+        Check(page.Body.Contains("a.example") && page.Body.Contains(quiet), "empty stale host on local dashboard");
         await app.StopAsync();
     }
 

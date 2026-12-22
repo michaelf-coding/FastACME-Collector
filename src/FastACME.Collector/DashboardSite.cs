@@ -168,6 +168,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     };
 
     private readonly TimeProvider time = clock ?? TimeProvider.System;
+    private readonly IPEndPoint reportingEndpoint = options.ReportingEndpoint(store.ReportingPort);
     // Form tokens stay valid until the process ends.
     private readonly byte[] tokenKey = RandomNumberGenerator.GetBytes(32);
     // One key derivation runs at a time. Repeated wrong passphrases pause signing.
@@ -216,9 +217,13 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             if (post || path != "/")
                 response.StatusCode = StatusCodes.Status404NotFound;
             else
-                await Write(context, Dashboard.Render(store.Rows(), now, CertificateNotice(), options.StaleHours,
+            {
+                var hosts = store.Hosts();
+                var rows = hosts.SelectMany(Rows).Select(entry => entry.Row).ToList();
+                await Write(context, Dashboard.Render(rows, now, CertificateNotice(), options.StaleHours,
                     updates?.Current(), updates?.Current()?.For(UpdateManifest.Collector, updates.Installed),
-                    store.ModeUndecided ? DashboardPages.SetupHint(PackageInstallation.Current?.Kind) : null));
+                    store.ModeUndecided ? DashboardPages.SetupHint(PackageInstallation.Current?.Kind) : null, Reports(hosts)));
+            }
             return;
         }
         if (!post && await WellKnown(context, path))
@@ -275,10 +280,11 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             notices.Add(new(confirmation, "done"));
         if (visitor.Administrator && CertificateNotice() is { } expiring)
             notices.Add(new(expiring));
-        if (view.Updates?.For(UpdateManifest.Collector, updates!.Installed) is { } newer)
+        // A manual check renders its own fresh results on failure. Avoid a notice from before the check.
+        if (page.Route != Route.Updates && view.Updates?.For(UpdateManifest.Collector, updates!.Installed) is { } newer)
             notices.Add(Dashboard.UpdateNotice(newer) with
             {
-                Action = visitor.Administrator && install?.Available == true && page.Route != Route.Update
+                Action = visitor.Administrator && install?.Available == true && newer.InstallBlocked == null && page.Route != Route.Update
                     ? ("/settings/update", "Install") : null
             });
         view = view with { Notices = notices };
@@ -348,9 +354,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         {
             case Route.Certificates:
             {
-                var entries = Entries(store.Hosts());
-                var rows = entries.Select(entry => entry.Row).ToList();
-                var quiet = Dashboard.Notices(rows, view.Now, null, view.StaleAfter).Select(text => new Notice(text));
+                var hosts = store.Hosts();
+                var entries = Entries(hosts.Select(host => (host, host.Managed ? store.Commands(host.Id) : null)));
+                var quiet = Dashboard.Notices(Reports(hosts), view.Now, null, view.StaleAfter).Select(text => new Notice(text));
                 return Write(context, DashboardPages.Certificates(view with { Notices = [.. view.Notices, .. quiet] }, entries));
             }
             case Route.Hosts:
@@ -377,7 +383,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 return Write(context, HostPage(view, host));
             case Route.Rollback:
                 return Write(context, DashboardPages.Rollback(view, host,
-                    CollectorStore.RollbackTarget(host, store.Updates(), store.Commands(host.Id)), KeyProblem(KeyState()), 48));
+                    store.RollbackTarget(host), KeyProblem(KeyState()), 48));
             case Route.Revoke:
                 return Write(context, DashboardPages.Revoke(view, host, OpenRequests(host)));
             default:
@@ -387,7 +393,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                     return Write(context, DashboardPages.Problem(view, "Certificate not found",
                         "The host no longer reports this certificate."), StatusCodes.Status404NotFound);
                 return Write(context, DashboardPages.Renew(view, host, renewal, certificates, query["force"] == "1",
-                    48, query["from"] == "host", Blocked(host, renewal, KeyState(), store.Commands(host.Id))));
+                    48, query["from"] == "host", Blocked(host, renewal, KeyState(), store.Commands(host.Id), out _)));
         }
     }
 
@@ -407,13 +413,13 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             string key = store.IssueKey(label);
             string issued = key.Split('.')[2];
             log?.Invoke($"Dashboard: pairing key issued for {issued} {by}.", issued);
-            await Write(context, DashboardPages.PairingKey(view, label, key, store.ReportingPort(), view.Now.AddMinutes(15)));
+            await Write(context, DashboardPages.PairingKey(view, label, key, reportingEndpoint.Port, view.Now.AddMinutes(15)));
             return;
         }
 
         if (route == Route.Update)
         {
-            await Update(context, view, form, by);
+            Update(context, form.GetValueOrDefault("version"), by);
             return;
         }
         if (route == Route.Updates)
@@ -452,10 +458,30 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
                 return;
             }
             case Route.Revoke:
-                store.Revoke(id);
-                log?.Invoke($"Dashboard: client {id} revoked {by}.", id);
-                Redirect(context, $"/hosts?done={(host.Paired ? "revoked" : "withdrawn")}");
+            {
+                string? action = form.GetValueOrDefault("action");
+                if (action is not ("revoke" or "withdraw"))
+                {
+                    await Refuse(context, view, StatusCodes.Status400BadRequest);
+                    return;
+                }
+                if (!store.TryRevoke(id, expectedPaired: action == "revoke"))
+                {
+                    if (Host(id) is not { } current)
+                    {
+                        await Missing(context, view);
+                        return;
+                    }
+                    var notice = new Notice("The pairing status changed. Review the host and confirm again.");
+                    await Write(context, DashboardPages.Revoke(view with { Notices = [.. view.Notices, notice] },
+                        current, OpenRequests(current)), StatusCodes.Status409Conflict);
+                    return;
+                }
+                string result = action == "revoke" ? "revoked" : "withdrawn";
+                log?.Invoke($"Dashboard: client {id} {result} {by}.", id);
+                Redirect(context, $"/hosts?done={result}");
                 return;
+            }
             case Route.Cancel:
             {
                 if (!ulong.TryParse(form.GetValueOrDefault("sequence"), NumberStyles.None, CultureInfo.InvariantCulture,
@@ -509,17 +535,15 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     }
 
     // Asks the update service to install the release that the page showed.
-    private async Task Update(HttpContext context, PageView view, Dictionary<string, string> form, string by)
+    private void Update(HttpContext context, string? version, string by)
     {
         var update = UpdatePage();
-        if (update.Available is not { } available || form.GetValueOrDefault("version") != available.Version.ToString() ||
-            update.Progress.Active)
+        if (update.Available is { InstallBlocked: null } available &&
+            version == available.Version.ToString() && !update.Progress.Active)
         {
-            Redirect(context, "/settings/update");
-            return;
+            log?.Invoke($"Dashboard: update to {available.Version} requested {by}.", null);
+            install!.Request(version, update.Installed);
         }
-        log?.Invoke($"Dashboard: update to {available.Version} requested {by}.", null);
-        install!.Request(available.Version.ToString());
         Redirect(context, "/settings/update");
     }
 
@@ -546,13 +570,13 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         Task Again(string? error, int status, string? blocked = null) => Write(context, DashboardPages.Renew(view, host,
             renewal, certificates, force, hours ?? 48, fromHost, blocked, error), status);
 
-        if (Blocked(host, renewal, KeyState(), store.Commands(id)) is { } blocked)
+        if (Blocked(host, renewal, KeyState(), store.Commands(id), out _) is { } blocked)
         {
             await Again(null, StatusCodes.Status409Conflict, blocked);
             return;
         }
         if (await Sign(context, hours, passphrase, by, Again, lifetime =>
-                store.QueueCommand(id, "renew", renewal, passphrase, force, lifetime: lifetime)) is not { } queued)
+                store.QueueCommand(id, "renew", renewal, passphrase, force, lifetime: lifetime, singleRenewal: true)) is not { } queued)
             return;
         log?.Invoke($"Dashboard: command {queued.Sequence} (renew{(force ? ", forced" : "")}) queued for {id} {by}.", id);
         Redirect(context, back + "done=queued");
@@ -579,8 +603,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         // The page named one release. Another one needs a new look at its release notes.
         if (plan.Version == null || form.GetValueOrDefault("version") != plan.Version.ToString())
         {
-            await Again("The latest release has changed since this page was opened. Review it and confirm again.",
-                StatusCodes.Status409Conflict);
+            await Again(CollectorStore.ReleaseChanged, StatusCodes.Status409Conflict);
             return;
         }
         if (selected.Count == 0)
@@ -589,7 +612,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return;
         }
         if (await Sign(context, hours, passphrase, by, Again, lifetime =>
-                store.QueueUpdates(selected.Order(StringComparer.Ordinal), passphrase, lifetime)) is not { } results)
+                store.QueueUpdates(selected.Order(StringComparer.Ordinal), plan.Version, passphrase, lifetime)) is not { } results)
             return;
         foreach (var (id, command, _) in results)
             if (command != null)
@@ -610,17 +633,20 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     {
         int? hours = Hours(form);
         string passphrase = form.GetValueOrDefault("passphrase") ?? "";
-        string? target = CollectorStore.RollbackTarget(host, store.Updates(), store.Commands(host.Id));
-        string? problem = KeyProblem(KeyState());
-        Task Again(string? error, int status, string? blocked = null) =>
-            Write(context, DashboardPages.Rollback(view, host, target, problem, hours ?? 48, error), status);
-        if (target == null || problem != null || form.GetValueOrDefault("version") != target)
+        string? target = store.RollbackTarget(host);
+        Task Again(string? error, int status, string? blocked = null)
+        {
+            var current = store.Host(host.Id) ?? host;
+            return Write(context, DashboardPages.Rollback(view, current, store.RollbackTarget(current),
+                KeyProblem(KeyState()), hours ?? 48, error), status);
+        }
+        if (target == null || KeyProblem(KeyState()) != null || form.GetValueOrDefault("version") != target)
         {
             await Again(null, StatusCodes.Status409Conflict);
             return;
         }
         if (await Sign(context, hours, passphrase, by, Again, lifetime =>
-                store.QueueCommand(host.Id, "rollback", "", passphrase, lifetime: lifetime)) is not { } queued)
+                store.QueueCommand(host.Id, "rollback", "", passphrase, lifetime: lifetime, confirmedVersion: target)) is not { } queued)
             return;
         log?.Invoke($"Dashboard: command {queued.Sequence} (rollback to {queued.Detail}) queued for {host.Id} {by}.", host.Id);
         Redirect(context, $"/host?client={host.Id}&done=rollback-queued");
@@ -773,7 +799,8 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         var hosts = store.OutdatedHosts(state).Where(entry => string.IsNullOrEmpty(only) || entry.Host.Id == only)
             .OrderBy(entry => entry.Host.Label == null).ThenBy(entry => entry.Host.Label, StringComparer.OrdinalIgnoreCase)
             .ThenBy(entry => entry.Host.Id, StringComparer.Ordinal).ToList();
-        return new(hosts.Count == 0 ? null : hosts[0].Update.Version, hosts.Any(entry => entry.Update.Security), KeyProblem(KeyState()),
+        return new(hosts.Count == 0 ? null : hosts[0].Update.Version, hosts.Any(entry => entry.Update.Security),
+            state.FastAcme?.Rules?.RollbackSafe == true, KeyProblem(KeyState()),
             [.. hosts.Select(entry =>
             {
                 store.UpdateTarget(entry.Host, state, store.Commands(entry.Host.Id), out string? blocked);
@@ -784,16 +811,19 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
     private string HostPage(PageView view, HostView host, string? labelError = null, string? label = null)
     {
         var state = store.Updates();
-        var commands = store.Commands(host.Id);
+        var queue = store.Queue(host.Id);
+        var commands = queue?.Commands;
         store.UpdateTarget(host, state, commands, out string? blocked);
-        return DashboardPages.Host(view, host, Entries([host]), commands, blocked,
-            CollectorStore.RollbackTarget(host, state, commands), labelError, label);
+        return DashboardPages.Host(view, host, Entries([(host, commands)]), commands, blocked,
+            CollectorStore.RollbackTarget(host, state, queue), labelError, label);
     }
 
     // Why the dashboard cannot queue a renewal for this certificate, or null when it can.
     private static string? Blocked(HostView host, string? renewalId, string keyState,
-        IReadOnlyList<QueuedCommand>? commands)
+        IReadOnlyList<QueuedCommand>? commands, out QueuedCommand? open)
     {
+        // Show existing work even if the host or key no longer permits new requests.
+        open = CollectorStore.OpenRenewal(commands, renewalId);
         if (!host.Managed || renewalId == null)
             return "This host has not turned on remote management.";
         if (!host.Confirmed)
@@ -804,28 +834,37 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             return problem;
         if (commands == null)
             return "The request queue of this host cannot be read.";
-        return commands.Any(c => c is { Outcome: null, Action: "renew" } && c.RenewalId == renewalId)
-            ? "A renewal request for this certificate is already open. Cancel it or wait for its result."
-            : null;
+        return open == null ? null : CollectorStore.RenewalAlreadyOpen;
+    }
+
+    // Include every paired report, even when it contributed no visible certificate rows.
+    private static IEnumerable<DateTimeOffset> Reports(IEnumerable<HostView> hosts)
+    {
+        foreach (var host in hosts)
+            if (host.Paired && host.ReceivedAt is { } received)
+                yield return received;
+    }
+
+    private static IEnumerable<(CertificateRow Certificate, DashboardRow Row)> Rows(HostView host)
+    {
+        if (host.ReceivedAt is not { } received)
+            yield break;
+        foreach (var row in host.Certificates)
+            yield return (row, new(row.Website, row.ExpiresAt.ToUniversalTime(), received.ToUniversalTime(),
+                row.CertificateType, row.ChallengeType, host.FastAcmeVersion ?? "", host.Id, host.Label));
     }
 
     // Certificate rows of the given hosts, soonest expiry first, with the state of each renewal.
-    private List<CertificateEntry> Entries(IEnumerable<HostView> hosts)
+    private List<CertificateEntry> Entries(IEnumerable<(HostView Host, IReadOnlyList<QueuedCommand>? Commands)> hosts)
     {
         string keyState = KeyState();
         var entries = new List<CertificateEntry>();
-        foreach (var host in hosts)
+        foreach (var (host, commands) in hosts)
         {
-            if (host.ReceivedAt is not { } received)
-                continue;
-            IReadOnlyList<QueuedCommand>? commands = host.Managed ? store.Commands(host.Id) : [];
-            foreach (var row in host.Certificates)
+            foreach (var (certificate, row) in Rows(host))
             {
-                var open = row.RenewalId == null ? null : commands?.FirstOrDefault(c =>
-                    c is { Outcome: null, Action: "renew" } && c.RenewalId == row.RenewalId);
-                entries.Add(new(new(row.Website, row.ExpiresAt.ToUniversalTime(), received.ToUniversalTime(),
-                        row.CertificateType, row.ChallengeType, host.FastAcmeVersion ?? "", host.Id, host.Label),
-                    row.RenewalId, open, open != null ? null : Blocked(host, row.RenewalId, keyState, commands)));
+                var blocked = Blocked(host, certificate.RenewalId, keyState, commands, out var open);
+                entries.Add(new(row, certificate.RenewalId, open, open == null ? blocked : null));
             }
         }
         return [.. entries.OrderBy(e => e.Row.ExpiresAt).ThenBy(e => e.Row.Website, StringComparer.OrdinalIgnoreCase)
@@ -840,12 +879,12 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         var hosts = store.Hosts().Where(host => host.Paired).ToList();
         var (current, previous) = store.ReportingFingerprints();
         var releases = store.Updates();
-        return new(new IPEndPoint(options.Listen, options.Port == 0 ? store.ReportingPort() : options.Port).ToString(),
+        return new(reportingEndpoint.ToString(),
             current, previous, hosts.Count, options.StaleHours, $"https://{request.Host.Value}",
             CollectorStore.Facts(certificate()), KeyState(), hosts.Count(host => host.Allows("renew")),
             hosts.Count(host => host.Allows("update")),
             hosts.Sum(OpenRequests), updates?.Installed ?? UpdateState.InstalledCollector, store.Origin,
-            Accounts.List().Count, AlertSummary(), releases, store.OutdatedHosts(releases).Count,
+            Accounts.List().Count, AlertSummary(), releases, store.OutdatedHosts(releases, hosts).Count,
             install?.Available == true, install?.Progress() ?? new(null, UpdateStage.None));
     }
 

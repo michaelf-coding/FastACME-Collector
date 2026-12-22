@@ -73,6 +73,21 @@ internal static class ListenerTests
         Check(Send(stalled.Fragments[1..]) == null && Send(stalled.Fragments) == null && accepted == 7,
             "expired transfer not resumed");
 
+        // A sweep just before expiry must not leave a stale transfer occupying the last slot.
+        var older = Request(40);
+        var newer = Request(40);
+        receiver.Process(older.Fragments[0], peer);
+        now += 2_500;
+        receiver.Process(newer.Fragments[0], peer);
+        now += 2_000;
+        Check(Send(Request().Fragments) == null, "both transfers still in progress at 4500 ms");
+        now += 501;
+        var retry = Request();
+        Check(Send(retry.Fragments) is [var retryAck] && retryAck.SequenceEqual(retry.ExpectedAck),
+            "retry admitted at 5001 ms before the next periodic sweep");
+        Check(Send(older.Fragments) == null && Send(newer.Fragments[1..]) != null,
+            "expired transfer stays closed and younger transfer can finish");
+
         var lines = new List<string>();
         long logTime = 0;
         var log = new LogBudget(lines.Add, () => logTime);

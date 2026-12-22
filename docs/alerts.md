@@ -12,11 +12,11 @@ Run `./FastACME.Collector alerts events` to list the names used on the command l
 | --- | --- | --- | --- |
 | Certificates | `certificate-due` | A certificate's remaining lifetime crosses one of the due thresholds (30, 14, 7, 3 and 1 days by default). One email per certificate and threshold. | Immediate |
 | | `certificate-expired` | A reported certificate has expired. | Immediate |
-| | `certificate-renewed` | A host reports a later expiry date for the same renewal. | Daily summary |
+| | `certificate-renewed` | A host reports that a certificate's expiry advanced by more than a day. | Daily summary |
 | | `certificate-removed` | A host's new report no longer lists a certificate. | Off |
-| Renewals | `renewal-failed` | A host reports that its latest scheduled renewal attempt failed. Requires a reporter that sends [renewal results](protocol.md#last-renewal). | Immediate |
+| Renewals | `renewal-failed` | A host reports that its latest recorded renewal attempt failed. Requires a reporter that sends [renewal results](protocol.md#last-renewal). | Immediate |
 | | `command-failed` | A requested renewal or other command ends as failed, rejected, expired or lost. | Immediate |
-| | `command-applied` | A host reports that it applied a requested renewal or other command. | Daily summary |
+| | `command-applied` | A host applied a command. A renewal check can finish with no change when the certificate is not due. | Daily summary |
 | | `command-queued` | A renewal or other command is queued for a host. | Daily summary |
 | Hosts | `host-stale` | A host has not reported for longer than the stale threshold of `serve` (48 hours by default). | Immediate |
 | | `host-resumed` | A stale host reports again. | Immediate |
@@ -30,7 +30,11 @@ Run `./FastACME.Collector alerts events` to list the names used on the command l
 
 `failures` selects every alert that reports a problem: `certificate-expired`, `renewal-failed`, `command-failed`, `host-stale`, `reports-refused` and `delivery-failed`. `all` selects every alert.
 
-When alerts are turned on, the first evaluation records the current state. It reports only existing problems: due and expired certificates, failed scheduled renewals and stale hosts. Later evaluations report each change once, including across restarts.
+When alerts are turned on, the first evaluation records the current state. It reports current problems such as due and expired certificates, failed renewal attempts and stale hosts. Later evaluations report each change once, including across restarts.
+
+Certificates under one renewal ID can expire on different dates. Collector tracks expiry and removal for each reported certificate and combines names only when their dates and outcomes match. It preserves the history of an unambiguous match when a host starts or stops including renewal IDs. Reports have no separate order ID, so changes to several otherwise identical rows can be ambiguous.
+
+Renewal history does not identify what started an attempt. If you select both `command-failed` and `renewal-failed`, you can receive the command result and the corresponding history alert.
 
 FastACME renews certificates well before the first due threshold. A `certificate-due` alert therefore usually means that scheduled renewals are failing on the host, even for reporters that do not send renewal results.
 
@@ -74,6 +78,7 @@ Every [dashboard user](sign-in.md#users-and-roles), including viewers, can recei
 - `delivery-failed` names other recipients, so only administrators can receive it.
 - Alerts stop when the user is disabled or removed. After a change of the email address they wait until the new address is confirmed.
 - An address that is also a recipient receives each alert once. If the two choices differ, **Immediate** takes precedence over **Daily**.
+- Collector rechecks host and alert choices for waiting mail, including retries and daily summaries. It discards an alert when no subscription for the address still allows it. Switching between **Immediate** and **Daily** leaves already queued alerts on their original schedule.
 - The rules, such as the due thresholds and the time of the daily summary, apply to everyone.
 
 While alerts are on, a user with a confirmed address also receives an email when the password, the email address, a passkey, the authenticator app or the recovery codes of the account change, when a recovery code is used, and when an administrator resets, disables or enables the account or changes its role. These messages cannot be turned off for a single user. A change of the email address is reported to the earlier address.
@@ -136,7 +141,11 @@ A new recipient receives the defaults from the table above. Change them when add
 
 The stale threshold is the `--stale-after HOURS` option of `serve`, shared with the dashboard.
 
-Alerts found in the same evaluation are combined into one email per recipient. A recipient receives at most 30 emails per hour; further alerts wait and are combined into the next email. If the relay refuses a message, Collector retries after 1, 2, 4 and up to 60 minutes. After 24 hours it drops the message, logs the error and sends a `delivery-failed` alert to the other recipients.
+Collector combines alerts for the same address and sends account changes separately. A recipient receives at most 30 emails per hour. Further alerts wait for the next available slot. If the relay refuses a message, Collector retries after 1, 2, 4 and up to 60 minutes. Each batch keeps its own retry count and 24-hour deadline even when several batches share an email. After that deadline a failed attempt drops the expired alerts and queues a `delivery-failed` alert for other subscribed addresses.
+
+Collector saves newly evaluated alerts before delivery. During an orderly shutdown it saves completed deliveries and retains interrupted and unsent mail. An interrupted message can arrive twice if the relay accepted it before the connection was lost.
+
+After processing due mail, Collector keeps up to 500 waiting batches of up to 1,000 alerts each and up to 1,000 daily summary alerts per address. If a limit is exceeded, it logs the number of discarded alerts. The dashboard and `alerts status` show the cumulative count since alerts were enabled.
 
 `alerts status` shows the relay, the rules, each recipient, the number of dashboard users with alerts of their own, the time of the last successful delivery, the last error and the mail waiting to be sent.
 
@@ -154,6 +163,6 @@ Alert state is kept in the `alerts` folder of the data directory:
 
 The choices of dashboard users are part of their [account files](sign-in.md#stored-data).
 
-`serve` reads the settings at every evaluation, so changes apply within a minute without a restart. Turning alerts off clears `runtime.json`, so turning them on again starts with a new baseline.
+`serve` reads the settings at every evaluation, so changes apply within a minute without a restart. Turning alerts off or clearing the relay marks prior runtime state for reset. At the next evaluation, Collector discards waiting mail, daily summaries and refusal counts even if alerts are already back on. It starts a fresh baseline when enabled.
 
 The supplied API unit hides the `alerts` folder. `init` creates the folder, and `status` creates it on an upgraded installation. Restart the API unit after the folder is first created. The collector unit needs outbound TCP to the relay; add a drop-in if your systemd policy restricts egress. Include the `alerts` folder in backups.

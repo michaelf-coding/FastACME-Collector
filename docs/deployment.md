@@ -91,6 +91,8 @@ If the dashboard has no administrator yet, the last page offers **Create the adm
 
 ### Tray icon
 
+The tray and the Start menu open the [configured dashboard origin](sign-in.md#passkeys), including its port. Without one they use the listener address on the service command line. Use the installed command prompt to run `dashboard-origin`. Setup and the installed command publish the public origin and matching data path in `HKLM\Software\FastACME\Collector` so the tray can read them without access to the private data directory.
+
 The icon shows whether the service is running. Windows places a new icon behind the **Show hidden icons** arrow of the taskbar; drag it onto the taskbar to keep it visible. Its menu opens the dashboard and starts, stops or restarts the service. **Set up sign-in** creates the [first administrator](sign-in.md#set-up-the-first-administrator), and **Allow renewals from the browser** lets the service [use the management key](dashboard-actions.md#windows-service). **Create pairing key**, **Show status and certificate fingerprint** and **Check for updates** run that command in a console window, **Open command prompt** opens a prompt for every other command and **View log** opens the service log. Windows asks for administrator approval for each entry except the dashboard.
 
 The dashboard uses a self-signed certificate until you [install another one](certificates.md). Compare the certificate in the browser with the fingerprint from the status before accepting it.
@@ -108,7 +110,9 @@ Only administrators can read the service data. Use the command prompt from the t
 
 The service writes its log to `C:\ProgramData\FastACME-Collector\logs\collector.log`. At 4 MiB the file replaces `collector.1.log` and a new file begins. The entries match the [Linux journal](#logs).
 
-The command line of the service holds the `serve` options. To change them, for example to bind the reporting listener to one address, set the complete command line and restart the service. Run these commands in the collector command prompt, not in PowerShell. Setup keeps the command line of an existing service during an upgrade, and the tray icon reads the dashboard address from it.
+The command line of the service holds the `serve` options. To change them, for example to bind the reporting listener to one address, set the complete command line and restart the service. Run these commands in the collector command prompt. Setup keeps the command line of an existing service during an upgrade.
+
+Use exactly one absolute local data path. Both `--data D:\Collector` and `--data "D:\Collector Data"` work. Setup stops before replacing files if it cannot identify that directory. If you move the data, update the machine variable `FASTACME_COLLECTOR_DATA` to the same path before requesting an update. Open a new elevated prompt and compare the client IDs and both SHA-256 fingerprints from `status` and `status --data PATH` before and after the upgrade.
 
 ```bat
 sc config FastACMECollector binPath= "\"C:\Program Files\FastACME-Collector\FastACME.Collector.exe\" serve --data \"C:\ProgramData\FastACME-Collector\" --listen 10.0.0.5 --windows-service"
@@ -122,7 +126,7 @@ The firewall rule accepts reports from any address on domain and private network
 Set-NetFirewallRule -DisplayName 'FastACME Collector reports' -RemoteAddress 10.0.0.0/24
 ```
 
-For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log. Exit code 10 means that the program files are installed but Setup could not configure or start the service.
+For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log. Exit code 10 means the program files are installed but service configuration, startup or the administrator check failed. Review the setup log. The failure page offers no dashboard or account launch.
 
 ### Upgrade or remove the Windows installation
 
@@ -131,6 +135,8 @@ For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` t
 Remove the collector under **Installed apps** in the Windows settings. Removal deletes both services, the firewall rule and the program files. It keeps `C:\ProgramData\FastACME-Collector` unless you confirm that the data should be deleted too.
 
 ### Move a manual installation to the service
+
+**If you use the optional read API, keep the [Windows archive installation](#upgrade-on-windows).** Setup registers only Collector and its updater and replaces the permissions of your manual account. An API task under that account would lose access. Keep both tasks under the same dedicated account and retain the reader directory, listener options and startup triggers. To retire the API before converting, stop and disable its task first. Leave an unused API disabled.
 
 A [manual installation](#windows) runs under an account you chose. Complete the backup and disable its startup task. If the data directory is elsewhere, move it to `C:\ProgramData\FastACME-Collector`. Then give the directory to Administrators from an elevated command prompt and run the installer, which keeps the existing keys and pairings.
 
@@ -207,13 +213,20 @@ The notes on [large reports](#large-reports) and [VPN addresses](#listen-on-a-vp
 
 ### Move a manual installation to the package
 
-The package uses the same account and paths as the [manual installation](#debian-and-ubuntu). Complete the backup, stop both services and install the package, which keeps the account and the data. A unit file in `/etc/systemd/system` takes precedence over the packaged unit. Move local changes to drop-ins, remove the copied unit files, then reload and restart.
+The package uses the same account and paths as the [manual installation](#debian-and-ubuntu). Before stopping anything, record `systemctl is-active` and `systemctl is-enabled` for each unit. If the API is active, [query it from an authorized reader](api.md#query-snapshots) and keep the reader certificates and listener settings. Save the unit files and overrides, stop the active units and complete the [backup](#upgrade-to-the-separated-folder-layout).
+
+Install the verified package. It runs `migrate` on existing data and then the read-only `setup --check` before requesting startup. A failure in either step stops configuration with a separate error. Fix the reported problem before retrying configuration. The package starts an enabled API even on the first installation. It leaves a disabled API off.
+
+Move local settings to drop-ins, including any VPN listener and `IPAddressAllow=` rules. Only remove the unit files you previously copied into `/etc/systemd/system`. Recreate the startup links against the packaged units so they still work after reboot. For an enabled collector, run the following.
 
 ```sh
 sudo rm /etc/systemd/system/fastacme-collector.service /etc/systemd/system/fastacme-collector-api.service
 sudo systemctl daemon-reload
+sudo systemctl reenable fastacme-collector.service
 sudo systemctl restart fastacme-collector.service
 ```
+
+For a previously enabled API, run `sudo systemctl reenable fastacme-collector-api.service` and `sudo systemctl restart fastacme-collector-api.service`. If the API was running only on demand, use `sudo systemctl start fastacme-collector-api.service` without enabling it. Leave an unused API stopped and disabled. Verify the dashboard, the IDs and fingerprints from `sudo fastacme-collector status` and the authorized reader's result. Repeat after reboot, checking that only the enabled units started automatically.
 
 ## Debian and Ubuntu
 
@@ -269,11 +282,15 @@ If you need the API, [authorize a reader](api.md#authorize-one-reader) before en
 
 ## Updates
 
+**Back up the data directory before you confirm an update.** A package upgrade briefly stops the dashboard and reporting service. After the restart, sign in again and check the host list. For a consistent backup, pause reporting, stop the optional API and the collector, copy the entire directory with its permissions, then restart the services before requesting the update.
+
+Collector keeps command queues and alert data readable by 1.4.0. Keep the companion files together with their JSON files when backing up. Version 1.4.0 sees the earliest expiry for each renewal and can combine alert retry times. If it rewrites an entry, later versions read those edits instead of restoring older details. Reverting a package does not reverse completed host actions or changes to accounts and pairings. For older versions or a full data restore, keep a matching copy of the binaries, settings and data.
+
 ### Update check
 
 `serve` checks once a day whether a newer release of FastACME Collector or FastACME is available. The check is on by default and only reports. Nothing is installed until an administrator [installs an update](#install-an-update).
 
-- **Dashboard.** A notice above the table announces a newer Collector release. A host that runs an older FastACME version shows the newer version next to its own. Both link to the release notes. The notice shows administrators a link to install the release.
+- **Dashboard.** A notice above the table announces a newer Collector release. A host that runs an older FastACME version shows the newer version next to its own. Both link to the release notes. For an eligible package, the notice shows administrators a link to install the release.
 - **Email.** The `update-available` [alert](alerts.md) goes to the recipients that chose it.
 - **Command line.** `status` shows the result of the last check, and `serve` logs each new release once.
 
@@ -284,6 +301,8 @@ If you need the API, [authorize a reader](api.md#authorize-one-reader) before en
 ```
 
 Without `on` or `off`, `update-check` checks immediately and prints the result, even while the daily check is off. A running `serve` follows the setting within five minutes and needs no restart. In password mode, administrators have the same controls on the Settings page.
+
+The last attempt covers both products. Each product also shows its last successful check. If a check fails, the previous result is marked stale. Check again before installing a Collector update.
 
 The check needs outbound HTTPS to `github.com` and to the `githubusercontent.com` hosts that GitHub redirects downloads to. It downloads the [signed manifest](update-manifest.md) of the latest release and ignores it when the signature is not valid. The request contains the collector version in the `User-Agent` header and nothing about the hosts or certificates. Without internet access, turn the check off to keep the failed attempts out of the log.
 
@@ -302,9 +321,9 @@ The update takes a few minutes and performs these steps.
 1. Reads the [signed manifest](update-manifest.md) of the latest release and checks that the installed version can update to it directly.
 2. Downloads the package of the new version and the package of the installed version from GitHub. Each must match the digest in its signed manifest.
 3. Installs the new package. The collector and the dashboard stop for a part of this step. Reporting hosts repeat a report that was not acknowledged.
-4. Waits until the service has started and runs without a restart for 10 seconds. If the new version does not start within 90 seconds, the previous package is installed again.
+4. Checks the installed version. If the service was running before the update, it then has 90 seconds to become ready and must run without a restart for 10 seconds. If these checks fail, the previous package is installed again.
 
-If the computer stops during an update, the previous version is restored at the next start. The data, changed service options and drop-ins are kept. On Windows, the tray icon closes during the update and returns at the next sign-in. Start it earlier from the Start menu.
+If the computer stops before the update completes, the next start restores the previous version and repeats the checks. Recovery takes precedence over pending requests. Check the result before requesting another change. The data, changed service options and drop-ins are kept. On Windows, the tray icon closes during the update and returns at the next sign-in. Start it earlier from the Start menu.
 
 The collector service has no right to install software. It can only ask the separate update service for the latest signed release, and the update service refuses an older version, a repeated request and a package without a valid signature. No other program can be named in the request.
 
@@ -375,7 +394,7 @@ For direct access over a VPN, also set `--web-listen` to the private interface I
 & 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe' status --data 'C:\ProgramData\FastACME-Collector'
 ```
 
-Check the paired clients and dashboard certificate fingerprint, then restart the collector. Start the API task only if you used it previously. Restore the previous startup settings.
+Check the paired clients and dashboard certificate fingerprint, then restart the collector. Start the API task only if you used it previously. Restore the previous startup settings. Check the dashboard and [query the API](api.md#query-snapshots) from an authorized reader if it was active. Repeat after reboot, verifying that the same tasks start automatically.
 
 ### Upgrade on Debian and Ubuntu
 

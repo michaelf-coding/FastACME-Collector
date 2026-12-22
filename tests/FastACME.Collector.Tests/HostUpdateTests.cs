@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using FastACME.Collector;
 using FastACME.Reporting;
@@ -18,6 +19,9 @@ internal static class HostUpdateTests
         Payload();
         Arguments();
         Rules(Path.Combine(directory, "rules"));
+        History(Path.Combine(directory, "history"));
+        Delivery(Path.Combine(directory, "delivery"));
+        Downgrade(Path.Combine(directory, "downgrade"));
         Offline(Path.Combine(directory, "offline"));
         Several(Path.Combine(directory, "several"));
         await Site(Path.Combine(directory, "site"));
@@ -140,6 +144,131 @@ internal static class HostUpdateTests
         Check(store.QueueCommand(host.Id, "update", "", Passphrase).PreviousVersion == null, "no return to a prerelease");
     }
 
+    private static void History(string directory)
+    {
+        var clock = new TestClock();
+        var store = Store(directory, clock);
+        using var host = new Host(store, clock) { Version = "2.9.0", Capabilities = ["update", "renew"] };
+        host.Report();
+        var row = store.Rows().Single();
+        host.Version = "2.9.1";
+        host.Poll();
+        var current = row with { FastAcmeVersion = host.Version };
+        Check(store.Host(host.Id) is { FastAcmeVersion: "2.9.1" } view && view.ReceivedAt == row.LastUpdated &&
+            view.SeenAt == clock.UtcNow && store.Describe(host.Id).Contains("FastACME version: 2.9.1") &&
+            store.Rows().Single() == current && store.PublishedRows().Single() == current,
+            "poll updates the installed version without refreshing the certificate report");
+        Known(store, "2.10.0");
+        var update = store.QueueCommand(host.Id, "update", "", Passphrase);
+        Check(update.PreviousVersion == "2.9.1", "update records the version from the last poll");
+        host.Poll();
+        host.Finish(update.Sequence, "applied", "2.10.0");
+        Check(Rollback(store, host) == "2.9.1", "restore the version from the last poll");
+
+        // Even a 1.4 rewrite with identical values must supersede the richer snapshot.
+        string path = Directory.GetFiles(Path.Combine(directory, "state"), "commands-*.json").Single();
+        var legacy = ReadLegacy(path);
+        Check(legacy is { NextSequence: 2, Commands: [{ PreviousVersion: "2.9.1", Outcome.Status: "applied" }] },
+            "1.4 can read and undo an eligible update");
+        File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(legacy));
+        var older = new CollectorStore(directory, clock);
+        Check(older.Commands(host.Id) is [{ RollbackSafe: null }] && Rollback(older, host) == "2.9.1",
+            "earlier queues retain an applied update");
+        for (int i = 1; i <= 33; ++i)
+        {
+            var renew = store.QueueCommand(host.Id, "renew", "renewal-a", Passphrase);
+            store.CancelCommand(host.Id, renew.Sequence, out _);
+            if (i < 31) continue;
+            var reopened = new CollectorStore(directory, clock);
+            var commands = reopened.Commands(host.Id)!;
+            Check(commands.Count == 32 && commands[0].Sequence == (ulong)(i - 30), $"bounded history after {i} renewals");
+            Check(Rollback(reopened, host) == "2.9.1", $"rollback survives {i} renewals and a restart");
+        }
+        Check(Rollback(store, host) == "2.9.1" &&
+            store.QueueCommand(host.Id, "rollback", "", Passphrase).Detail == "2.9.1",
+            "queue a rollback after the update has left the history");
+    }
+
+    private static void Delivery(string directory)
+    {
+        var clock = new TestClock();
+        var store = Store(directory, clock);
+        using var host = new Host(store, clock);
+        host.Report();
+        Known(store, "2.9.0");
+        var update = store.QueueCommand(host.Id, "update", "", Passphrase);
+        host.Version = "2.8.1";
+        host.Poll();
+        host.Version = "2.9.0";
+        host.Poll();
+        host.Finish(update.Sequence, "applied", host.Version);
+        Check(Rollback(store, host) == "2.8.1", "first delivery captures a local change and retries keep the predecessor");
+
+        Known(store, "2.10.0", rollbackSafe: false);
+        var unsafeUpdate = store.QueueCommand(host.Id, "update", "", Passphrase);
+        host.Poll();
+        Known(store, "2.11.0");
+        host.Finish(unsafeUpdate.Sequence, "applied", "2.10.0");
+        var reopened = new CollectorStore(directory, clock);
+        Check(reopened.Queue(host.Id) is { LastProgramChange: { PreviousVersion: "2.9.0", RollbackSafe: false },
+            Commands: [_, { PreviousVersion: "2.9.0", RollbackSafe: false }] } && Rollback(reopened, host) == null,
+            "a newer release does not lift the rollback restriction");
+        string path = Directory.GetFiles(Path.Combine(directory, "state"), "commands-*.json").Single();
+        Check(ReadLegacy(path).Commands is [{ PreviousVersion: "2.8.1" }, { PreviousVersion: null, Outcome.Status: "applied" }],
+            "1.4 sees the refreshed predecessor only for the eligible update");
+        Reject(() => store.ExportCommand(host.Id, "rollback", ""), "cannot export a rollback forbidden by the applied release");
+    }
+
+    // The strict command file schema in Collector 1.4.0.
+    private sealed record LegacyQueue(ulong NextSequence, LegacyCommand[] Commands);
+    private sealed record LegacyCommand(ulong Sequence, string Action, string RenewalId, DateTimeOffset IssuedAt,
+        DateTimeOffset ExpiresAt, byte[] Payload, byte[] Signature, string? Detail = null, int Deliveries = 0,
+        CommandOutcome? Outcome = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousVersion = null);
+
+    private static LegacyQueue ReadLegacy(string path) =>
+        JsonSerializer.Deserialize<LegacyQueue>(File.ReadAllBytes(path), JsonSerializerOptions.Strict)!;
+
+    private static void Downgrade(string directory)
+    {
+        var clock = new TestClock();
+        var store = Store(directory, clock);
+        using var host = new Host(store, clock) { Capabilities = ["update", "renew"] };
+        host.Report();
+        Known(store, "2.9.0", rollbackSafe: false);
+        var update = store.QueueCommand(host.Id, "update", "", Passphrase);
+        store.QueueCommand(host.Id, "renew", "renewal-a", Passphrase);
+        string state = Path.Combine(directory, "state");
+        string path = Directory.GetFiles(state, "commands-*.json").Single();
+        var legacy = ReadLegacy(path);
+        Check(legacy is { NextSequence: 3, Commands: [{ PreviousVersion: null, Detail: "2.9.0" }, { Action: "renew" }] } &&
+            legacy.Commands[0].Payload.SequenceEqual(update.Payload) && legacy.Commands[0].Signature.SequenceEqual(update.Signature),
+            "1.4 can deliver the original signed update without offering rollback");
+
+        // An older collector cancels the renewal before the first update delivery.
+        legacy.Commands[1] = legacy.Commands[1] with { Outcome = new("cancelled", null, null, clock.UtcNow) };
+        File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(legacy));
+        Known(store, "2.10.0");
+        Check(host.Poll().Single().Version == "2.9.0", "1.4 cancellation supersedes the newer queue");
+        host.Finish(update.Sequence, "applied", "2.9.0");
+        Check(Rollback(store, host) == null && ReadLegacy(path).Commands[0].PreviousVersion == null,
+            "first delivery after a 1.4 rewrite cannot restore a prohibited rollback");
+
+        var next = store.QueueCommand(host.Id, "update", "", Passphrase);
+        host.Poll();
+        Known(store, "2.10.0", rollbackSafe: false);
+        host.Finish(next.Sequence, "applied", "2.10.0");
+        Known(store, "2.11.0");
+        Check(next is { Sequence: 3, RollbackSafe: true } && Rollback(store, host) == null &&
+            ReadLegacy(path).Commands[^1].PreviousVersion == null, "both readers honor a restriction learned at completion");
+
+        File.WriteAllText(path, """{"NextSequence":4,"Commands":null}""");
+        Check(new CollectorStore(directory, clock).Commands(host.Id) == null, "invalid queue cannot reuse a stale snapshot");
+        Reject(() => store.ExportCommand(host.Id, "update", ""), "invalid queue prevents a new command");
+        store.Revoke(host.Id);
+        Check(Directory.GetFiles(state, "commands-*").Length == 0, "revoke removes both queue formats");
+    }
+
     private static void Offline(string directory)
     {
         var clock = new TestClock();
@@ -168,9 +297,10 @@ internal static class HostUpdateTests
         second.Report();
         Known(store, "2.9.0");
         string unknown = Base64Url.EncodeToString(new byte[16]);
-        Test.Reject<PassphraseException>(() => store.QueueUpdates([first.Id], "wrong"), "wrong passphrase");
+        var version = new Version(2, 9, 0);
+        Test.Reject<PassphraseException>(() => store.QueueUpdates([first.Id], version, "wrong"), "wrong passphrase");
         Check(store.Commands(first.Id)!.Count == 0, "nothing queued with a wrong passphrase");
-        var results = store.QueueUpdates([second.Id, unknown, first.Id], Passphrase, TimeSpan.FromHours(3));
+        var results = store.QueueUpdates([second.Id, unknown, first.Id], version, Passphrase, TimeSpan.FromHours(3));
         Check(results.Count == 3 && results[0] is { Command: null, Problem: not null } && results[1] is { Command: null, Problem: not null } &&
             results[2] is { Problem: null, Command.Detail: "2.9.0" } && first.Poll().Single().Action == "update", "one refusal does not stop the others");
     }
@@ -178,7 +308,9 @@ internal static class HostUpdateTests
     private static async Task Site(string directory)
     {
         var clock = new TestClock();
-        var store = Store(directory, clock);
+        var storeClock = new CallbackClock(clock);
+        var dashboardClock = new CallbackClock(clock);
+        var store = Store(directory, storeClock);
         string setup = store.Accounts.ResetFirst();
         store.SetDashboardAuth("password");
         store.SetDashboardActions(true);
@@ -192,7 +324,7 @@ internal static class HostUpdateTests
         var log = new List<string>();
         var options = new Options("serve", directory, null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false);
         var checker = new UpdateChecker(store, clock, _ => { }, (product, _) => Task.FromResult(UpdateCheckTests.Manifest(product, "2.9.0")), "2.9.0");
-        await using var app = CollectorServer.Create(options, store, certificate, null, (line, _) => { lock (log) log.Add(line); }, clock,
+        await using var app = CollectorServer.Create(options, store, certificate, null, (line, _) => { lock (log) log.Add(line); }, dashboardClock,
             updates: checker);
         await app.StartAsync();
         using var user = new DashboardBrowser(app, certificate);
@@ -214,6 +346,17 @@ internal static class HostUpdateTests
             page.Contains("This host has not allowed remote updates."), "update page");
         page = await Get("/update?client=" + mail.Id);
         Check(page.Contains("Mail") && !page.Contains("Web &lt;1&gt;"), "page for one host");
+        Check(page.Contains("<p class=warn>Back up the FastACME configuration folder") && page.Contains("Reporting pauses") &&
+            !page.Contains("Rollback is unavailable"), "a rollback-safe release still warns about backup and downtime");
+        Known(store, "2.9.0", rollbackSafe: false);
+        page = await Get("/update");
+        Check(page.Contains("Rollback is unavailable after this update") && !page.Contains("restores the previous") &&
+            page.IndexOf("Rollback is unavailable", StringComparison.Ordinal) < page.IndexOf("name=passphrase", StringComparison.Ordinal) &&
+            page.Contains("Queue update</button>"), "warn before signing for a release that disallows rollback");
+        page = await Get("/update?client=" + plain.Id);
+        Check(!page.Contains("Queue update</button>") && !page.Contains("Back up the FastACME configuration folder"),
+            "no confirmation for a blocked host");
+        Known(store, "2.9.0");
         page = await Get("/host?client=" + web.Id);
         Check(page.Contains($"/update?client={web.Id}&amp;from=host\">Update this host") && !page.Contains("Return to version"), "host page");
         Check((await Get("/host?client=" + plain.Id)).Contains("This host has not allowed remote updates."), "reason on the host page");
@@ -256,6 +399,18 @@ internal static class HostUpdateTests
             store.Commands(web.Id)![^1] is { Action: "rollback", Detail: "2.8.0" } &&
             (await Get("/host?client=" + web.Id)).Contains("Return to FastACME 2.8.0"), "rollback queued");
 
+        using var first = new Host(store, clock, "Web");
+        using var second = new Host(store, clock, "Web");
+        first.Report();
+        second.Report();
+        var namesakes = new[] { first, second }.OrderBy(host => host.Id, StringComparer.Ordinal).ToArray();
+        page = await Get("/update");
+        Check(namesakes.All(host => page.Contains($"<label class=choice><input type=checkbox name=\"client-{host.Id}\" value=1 checked>" +
+            $"<span><bdi>Web</bdi> <code>{host.Id[..8]}</code>")), "update labels distinguish hosts with the same name and version");
+        Check((await Update("2.9.0", Passphrase, namesakes[1])).Status == HttpStatusCode.SeeOther &&
+            store.Commands(namesakes[0].Id) is [] && store.Commands(namesakes[1].Id) is [{ Action: "update" }],
+            "only the second Web host receives an update");
+
         // Without the private key on this host the page explains the way over the command line.
         string keyFile = Path.Combine(directory, "management", "management.key");
         File.Move(keyFile, keyFile + ".away");
@@ -277,10 +432,54 @@ internal static class HostUpdateTests
             Check(log.Any(line => line.Contains($"command 1 (update to 2.9.0) queued for {web.Id} by collector from ")) &&
                 log.Any(line => line.Contains($"command 2 (rollback to 2.8.0) queued for {web.Id} by collector from ")) &&
                 !log.Any(line => line.Contains(Passphrase)), "requests logged");
+        // After planning has read the queue, publish a new release when signing checks its pause.
+        plain.Capabilities = ["update"];
+        plain.Report();
+        string token = await user.Token("/update");
+        storeClock.Next = () => dashboardClock.Next = () => Known(store, "2.10.0");
+        var race = await user.Post("/update", new()
+        {
+            ["csrf"] = token, ["version"] = "2.9.0", ["passphrase"] = Passphrase, ["ttl"] = "24",
+            ["client-" + mail.Id] = "1", ["client-" + plain.Id] = "1"
+        });
+        Check(race.Status == HttpStatusCode.Conflict && race.Body.Contains("Update to FastACME 2.10.0") &&
+            race.Body.Contains("has changed since this page was opened") && store.Commands(mail.Id)!.Count == 1 &&
+            store.Commands(plain.Id)!.Count == 0, "release changed during signing queues nothing for any selected host");
+
+        // The host may also finish a different update while a rollback waits to be signed.
+        using var changing = new Host(store, clock);
+        changing.Report();
+        void Apply(string version)
+        {
+            Known(store, version);
+            var update = store.QueueCommand(changing.Id, "update", "", Passphrase);
+            changing.Poll();
+            changing.Finish(update.Sequence, "applied", version);
+        }
+        Apply("2.10.0");
+        token = await user.Token("/rollback?client=" + changing.Id);
+        storeClock.Next = () => dashboardClock.Next = () => Apply("2.11.0");
+        var stale = await user.Post("/rollback", new()
+        {
+            ["csrf"] = token, ["client"] = changing.Id, ["version"] = "2.8.0", ["passphrase"] = Passphrase, ["ttl"] = "24"
+        });
+        Check(stale.Status == HttpStatusCode.Conflict && stale.Body.Contains("Return to FastACME 2.10.0?") &&
+            store.Commands(changing.Id) is [{ Action: "update" }, { Action: "update" }],
+            "a changed rollback target needs fresh confirmation");
         await app.StopAsync();
     }
 
-    private static CollectorStore Store(string directory, TestClock clock)
+    private sealed class CallbackClock(TimeProvider clock) : TimeProvider
+    {
+        public Action? Next;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Exchange(ref Next, null)?.Invoke();
+            return clock.GetUtcNow();
+        }
+    }
+
+    private static CollectorStore Store(string directory, TimeProvider clock)
     {
         var store = new CollectorStore(directory, clock);
         store.Initialize(0);
@@ -288,12 +487,11 @@ internal static class HostUpdateTests
         return store;
     }
 
-    private static void Known(CollectorStore store, string version) => store.ChangeUpdates(state =>
-        state.With(UpdateManifest.FastAcme, new ProductState().With(UpdateCheckTests.Manifest(UpdateManifest.FastAcme, version),
-            DateTimeOffset.UnixEpoch)));
+    private static void Known(CollectorStore store, string version, bool rollbackSafe = true) => store.ChangeUpdates(state =>
+        state.With(UpdateManifest.FastAcme, new ProductState().With(
+            UpdateCheckTests.Manifest(UpdateManifest.FastAcme, version, rollbackSafe: rollbackSafe), DateTimeOffset.UnixEpoch)));
 
-    private static string? Rollback(CollectorStore store, Host host) =>
-        CollectorStore.RollbackTarget(store.Host(host.Id)!, store.Updates(), store.Commands(host.Id));
+    private static string? Rollback(CollectorStore store, Host host) => store.RollbackTarget(store.Host(host.Id)!);
 
     // A paired host that allows remote updates.
     private sealed class Host(CollectorStore store, TestClock clock, string? label = null) : IDisposable

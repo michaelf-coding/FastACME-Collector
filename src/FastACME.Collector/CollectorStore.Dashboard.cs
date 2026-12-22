@@ -18,7 +18,7 @@ internal sealed record CertificateFacts(string Fingerprint, DateTime ExpiresAt, 
 internal sealed partial class CollectorStore
 {
     private readonly Dictionary<string, ((DateTime, long) Stamp, HostView? Host)> hostCache = new();
-    private readonly Dictionary<string, ((DateTime, long) Stamp, QueuedCommand[]? Commands)> queueCache = new();
+    private readonly Dictionary<string, ((DateTime, long) Stamp, CommandQueue? Queue)> queueCache = new();
 
     // Every client in ID order. Client files are parsed again only when they change.
     public IReadOnlyList<HostView> Hosts()
@@ -34,8 +34,7 @@ internal sealed partial class CollectorStore
                 if (!hostCache.TryGetValue(name, out var entry) || entry.Stamp != stamp)
                 {
                     var fresh = ReadClient(name) is { } client ? View(client) : null;
-                    bool settled = clients.Stamp(name) == stamp && DateTime.UtcNow - stamp.Modified > TimeSpan.FromSeconds(2);
-                    hostCache[name] = entry = (settled ? stamp : default, fresh);
+                    hostCache[name] = entry = (clients.StableStamp(name, stamp), fresh);
                 }
                 if (entry.Host != null)
                     hosts.Add(entry.Host);
@@ -62,7 +61,9 @@ internal sealed partial class CollectorStore
 
     // Commands of one client, oldest first, with expiry applied. Null when the queue file cannot be
     // read. Queue files are parsed again only when they change.
-    public IReadOnlyList<QueuedCommand>? Commands(string id)
+    public IReadOnlyList<QueuedCommand>? Commands(string id) => Queue(id)?.Commands;
+
+    internal CommandQueue? Queue(string id)
     {
         string name = QueueName(id);
         lock (rowLock)
@@ -70,21 +71,21 @@ internal sealed partial class CollectorStore
             var stamp = files.Stamp(name);
             if (!queueCache.TryGetValue(name, out var entry) || entry.Stamp != stamp)
             {
-                QueuedCommand[]? fresh;
+                CommandQueue? fresh;
                 try
                 {
-                    fresh = [.. ReadQueue(id).Commands.OrderBy(c => c.Sequence)];
+                    fresh = ReadQueue(id);
+                    fresh = fresh with { Commands = [.. fresh.Commands.OrderBy(c => c.Sequence)] };
                 }
                 catch (CollectorException)
                 {
                     fresh = null;
                 }
-                bool settled = files.Stamp(name) == stamp && DateTime.UtcNow - stamp.Modified > TimeSpan.FromSeconds(2);
                 if (queueCache.Count >= 4096)
                     queueCache.Clear();
-                queueCache[name] = entry = (settled ? stamp : default, fresh);
+                queueCache[name] = entry = (files.StableStamp(name, stamp), fresh);
             }
-            return entry.Commands == null ? null : new CommandQueue(0, entry.Commands).CloseExpired(time.GetUtcNow()).Commands;
+            return entry.Queue?.CloseExpired(time.GetUtcNow());
         }
     }
 

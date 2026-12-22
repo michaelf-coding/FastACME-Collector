@@ -2,6 +2,8 @@
 
 The optional `api` process reads the certificate rows that `serve` publishes from the latest snapshots. It needs no access to client secrets or the management key. It exposes one HTTPS endpoint and uses mutual TLS. Every authorized reader can see **all** rows. The website filter provides no access control.
 
+Once Collector saves a report, it acknowledges the host even if the API copy fails to update. The API can temporarily show older rows or omit a new host. The `serve` process logs the failure, retries publication every 30 seconds using the latest saved report, and rebuilds the rows at startup.
+
 Keep the default `127.0.0.1:49743` listener or bind a specific VPN address. The Linux unit allows loopback traffic only. When `--listen` selects another address, change `IPAddressAllow=` in the unit to the reader networks. The API accepts loopback, RFC 1918 IPv4, `100.64.0.0/10` and IPv6 unique-local addresses for both the listener and peers. It rejects wildcard and public binds. **TCP can still respond to connection attempts before TLS authentication.** Use a VPN and firewall rules that drop traffic from other interfaces and sources. Do not publish the port through NAT or a public proxy.
 
 ## Authorize one reader
@@ -67,7 +69,7 @@ curl --noproxy localhost --connect-to localhost:49743:10.8.0.5:49743 \
   https://localhost:49743/api/v1/certificates
 ```
 
-A successful GET returns a JSON array, sorted by website, then client ID and expiry, so repeated queries return rows in the same order. Times are in UTC. `lastUpdated` is the collector's receipt time. `clientId` identifies the reporting host, as shown by `status`, and `clientLabel` is the host label set with `key --label` or `label`, or `null`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. The `website` filter uses the [same website rules as reports](protocol.md#text-fields). A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
+A successful GET returns a JSON array, sorted by website, then client ID and expiry, so repeated queries return rows in the same order. Times are in UTC. `lastUpdated` is the time the collector received the last certificate report. A management poll can change `fastAcmeVersion` without changing `lastUpdated`. `clientId` identifies the reporting host, as shown by `status`, and `clientLabel` is the host label set with `key --label` or `label`, or `null`. Multiple reports can contain the same website. Readers that parse the response should ignore properties they do not recognize, because later versions may add more. The `website` filter uses the [same website rules as reports](protocol.md#text-fields). A missing site returns `[]`. A literal `*.example.org` matches only that stored value. Empty, repeated, malformed and unknown filters return HTTP 400.
 
 ```json
 [

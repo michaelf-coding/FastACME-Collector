@@ -13,7 +13,8 @@ internal static class Dashboard
     public static string Render(IReadOnlyList<DashboardRow> rows) => Render(rows, DateTimeOffset.UtcNow);
 
     internal static string Render(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice = null,
-        int staleHours = DefaultStaleHours, UpdateState? updates = null, AvailableUpdate? collector = null, string? hint = null)
+        int staleHours = DefaultStaleHours, UpdateState? updates = null, AvailableUpdate? collector = null, string? hint = null,
+        IEnumerable<DateTimeOffset>? reports = null)
     {
         now = now.ToUniversalTime();
         var staleAfter = TimeSpan.FromHours(staleHours);
@@ -22,7 +23,8 @@ internal static class Dashboard
             AppendNotice(above, new(hint, "info"));
         if (collector != null)
             AppendNotice(above, UpdateNotice(collector));
-        foreach (var text in Notices(rows, now, notice, staleAfter))
+        reports ??= rows.DistinctBy(row => row.ClientId).Select(row => row.LastUpdated);
+        foreach (var text in Notices(reports, now, notice, staleAfter))
             AppendNotice(above, new(text));
         var html = new StringBuilder(above.Length == 0 ? Template : Template.Replace("<main>", above + "<main>"));
         foreach (var row in Ordered(rows))
@@ -59,15 +61,15 @@ internal static class Dashboard
     }
 
     // The caller's notice, then a count of the hosts whose latest report is older than the limit.
-    internal static List<string> Notices(IReadOnlyList<DashboardRow> rows, DateTimeOffset now, string? notice,
+    internal static List<string> Notices(IEnumerable<DateTimeOffset> reports, DateTimeOffset now, string? notice,
         TimeSpan staleAfter)
     {
-        int quiet = rows.Where(r => now - r.LastUpdated > staleAfter).Select(r => r.ClientId).Distinct().Count();
+        int quiet = reports.Count(received => now - received > staleAfter);
         var notices = new List<string>();
         if (notice != null) notices.Add(notice);
         if (quiet > 0)
             notices.Add($"{quiet} {(quiet == 1 ? "host has" : "hosts have")} not reported for more than " +
-                $"{Duration(staleAfter)}. Their rows may be out of date.");
+                $"{Duration(staleAfter)}. Certificate information may be out of date.");
         return notices;
     }
 

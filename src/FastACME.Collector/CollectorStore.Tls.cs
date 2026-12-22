@@ -23,6 +23,7 @@ internal sealed partial class CollectorStore
     public const int DefaultDays = 730;
     public const int MaxDays = 825; // Apple platforms reject server certificates valid for longer.
     private const string PreferencesFile = "settings.json";
+    private const string PendingModeFile = "dashboard-mode-pending";
     private const string NextCertificateFile = "dashboard-next.pfx";
     private const string PendingKeyFile = "dashboard-pending.key";
     private const string ServerAuthentication = "1.3.6.1.5.5.7.3.1";
@@ -70,7 +71,19 @@ internal sealed partial class CollectorStore
     public string? Origin => Modes().Origin;
 
     // True while nobody has chosen an access mode, neither with a command nor with the setup.
-    public bool ModeUndecided => !files.Exists(PreferencesFile);
+    public bool ModeUndecided => !files.Exists(PreferencesFile) || files.Exists(PendingModeFile);
+
+    // Earlier versions reject unknown settings and an existing local mode may be intentional.
+    // Mark only new settings created before the first mode choice. Callers hold the state lock.
+    private void WritePreferences(Preferences preferences, bool choseMode = false)
+    {
+        if (!choseMode && !files.Exists(PreferencesFile))
+            files.Write(PendingModeFile, []);
+        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(preferences));
+        RefreshModes();
+        if (choseMode)
+            files.Delete(PendingModeFile);
+    }
 
     // Reads the stored mode again at the next request instead of within a second.
     public void RefreshModes()
@@ -103,8 +116,7 @@ internal sealed partial class CollectorStore
         var current = ReadPreferences();
         if (mode == "local" && current.DashboardActions)
             throw new CollectorException("Dashboard actions need password mode. Run dashboard-actions off first.");
-        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardAuth = mode }));
-        lock (cacheLock) nextModeRefresh = 0;
+        WritePreferences(current with { DashboardAuth = mode }, choseMode: true);
     }
 
     // Turns on password mode and dashboard actions for a collector without an administrator and returns
@@ -112,7 +124,7 @@ internal sealed partial class CollectorStore
     public (string Address, string? User) SetUpDashboard()
     {
         ReadIdentity();
-        string address = Origin ?? DashboardAddress() ?? DefaultDashboardAddress;
+        string address = DashboardLaunch.Resolve(Origin, DashboardAddress() ?? DefaultDashboardAddress);
         if (!Accounts.NeedsSetup())
         {
             SetDashboardAuth("password");
@@ -133,27 +145,19 @@ internal sealed partial class CollectorStore
         if (enabled && (current.DashboardAuth != "password" || !Accounts.HasAdministrator()))
             throw new CollectorException(
                 "Dashboard actions need password mode and an administrator. Run setup first.");
-        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(current with { DashboardActions = enabled }));
-        lock (cacheLock) nextModeRefresh = 0;
+        WritePreferences(current with { DashboardActions = enabled });
     }
 
     // Sets or clears the address that passkeys belong to. Returns the stored form of the address.
     public string? SetDashboardOrigin(string? address)
     {
-        string? normal = null;
-        if (address != null)
-        {
-            if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-                uri.UserInfo.Length > 0 || uri.PathAndQuery != "/" || uri.Fragment.Length > 0 ||
-                uri.HostNameType != UriHostNameType.Dns)
-                throw new CollectorException("Use an address such as https://collector.example.net:9443, with a host " +
-                    "name and without a path. Passkeys do not work with IP addresses.");
-            normal = $"https://{uri.IdnHost.ToLowerInvariant()}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}";
-        }
+        string? normal = DashboardLaunch.NormalizeOrigin(address);
+        if (address != null && normal == null)
+            throw new CollectorException("Use an address such as https://collector.example.net:9443, with a host " +
+                "name and without a path. Passkeys do not work with IP addresses.");
         ReadIdentity();
         using var guard = files.Lock();
-        files.Write(PreferencesFile, JsonSerializer.SerializeToUtf8Bytes(ReadPreferences() with { DashboardOrigin = normal }));
-        lock (cacheLock) nextModeRefresh = 0;
+        WritePreferences(ReadPreferences() with { DashboardOrigin = normal });
         return normal;
     }
 
@@ -277,15 +281,16 @@ internal sealed partial class CollectorStore
     }
 
     // Fingerprint, expiry and names of the active certificate, and of a staged one if present.
-    public string CertificateStatus() => CertificateStatus(files.Read(CertificateFile), includeStaged: true);
+    public string CertificateStatus() => CertificateStatus(files.Read(CertificateFile),
+        files.Exists(NextCertificateFile) ? files.Read(NextCertificateFile) : null);
 
-    private string CertificateStatus(byte[] active, bool includeStaged)
+    private string CertificateStatus(byte[] active, byte[]? staged = null, bool includePending = true)
     {
         var text = new StringBuilder();
         Append(text, "Dashboard certificate", active);
-        if (includeStaged && files.Exists(NextCertificateFile))
-            Append(text, "Staged certificate", files.Read(NextCertificateFile));
-        if (files.Exists(PendingKeyFile))
+        if (staged != null)
+            Append(text, "Staged certificate", staged);
+        if (includePending && files.Exists(PendingKeyFile))
             text.AppendLine("A signing request is pending. Install its certificate with import-cert --cert FILE.");
         return text.ToString();
     }
@@ -327,16 +332,40 @@ internal sealed partial class CollectorStore
     {
         ReadIdentity();
         using var guard = files.Lock();
-        TrackWindowsKeys();
+        bool inherited = names == null;
         if (names == null)
         {
-            using var current = LoadCertificate();
+            using var current = X509CertificateLoader.LoadPkcs12(files.Read(CertificateFile), null,
+                X509KeyStorageFlags.EphemeralKeySet);
             names = Names(current).ToArray();
         }
-        files.Write(stage ? NextCertificateFile : CertificateFile, SelfSigned(time.GetUtcNow(), days, names));
-        if (!stage) files.Delete(NextCertificateFile);
+        byte[] identity = SelfSigned(time.GetUtcNow(), days, names, inherited);
+        TrackWindowsKeys(identity);
+        return InstallCertificate(identity, stage);
+    }
+
+    // Prepare the status before committing. Once the rename succeeds, a locked obsolete file
+    // must not report a failed switch or prevent the operator from seeing the new fingerprint.
+    private string InstallCertificate(byte[] identity, bool stage, bool pending = false)
+    {
+        string status = stage
+            ? CertificateStatus(files.Read(CertificateFile), identity, includePending: !pending)
+            : CertificateStatus(identity, includePending: !pending);
+        files.Write(stage ? NextCertificateFile : CertificateFile, identity);
+        if (!stage && !TryDelete(NextCertificateFile))
+            status += "Warning: The previous staged certificate could not be removed. " +
+                "Replace it with --stage before using --activate." + Environment.NewLine;
+        if (pending && !TryDelete(PendingKeyFile))
+            status += "Warning: The pending key could not be removed. " +
+                "Run new-csr before requesting another certificate." + Environment.NewLine;
         TrackWindowsKeys();
-        return CertificateStatus();
+        return status;
+
+        bool TryDelete(string file)
+        {
+            try { files.Delete(file); return true; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        }
     }
 
     public string ActivateCertificate()
@@ -351,7 +380,7 @@ internal sealed partial class CollectorStore
         try
         {
             string? warning = CheckIdentity(staged, time.GetUtcNow());
-            status = CertificateStatus(staged, includeStaged: false) +
+            status = CertificateStatus(staged) +
                 (warning == null ? "" : warning + Environment.NewLine);
         }
         catch (Exception e) when (e is CryptographicException or ArgumentException)
@@ -363,10 +392,20 @@ internal sealed partial class CollectorStore
         return status;
     }
 
-    private static byte[] SelfSigned(DateTimeOffset now, int days, string[] names)
+    private static byte[] SelfSigned(DateTimeOffset now, int days, string[] names, bool inherited = false)
     {
         if (days is < 1 or > MaxDays)
             throw new CollectorException($"Certificate validity must be between 1 and {MaxDays} days.");
+        X509Extension alternatives;
+        try
+        {
+            alternatives = AlternativeNames(["localhost", "127.0.0.1", "::1", .. names]).Build();
+        }
+        catch (CollectorException e) when (inherited)
+        {
+            throw new CollectorException($"Cannot keep the current certificate names. {e.Message}{Environment.NewLine}" +
+                "Run renew-cert --name HOST and repeat --name for each DNS name or IP address to keep.");
+        }
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
@@ -375,7 +414,7 @@ internal sealed partial class CollectorStore
         {
             new(ServerAuthentication)
         }, false));
-        request.CertificateExtensions.Add(AlternativeNames(["localhost", "127.0.0.1", "::1", .. names]).Build());
+        request.CertificateExtensions.Add(alternatives);
         // Allow for clock skew where the total validity can still fit within MaxDays.
         var start = days == MaxDays ? now : now - Protocol.ClockSkew;
         using var certificate = request.CreateSelfSigned(start, now.AddDays(days));
@@ -473,11 +512,7 @@ internal sealed partial class CollectorStore
             string? warning = Validate(candidate, now);
             byte[] identity = candidate.Export(X509ContentType.Pfx)!;
             CheckIdentity(identity);
-            files.Write(stage ? NextCertificateFile : CertificateFile, identity);
-            if (!stage) files.Delete(NextCertificateFile);
-            if (pending) files.Delete(PendingKeyFile);
-            TrackWindowsKeys();
-            return CertificateStatus() + (warning == null ? "" : warning + Environment.NewLine);
+            return InstallCertificate(identity, stage, pending) + (warning == null ? "" : warning + Environment.NewLine);
         }
         finally
         {
@@ -666,6 +701,7 @@ internal sealed class CertificateSource : IDisposable
 {
     private readonly CollectorStore store;
     private readonly Action<string>? log;
+    private readonly TimeProvider time;
     private readonly object gate = new();
     private X509Certificate2Collection identity;
     private SslStreamCertificateContext context;
@@ -674,28 +710,27 @@ internal sealed class CertificateSource : IDisposable
     private (DateTime Modified, long Length)? warned;
     private long nextCheck;
 
-    public CertificateSource(CollectorStore store, Action<string>? log = null)
+    public CertificateSource(CollectorStore store, Action<string>? log = null, TimeProvider? clock = null)
     {
         this.store = store;
         this.log = log;
+        time = clock ?? TimeProvider.System;
         stamp = store.CertificateStamp();
         identity = store.LoadIdentity();
         context = Context(identity);
     }
 
-    public X509Certificate2 Leaf
-    {
-        get { lock (gate) return identity[0]; }
-    }
+    public X509Certificate2 Leaf => Current().TargetCertificate;
 
-    // Called for every new connection. The file is checked at most once per second.
+    // Connections and scheduled expiry checks share the same one-second reload interval.
     public SslStreamCertificateContext Current()
     {
         lock (gate)
         {
-            if (Stopwatch.GetTimestamp() < nextCheck)
+            long now = time.GetTimestamp();
+            if (now < nextCheck)
                 return context;
-            nextCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            nextCheck = now + time.TimestampFrequency;
             var current = default((DateTime Modified, long Length));
             try
             {

@@ -11,7 +11,7 @@ internal static class DashboardAlertTests
 {
     private const string RelayPassword = "relay-password-1";
 
-    private sealed class Transport : IMailTransport
+    internal sealed class Transport : IMailTransport
     {
         public List<(string To, string? Password, MimeMessage Message)> Sent { get; } = [];
         public Exception? Failure { get; set; }
@@ -183,7 +183,8 @@ internal static class DashboardAlertTests
         page = await Get("/settings/alerts/add");
         Check(page.Status == 200 && AlertCatalog.Types.All(type => page.Body.Contains(
                 $"name={type.Id} value={type.Default.ToString().ToLowerInvariant()} checked")) &&
-            page.Body.Contains("Web &lt;1&gt;") && page.Body.Contains($"name=client-{ids[2]} ") && !page.Body.Contains(unused),
+            page.Body.Contains("Web &lt;1&gt;") && page.Body.Contains($"name=client-{ids[2]} value=1><span><code>{ids[2]}</code>") &&
+            !page.Body.Contains(unused),
             "new recipient starts with the defaults and lists paired hosts");
         (string, string)[] Choices(string address, params (string, string)[] more) =>
             [("address", address), ("scope", "all"), ("certificate-due", "instant"), ("host-stale", "digest"),
@@ -232,7 +233,10 @@ internal static class DashboardAlertTests
         // Turning alerts on and off.
         Check((await Post("/settings/alerts/switch", ("alerts", "on"))).Location == "/settings/alerts?done=alerts-on" && alerts.Load().Enabled,
             "alerts on");
+        alerts.Files.Write(AlertService.RuntimeFile, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            AlertRuntime.Empty with { DroppedAlerts = 5 }, AlertStore.Json));
         page = await Get("/settings/alerts");
+        Check(page.Body.Contains("Alerts dropped at queue limits since alerts were enabled: 5"), "show queue loss");
         Check(page.Body.Contains("Turn alerts off") && page.Body.Contains("ops@example.net") && page.Body.Contains("Confirmed"),
             "alerts page");
         Check((await Get("/settings")).Body.Contains("1 confirmed"), "settings card counts recipients");
@@ -315,7 +319,8 @@ internal static class DashboardAlertTests
         string password = store.Accounts.ResetFirst();
         string viewerPassword = store.Accounts.Add("dana", Account.ViewerRole, "dana@example.net");
         store.SetDashboardAuth("password");
-        string web = Pair(store, clock, "Web"), portal = Pair(store, clock, "Portal");
+        var namesakes = new[] { Pair(store, clock, "Web"), Pair(store, clock, "Web") }.Order(StringComparer.Ordinal).ToArray();
+        string web = namesakes[1], otherWeb = namesakes[0];
         var alerts = new AlertStore(directory);
         var mail = new Transport();
         var log = new List<string>();
@@ -357,6 +362,9 @@ internal static class DashboardAlertTests
                 $"name={type.Id} value={type.Default.ToString().ToLowerInvariant()} checked")) &&
             !page.Body.Contains("name=delivery-failed") && page.Body.Contains("These are the defaults.") && Dana().Alerts == null,
             "personal alerts start with the defaults");
+        Check(namesakes.All(id => page.Body.Contains($"<label class=tick><input type=checkbox name=client-{id} value=1>" +
+            $"<span><bdi>Web</bdi> <code>{id[..8]}</code></span></label>")),
+            "alert labels distinguish hosts with the same name");
         Check((await admin.Get(choose)).Body.Contains("name=delivery-failed"), "administrators can choose every alert");
         page = await dana.Submit(choose, choose, ("scope", "all"), ("preset", "all"));
         Check(page.Status == HttpStatusCode.OK && page.Body.Contains("Choices filled in.") && Dana().Alerts == null, "filled in, not saved");
@@ -367,7 +375,7 @@ internal static class DashboardAlertTests
         var saved = await dana.Submit(choose, choose, ("scope", "some"), ("client-" + web, "1"), ("host-stale", "instant"),
             ("certificate-renewed", "digest"), ("delivery-failed", "instant"), ("certificate-due", "off"));
         Check(saved.Location == "/settings/profile?done=my-alerts" && Dana().Alerts is { Events.Count: 2, Hosts: [var only] } &&
-            only == web && Dana().Alerts!.Events["certificate-renewed"] == Delivery.Digest, "personal choices saved");
+            only == web && Dana().Alerts!.Events["certificate-renewed"] == Delivery.Digest, "personal choices include only the second Web host");
         page = await dana.Get(saved.Location!);
         Check(page.Body.Contains("1 alert immediately, 1 in the daily summary") && page.Body.Contains("1 selected host"), "profile summary");
         Check(Regex.IsMatch(File.ReadAllText(Path.Combine(directory, StateFiles.Accounts, "user-dana.json")),
@@ -392,10 +400,10 @@ internal static class DashboardAlertTests
         Check((await dana.Get(confirm)).Location == "/settings/profile", "nothing left to confirm");
 
         // Routing: host filter, both kinds of recipient at one address, roles and disabled accounts.
-        Check(Routed(stale, stale with { ClientId = portal }).Outbox is [{ To: "dana@example.net", Events.Length: 1 }], "personal host filter");
+        Check(Routed(stale, stale with { ClientId = otherWeb }).Outbox is [{ To: "dana@example.net", Events.Length: 1 }], "personal host filter");
         alerts.Update(s => s with { Recipients = [new("Dana@example.net", true, new() { ["host-stale"] = Delivery.Digest })] });
-        var both = Routed(stale, stale with { ClientId = portal });
-        Check(both.Outbox is [{ Events.Length: 1 }] && both.Digest.Single().Value is [{ ClientId: var other }] && other == portal,
+        var both = Routed(stale, stale with { ClientId = otherWeb });
+        Check(both.Outbox is [{ Events.Length: 1 }] && both.Digest.Single().Value is [{ ClientId: var other }] && other == otherWeb,
             "one address with two entries receives each alert once");
         alerts.Update(s => s with { Recipients = [] });
         Check((await admin.Get("/settings/alerts")).Body.Contains("1 dashboard user also receives"), "administrators see the number of users");
@@ -479,7 +487,7 @@ internal static class DashboardAlertTests
         await app.StopAsync();
     }
 
-    private static string Pair(CollectorStore store, TestClock clock, string? label)
+    internal static string Pair(CollectorStore store, TestClock clock, string? label)
     {
         string id = store.IssueKey(label).Split('.')[2];
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);

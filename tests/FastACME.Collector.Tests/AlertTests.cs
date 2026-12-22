@@ -41,6 +41,7 @@ internal static class AlertTests
         await Service(Path.Combine(data, "service"), TimeZoneInfo.Utc);
         await Service(Path.Combine(data, "west"),
             TimeZoneInfo.CreateCustomTimeZone("UTC-08", TimeSpan.FromHours(-8), "UTC-08", "UTC-08"));
+        await Reset(Path.Combine(data, "reset"));
         await Cli(Path.Combine(data, "cli"));
     }
 
@@ -152,7 +153,7 @@ internal static class AlertTests
             Row("www.a.example.org", now.AddDays(6), last: failed), Row("b.example.org", start.AddDays(60), "r2"))];
         (events, state) = AlertMonitor.Evaluate(state, views, now.AddMinutes(5), stale, due);
         Check(events.Count == 1 && events[0].Type == "renewal-failed" && events[0].Detail.Contains("2 attempts in a row"),
-            "scheduled renewal failure");
+            "latest renewal attempt failed");
         (events, state) = AlertMonitor.Evaluate(state, views, now.AddMinutes(6), stale, due);
         Check(events.Count == 0, "same failure reported once");
 
@@ -336,7 +337,7 @@ internal static class AlertTests
         Check(runtime.Outbox.Length == 1 && runtime.Outbox[0].Attempts == 1 &&
             runtime.LastError!.Contains("relay unavailable"), "failure queued");
         await service.TickAsync(CancellationToken.None);
-        Check(AlertService.LoadRuntime(alerts).Outbox[0].Attempts == 1, "backoff respected");
+        Check(AlertService.LoadRuntime(alerts).Outbox is [{ Attempts: 1 }], "backoff respected");
         transport.Failure = null;
         clock.UtcNow = clock.UtcNow.AddMinutes(2);
         await service.TickAsync(CancellationToken.None);
@@ -364,8 +365,9 @@ internal static class AlertTests
         await service.TickAsync(CancellationToken.None);
         Check(transport.Sent.Any(m => m.To == "web@example.net" && m.Message.TextBody!.Contains("could not be delivered")),
             "dropped mail reported to other recipients");
-        Check(AlertService.LoadRuntime(alerts).Outbox.All(m => m.To != "ops@example.net" ||
-            m.Events.All(e => e.Type == "delivery-failed")), "dropped mail removed");
+        Check(AlertService.LoadRuntime(alerts).Outbox is
+            [{ To: "ops@example.net", Attempts: 1, Events: [{ Type: "certificate-expired" }] }],
+            "old mail removed while the new expiry keeps its own retry");
 
         // Hourly limit merges a backlog.
         var limit = AlertService.Route(AlertRuntime.Empty with
@@ -383,6 +385,76 @@ internal static class AlertTests
         alerts.Update(s => s with { Enabled = false });
         await service.TickAsync(CancellationToken.None);
         Check(!AlertService.LoadRuntime(alerts).Monitor.Baselined, "baseline reset when off");
+    }
+
+    private static async Task Reset(string data)
+    {
+        var clock = new TestClock();
+        var store = new CollectorStore(data, clock);
+        store.Initialize(0);
+        string id = DashboardAlertTests.Pair(store, clock, "Web");
+        var alerts = new AlertStore(data);
+        var transport = new Transport();
+        var editor = new AlertEditor(store, alerts, transport, clock);
+        AlertService Worker() => new(store, new AlertStore(data), transport, clock, TimeSpan.FromHours(48),
+            () => null, _ => { });
+        var service = Worker();
+        void Refuse(int count)
+        {
+            for (int i = 0; i < count; i++)
+                service.RecordRefusal(id, "old");
+        }
+        var relay = new SmtpSettings("mail.example.net", 587, SmtpSecurity.StartTls, "alerts@example.net");
+        const string address = "ops@example.net";
+        alerts.Update(s => s with
+        {
+            Smtp = relay, DigestHour = 0, Recipients = [new(address, true, AlertCatalog.Defaults())]
+        });
+        for (int i = 0; i < 2; i++)
+        {
+            await service.TickAsync(default);
+            Refuse(100);
+            Check(service.RefusalCounts(clock.UtcNow).Count == 0, "refusals ignored when alerts are disabled");
+        }
+        editor.Switch(true);
+        await service.TickAsync(default);
+        Check(transport.Sent.Count == 0, "disabled refusals do not cross an enable");
+        Refuse(100);
+        Check(service.RefusalCounts(clock.UtcNow).GetValueOrDefault(id) == AlertMonitor.RefusalThreshold,
+            "refusal history retains only the timestamps needed for the threshold");
+        clock.UtcNow += TimeSpan.FromMinutes(59);
+        Refuse(2);
+        clock.UtcNow += TimeSpan.FromMinutes(2);
+        Check(service.RefusalCounts(clock.UtcNow).GetValueOrDefault(id) == 2, "old refusal timestamps expire");
+        Refuse(1);
+        await service.TickAsync(default);
+        Check(transport.Sent.Count == 1 && transport.Text(0).Contains("being refused"), "recent refusals still alert");
+
+        void Queue()
+        {
+            var now = clock.UtcNow;
+            var runtime = service.LoadRuntime() with
+            {
+                LastDigest = null,
+                Digest = new() { [address] = [new("certificate-renewed", id, "old", "old", "", now)] },
+                Outbox = [new(address, [new("host-stale", id, "old", "old", "", now)], false, 0, now, now)]
+            };
+            alerts.Files.Write(AlertService.RuntimeFile, JsonSerializer.SerializeToUtf8Bytes(runtime, AlertStore.Json));
+        }
+        Queue();
+        editor.Switch(false);
+        Refuse(3);
+        editor.Switch(true);
+        await service.TickAsync(default);
+        Check(transport.Sent.Count == 1 && service.LoadRuntime().Monitor.RefusalAlerts?.Count == 0,
+            "a quick off/on resets the queue, digest and refusal history together");
+
+        Queue();
+        editor.ClearRelay();
+        editor.SetRelay(relay, null);
+        editor.Switch(true);
+        await Worker().TickAsync(default);
+        Check(transport.Sent.Count == 1, "relay removal survives a restart before the next tick");
     }
 
     private sealed class FailingFor(string address, Transport inner) : IMailTransport

@@ -10,6 +10,7 @@ internal static class FileTests
     {
         var files = new StateFiles(data);
         files.Create();
+        CompatibleCopies(files);
         string path = Path.Combine(files.FolderPath, "client-00.json");
         files.Write("client-00.json", "one"u8.ToArray());
 
@@ -41,6 +42,35 @@ internal static class FileTests
         Check(File.Exists(legacy) && File.Exists(recovery), "ambiguous unprefixed files preserved");
         Check(File.Exists(recent) && File.Exists(unrelated) && File.Exists(path), "other files kept");
         Check(!Directory.EnumerateFiles(files.FolderPath, ".tmp-*").Any(f => f != recent), "no temporary file after writes");
+    }
+
+    private static void CompatibleCopies(StateFiles files)
+    {
+        const string name = "compatibility.json";
+        byte[] first = "{\"id\":1}"u8.ToArray(), second = "{\"id\":2}"u8.ToArray();
+        byte[] rich = "{\"id\":1,\"count\":7}"u8.ToArray(), newer = "{\"id\":2,\"count\":8}"u8.ToArray();
+        CompatibleState.Write(files, name, first, rich);
+        byte[] visible = files.Read(name);
+        Check(CompatibleState.Read(files, name).SequenceEqual(rich), "read the additional state");
+        Check(JsonDocument.Parse(visible).RootElement.EnumerateObject().Count() == 1, "legacy JSON omits new fields");
+
+        // Retain both snapshots, as if the process stopped just before publishing the second one.
+        byte[] previous = files.Read(name + ".details");
+        CompatibleState.Write(files, name, second, newer);
+        byte[] next = files.Read(name);
+        files.Write(name + ".details", previous);
+        files.Write(name, visible);
+        Check(CompatibleState.Read(files, name).SequenceEqual(rich), "uncommitted companion ignored");
+        files.Write(name, next);
+        Check(CompatibleState.Read(files, name).SequenceEqual(newer), "committed snapshot survives interrupted cleanup");
+        files.Write(name, second);
+        Check(CompatibleState.Read(files, name).SequenceEqual(second), "older writer can replace the same JSON fields");
+        CompatibleState.Write(files, name, first, rich);
+        CompatibleState.Write(files, name, second, second);
+        Check(CompatibleState.Read(files, name).SequenceEqual(second), "no extension needed for an ordinary record");
+        CompatibleState.Write(files, name, first, rich);
+        CompatibleState.Delete(files, name);
+        Check(!Directory.EnumerateFiles(files.FolderPath, name + "*").Any(), "remove both formats");
     }
 
     public static async Task Rotation(string data)
