@@ -1,6 +1,5 @@
 using System.Net;
 using System.Security.Cryptography;
-using System.Reflection;
 using FastACME.Updates;
 
 namespace FastACME.Collector;
@@ -117,7 +116,7 @@ internal static class Program
         }
         if (args is ["--version"])
         {
-            Console.WriteLine(Assembly.GetExecutingAssembly().GetName().Version!.ToString(3));
+            Console.WriteLine(UpdateState.InstalledCollector);
             return 0;
         }
 

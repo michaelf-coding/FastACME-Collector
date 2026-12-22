@@ -69,7 +69,7 @@ Each entry in `files` has these fields.
    }
    ```
 
-2. Push the version tag and approve the `release` environment. The workflow builds and attests the files, writes the manifest and creates a **draft** release.
+2. For a stable release, confirm the release line in `SECURITY.md` and keep the other supported lines until their support changes. Push the version tag and approve the `release` environment. If starting a manual run, use the same tag for the workflow ref and input, for example `gh workflow run release.yml --ref v1.4.0 -f tag=v1.4.0`. The workflow builds and attests the files, writes the manifest and creates a **draft** release.
 3. Verify the attestation of `update-manifest.json` against the release tag, sign the file with the release key and add `update-manifest.json.sig` to the draft.
 4. Publish the draft as the latest release. Programs read the manifest of the latest release only.
 
