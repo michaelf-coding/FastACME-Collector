@@ -37,8 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test the update manifest script
-        run: python3 -m unittest discover -s .github/scripts
+      - name: Test release and update manifest scripts
+        run: |
+          python3 -m unittest discover -s .github/scripts
+          python3 -m unittest discover -s .github/release-checks
 
   debian-package:
     name: Debian package

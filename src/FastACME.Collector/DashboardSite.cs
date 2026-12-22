@@ -266,7 +266,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
         if (page.Audience == Audience.Actions && !store.ActionsMode)
         {
             await Write(context, DashboardPages.Problem(view, "Dashboard actions are off",
-                "Turn them on with the dashboard-actions command to pair, label and revoke hosts and to queue renewals and updates."),
+                "Run dashboard-actions on to pair, label and revoke hosts and to queue or cancel renewals, FastACME updates and rollbacks on hosts."),
                 StatusCodes.Status404NotFound);
             return;
         }

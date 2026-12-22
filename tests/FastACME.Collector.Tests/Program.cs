@@ -473,6 +473,11 @@ static async Task CheckProcesses(string directory)
         return (await output).Trim();
     }
 
+    foreach (string host in new[] { "127.0.0.1", "127.0.0.2", "[::1]" })
+        Check(FastACME.Collector.Program.SetupTunnel(new Uri($"https://{host}:9555/setup/start?key=fixture")) ==
+            $"ssh -L 9555:{host}:9555 USER@THIS-HOST", $"setup forwards to the configured loopback listener {host}");
+    Check(FastACME.Collector.Program.SetupTunnel(new Uri("https://collector.example:9443/")) == null,
+        "no forwarding hint for a public dashboard origin");
     await Execute("init", "--port", "54321");
     var store = new CollectorStore(directory);
     Check(store.Settings().Port == 54321, "configured port");

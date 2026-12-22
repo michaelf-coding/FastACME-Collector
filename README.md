@@ -94,7 +94,7 @@ Rows appear in expiry order. Red marks expired certificates, amber marks certifi
 
 **Last updated** measures the time since the host's latest accepted report, in minutes, hours, or days and hours. Hosts report daily. A row older than 48 hours is marked amber and a notice above the table counts the hosts that have gone quiet. Change the threshold with `serve --stale-after HOURS`. An offline host leaves its previous snapshot visible. Check the live service separately to confirm which certificate it serves.
 
-The dashboard is read-only unless you turn on [dashboard actions](#dashboard-actions).
+[Dashboard actions](#dashboard-actions) control which host operations administrators can perform in the browser.
 
 Each new report replaces that host's entire snapshot, so an empty report clears its rows. A snapshot can contain up to 4,096 rows and 1 MiB of JSON. If any field fails the [text and website checks](docs/protocol.md#text-fields), Collector rejects the whole report.
 
@@ -175,13 +175,13 @@ Hosts with FastACME 2.9.0 or later that allow it can be updated from the collect
 
 ## Dashboard access and TLS
 
-By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. `setup` turns it on together with [dashboard actions](#dashboard-actions) and prints a link that creates the administrator `collector`. The Windows installer opens the link on its last page. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
+By default, anyone with loopback access can view the dashboard without a password. To keep this local mode on a new installation, skip `setup`. On shared hosts or behind a reverse proxy, enable password mode. For the first administrator, `setup` enables password mode and [dashboard actions](#dashboard-actions) and prints a link that creates the administrator `collector`. The Windows installer offers to open the link on its last page. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
 
 ```sh
 ./FastACME.Collector setup
 ```
 
-`setup` is not part of Collector 1.4.0. There, use `dashboard-key` and `dashboard-auth password` as described in [set up the first administrator](docs/sign-in.md#set-up-the-first-administrator).
+To enable sign-in without host controls on a new installation, run `dashboard-key` followed by `dashboard-auth password`. This also works on Collector 1.4.0, which predates `setup`. With an existing administrator, `setup` enables password mode and keeps the current actions setting. See [dashboard access mode](docs/certificates.md#dashboard-access-mode).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sign-in-dark.png">
@@ -190,11 +190,11 @@ By default, anyone with loopback access can view the dashboard without a passwor
 
 Administrators can add users, who either administer the dashboard or only view it. Passkeys need a host name that browsers trust. On Linux, an included fail2ban jail blocks addresses that repeatedly fail to sign in. See [sign in to the dashboard](docs/sign-in.md).
 
-The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports. The API never changes state, and the dashboard does so only with dashboard actions on.
+The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The read-only API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports.
 
 ### Dashboard actions
 
-In password mode you can let administrators make changes from the browser.
+In password mode, administrators can manage users, email alerts and [Collector updates](docs/deployment.md#install-an-update) even with dashboard actions off. To enable host controls, run this command.
 
 ```sh
 ./FastACME.Collector dashboard-actions on
@@ -205,7 +205,7 @@ In password mode you can let administrators make changes from the browser.
   <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="docs/screenshots/certificates.png">
 </picture>
 
-The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal or an update of FastACME also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
+The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Queuing renewals, FastACME updates or rollbacks on hosts also requires the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` disables these host controls. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">

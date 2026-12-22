@@ -39,7 +39,7 @@ internal sealed partial class CollectorStore
     // "local" serves loopback clients without a password. "password" requires it on every request.
     public string DashboardAuth() => ReadPreferences().DashboardAuth;
 
-    // True when the dashboard may change state. Actions are served only in password mode.
+    // Host controls are available only in password mode.
     public bool DashboardActions() => ReadPreferences() is { DashboardAuth: "password", DashboardActions: true };
 
     private Preferences ReadPreferences()
@@ -124,7 +124,7 @@ internal sealed partial class CollectorStore
         return ($"{address}{DashboardSite.SetupLinkPath}?key={key}", user);
     }
 
-    // Lets the dashboard change state: pair, label and revoke hosts, and queue or cancel commands.
+    // Lets administrators pair, label and revoke hosts and queue or cancel commands in the dashboard.
     public void SetDashboardActions(bool enabled)
     {
         ReadIdentity();

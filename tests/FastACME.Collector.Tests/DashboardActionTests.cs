@@ -15,7 +15,60 @@ internal static class DashboardActionTests
     public static async Task Run(string data)
     {
         Setting(Path.Combine(data, "setting"));
+        await Help(Path.Combine(data, "help"));
         await Site(Path.Combine(data, "site"));
+    }
+
+    private static async Task Help(string directory)
+    {
+        var store = new CollectorStore(directory);
+        store.Initialize(0);
+        async Task<string> Run(params string[] args)
+        {
+            var original = Console.Out;
+            var errors = Console.Error;
+            using var output = new StringWriter();
+            try
+            {
+                Console.SetOut(output);
+                Console.SetError(TextWriter.Null);
+                int code = await FastACME.Collector.Program.Main(args is ["--help"] ? args : [.. args, "--data", directory]);
+                Check(code == 0, "dashboard help flow: " + args[0]);
+                return output.ToString();
+            }
+            finally
+            {
+                Console.SetOut(original);
+                Console.SetError(errors);
+            }
+        }
+
+        string help = await Run("--help");
+        Check(help.Contains("host controls") && help.Contains("dashboard-actions off") &&
+            help.Contains("users, email alerts and Collector updates"), "help distinguishes host controls from administration");
+        Check(store.DashboardAuth() == "local" && !store.DashboardActions(), "help leaves the initial mode unchanged");
+        string setup = await Run("setup");
+        Check(setup.Contains("/setup/start?key=") && store.DashboardActions(), "initial setup enables host controls");
+        string disabled = await Run("dashboard-actions", "off");
+        Check(disabled.Contains("users, email alerts and Collector updates") && !store.DashboardActions(),
+            "turning off host controls explains the remaining administrator actions");
+        var now = DateTimeOffset.UtcNow;
+        store.Accounts.Change("collector", account => account with
+        {
+            Setup = null, Password = PasswordHash.Create("violet", now, 1000),
+            Authenticator = new(OneTimeCode.NewSecret(), now, 0), Recovery = new([], now)
+        });
+        await Run("dashboard-auth", "local");
+        Check(store.DashboardAuth() == "local", "local mode is available after turning off host controls");
+        Check(!(await Run("setup")).Contains("/setup/") && store.DashboardAuth() == "password" && !store.DashboardActions(),
+            "setup preserves the configured host controls for an existing administrator");
+        Check(await Run("--help") == help && !store.DashboardActions(), "help remains accurate for a configured dashboard");
+        directory += "-password";
+        store = new CollectorStore(directory);
+        store.Initialize(0);
+        await Run("dashboard-key");
+        await Run("dashboard-auth", "password");
+        Check(store.DashboardAuth() == "password" && !store.DashboardActions(), "sign-in without enabling host controls");
     }
 
     private static void Setting(string directory)

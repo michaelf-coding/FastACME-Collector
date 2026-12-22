@@ -11,15 +11,22 @@ These commands do not affect reporters. The reporting key and all pairings stay 
 | `local` | Default. Loopback requests need no password. Requests from other addresses receive `404`. |
 | `password` | Everyone [signs in](sign-in.md) with an account and a second step, including on loopback. |
 
+Choose one path on a new collector.
+
+- **Local access only.** Keep the default and skip `setup`.
+- **Sign-in with host controls.** Run `./FastACME.Collector setup` and open the link to create the [first administrator](sign-in.md#set-up-the-first-administrator). This enables password mode and [dashboard actions](dashboard-actions.md).
+- **Sign-in without host controls.** Run `./FastACME.Collector dashboard-key` and then `./FastACME.Collector dashboard-auth password`. Sign in as `collector` with the printed setup password. This path also works on Collector 1.4.0.
+
+With an existing administrator, `setup` enables password mode and preserves the dashboard actions setting. Avoid running `dashboard-key` again unless you intend to reset the administrator `collector`. Use `status` to check the stored mode.
+
+In password mode, administrators can manage users, email alerts and [Collector updates](deployment.md#install-an-update) with either actions setting. Turning actions on also allows pairing, labeling and revoking hosts and queuing or canceling renewals, FastACME updates and rollbacks on hosts.
+
+To return to local access on a configured collector, turn host controls off first.
+
 ```sh
-./FastACME.Collector setup
-./FastACME.Collector dashboard-auth password
+./FastACME.Collector dashboard-actions off
 ./FastACME.Collector dashboard-auth local
 ```
-
-`setup` turns on password mode and prints a link that creates the [first administrator](sign-in.md#set-up-the-first-administrator). `dashboard-auth` changes the mode later. `dashboard-auth password` is refused until an administrator exists. `dashboard-key` resets the administrator `collector` and prints a setup password. `status` shows the stored mode. See [sign in to the dashboard](sign-in.md) for users, passkeys and recovery.
-
-The dashboard is read-only in both modes. In password mode, `dashboard-actions on` lets administrators make changes from the browser, and `dashboard-auth local` is then refused until `dashboard-actions off`. See [dashboard actions](dashboard-actions.md).
 
 `serve --remote-dashboard` still forces password mode for that process, whatever the stored mode is. A non-loopback `--web-listen` address requires password mode, stored or forced, and `serve` refuses to start otherwise. If the mode changes to `local` while `serve` listens on a non-loopback address, remote requests receive `404` until the mode changes back.
 

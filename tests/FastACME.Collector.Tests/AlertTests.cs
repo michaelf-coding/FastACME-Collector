@@ -8,11 +8,11 @@ using MimeKit;
 
 internal static class AlertTests
 {
-    private sealed class Clock : TimeProvider
+    private sealed class Clock(TimeZoneInfo? zone = null) : TimeProvider
     {
         public DateTimeOffset UtcNow { get; set; } = new(2027, 1, 15, 6, 0, 0, TimeSpan.Zero);
         public override DateTimeOffset GetUtcNow() => UtcNow;
-        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+        public override TimeZoneInfo LocalTimeZone => zone ?? TimeZoneInfo.Utc;
     }
 
     private sealed class Transport : IMailTransport
@@ -38,7 +38,9 @@ internal static class AlertTests
         Monitor();
         Commands();
         Mail();
-        await Service(Path.Combine(data, "service"));
+        await Service(Path.Combine(data, "service"), TimeZoneInfo.Utc);
+        await Service(Path.Combine(data, "west"),
+            TimeZoneInfo.CreateCustomTimeZone("UTC-08", TimeSpan.FromHours(-8), "UTC-08", "UTC-08"));
         await Cli(Path.Combine(data, "cli"));
     }
 
@@ -265,9 +267,9 @@ internal static class AlertTests
             !hidden.TextBody!.Contains("Edge"), "hidden names");
     }
 
-    private static async Task Service(string data)
+    private static async Task Service(string data, TimeZoneInfo zone)
     {
-        var clock = new Clock();
+        var clock = new Clock(zone);
         var store = new CollectorStore(data, clock);
         store.Initialize(0);
         var alerts = new AlertStore(data);
@@ -317,7 +319,9 @@ internal static class AlertTests
         await service.TickAsync(CancellationToken.None);
         Check(transport.Sent.Count == 1 && AlertService.LoadRuntime(alerts).Digest["ops@example.net"].Length == 1,
             "renewal held for the summary");
-        clock.UtcNow = clock.UtcNow.Date.AddHours(8).AddMinutes(1);
+        // The summary runs at 08:00 local time. Both fixture zones have a fixed offset.
+        clock.UtcNow = clock.UtcNow.UtcDateTime.Date.AddHours(8).AddMinutes(1) - zone.BaseUtcOffset;
+        Check(clock.UtcNow.Offset == TimeSpan.Zero && clock.GetLocalNow().Hour == 8, "UTC report clock at local digest hour");
         await service.TickAsync(CancellationToken.None);
         Check(transport.Sent.Count == 2 && transport.Sent[1].Message.Subject!.Contains("Daily summary"), "daily summary");
         await service.TickAsync(CancellationToken.None);
