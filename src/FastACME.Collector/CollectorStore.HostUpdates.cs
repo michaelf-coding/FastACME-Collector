@@ -7,6 +7,7 @@ namespace FastACME.Collector;
 internal sealed partial class CollectorStore
 {
     private const string NoRollback = "There is no update of this host to undo.";
+    internal const string ReleaseChanged = "The latest release has changed since this page was opened. Review it and confirm again.";
 
     // Compared with the version of the collector that a FastACME release needs.
     internal string InstalledVersion { get; init; } = UpdateState.InstalledCollector;
@@ -24,7 +25,7 @@ internal sealed partial class CollectorStore
                     : "The version that this host reports cannot be compared with the latest release.";
             return null;
         }
-        UpdateManifest.TryParseVersion(StableVersion(host.FastAcmeVersion), out var installed);
+        UpdateManifest.TryParseVersion(host.FastAcmeVersion?.Split('-')[0], out var installed);
         if (!host.Managed)
             blocked = "This host has not turned on remote management.";
         else if (!host.Confirmed)
@@ -48,32 +49,35 @@ internal sealed partial class CollectorStore
     }
 
     // The version that the last applied update of the host replaced, or null when it cannot be restored.
-    internal static string? RollbackTarget(HostView host, UpdateState state, IReadOnlyList<QueuedCommand>? commands)
+    internal string? RollbackTarget(HostView host) => RollbackTarget(host, Updates(), Queue(host.Id));
+
+    internal static string? RollbackTarget(HostView host, UpdateState state, CommandQueue? queue)
     {
-        var last = commands?.Where(c => Protocol.ChangesProgram(c.Action) && c.Outcome?.Status == "applied")
-            .MaxBy(c => c.Sequence);
         var release = state.Product(UpdateManifest.FastAcme);
-        return last is { Action: "update", PreviousVersion: { } previous } && last.Detail == host.FastAcmeVersion &&
-            host.Allows("update") && OpenProgramRequest(commands) == null &&
-            !(release.Latest == last.Detail && release.Rules is { RollbackSafe: false }) ? previous : null;
+        return queue?.LastProgramChange is { PreviousVersion: { } previous, RollbackSafe: not false } last &&
+            last.Version == host.FastAcmeVersion && host.Allows("update") && OpenProgramRequest(queue.Commands) == null &&
+            !(release.Latest == last.Version && release.Rules is { RollbackSafe: false }) ? previous : null;
     }
 
     // Queues an update for several hosts with one use of the passphrase. A host that cannot be updated does
     // not stop the others.
     public IReadOnlyList<(string Id, QueuedCommand? Command, string? Problem)> QueueUpdates(IEnumerable<string> ids,
-        ReadOnlySpan<char> passphrase, TimeSpan? lifetime = null)
+        Version confirmedVersion, ReadOnlySpan<char> passphrase, TimeSpan? lifetime = null)
     {
         CheckRequest("update", "", lifetime);
         if (!HasManagementKey)
             throw new CollectorException("Run manage-key first.");
         using var signer = LoadManagementKey(passphrase);
         using var guard = files.Lock();
+        var updates = Updates();
+        if (updates.FastAcme?.Latest != confirmedVersion.ToString())
+            throw new CollectorException(ReleaseChanged);
         var results = new List<(string, QueuedCommand?, string?)>();
         foreach (var id in ids)
         {
             try
             {
-                var (queue, draft) = Draft(id, "update", "", false, null, null, lifetime, null);
+                var (queue, draft) = Draft(id, "update", "", false, null, null, lifetime, null, updates);
                 results.Add((id, Enqueue(id, queue, draft with
                 {
                     Signature = FastACME.Reporting.ReportCommand.Sign(signer, draft.Payload)
@@ -92,7 +96,8 @@ internal sealed partial class CollectorStore
         : commands.Any(c => c.Outcome == null && Protocol.ChangesProgram(c.Action))
             ? "An update request for this host is already open. Cancel it or wait for its result." : null;
 
-    // The version without a prerelease suffix, as it appears in signed commands, or null.
-    private static string? StableVersion(string? version) =>
-        version?.Split('-')[0] is { } stable && UpdateManifest.TryParseVersion(stable, out _) ? stable : null;
+    // Commands name only stable version numbers. A prerelease of the target has the same number.
+    private static string? PreviousVersion(string installed, string? target) =>
+        UpdateManifest.TryParseVersion(installed.Split('-')[0], out var current) &&
+        UpdateManifest.TryParseVersion(target, out var next) && current < next ? current.ToString() : null;
 }

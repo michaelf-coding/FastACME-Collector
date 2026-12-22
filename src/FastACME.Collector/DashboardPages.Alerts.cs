@@ -48,6 +48,9 @@ internal static partial class DashboardPages
         html.Append("</div>");
         if (settings.Enabled && alerts.Users == 0 && !settings.Recipients.Any(r => r.Confirmed))
             html.Append("<p class=notice>No recipient is confirmed yet, so no alerts are sent.</p>");
+        if (settings.Enabled && runtime.DroppedAlerts > 0)
+            html.Append("<p class=\"notice failed\">Alerts dropped at queue limits since alerts were enabled: ")
+                .Append(runtime.DroppedAlerts).Append(".</p>");
         if (settings.Enabled && runtime.LastError != null && !(runtime.LastErrorAt < runtime.LastSuccess))
             html.Append("<p class=\"notice failed\">The last delivery failed")
                 .Append(runtime.LastErrorAt is { } at ? " on " + Stamp(at) : "").Append(". ").Append(E(runtime.LastError))
@@ -206,9 +209,11 @@ internal static partial class DashboardPages
         else
             html.Append("<div class=hostlist>");
         foreach (var host in known)
+        {
             html.Append("<label class=tick><input type=checkbox name=client-").Append(E(host.Id)).Append(" value=1")
-                .Append(hosts?.Contains(host.Id) == true ? " checked" : "").Append("><bdi>")
-                .Append(E(host.Label ?? host.Id)).Append("</bdi></label>");
+                .Append(hosts?.Contains(host.Id) == true ? " checked" : "").Append("><span>");
+            AppendChoiceName(html, host.Id, host.Label).Append("</span></label>");
+        }
         if (known.Count > 0)
             html.Append("</div>");
         html.Append("</fieldset>");

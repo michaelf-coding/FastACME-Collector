@@ -232,7 +232,7 @@ internal sealed partial class DashboardSite
     {
         var settings = alerts.Load();
         var smtp = settings.Smtp;
-        return new(settings, AlertService.LoadRuntime(alerts), alerts.Password() != null,
+        return new(settings, AlertService.LoadRuntime(alerts, settings), alerts.Password() != null,
             smtp == null ? new("", "587", "starttls", "", "", "") : new(smtp.Host, $"{smtp.Port}",
                 smtp.Security switch { SmtpSecurity.StartTls => "starttls", SmtpSecurity.Tls => "tls", _ => "none" },
                 smtp.From, smtp.User ?? "", smtp.PinnedCertificate ?? ""),

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag
+        description: Existing release tag, identical to the workflow ref (use --ref with the same tag)
         required: true
 
 permissions:
@@ -25,13 +25,13 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: refs/tags/${{ env.RELEASE_TAG }}
+        ref: ${{ github.ref }}
         persist-credentials: false
     - name: Verify release metadata
       shell: bash
       run: |
         set -euo pipefail
-        [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+        python .github/release-checks/verify_release.py
         [[ "$(git rev-parse HEAD)" == "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" ]]
         test -s "docs/release-notes/${RELEASE_TAG#v}.md"
         [[ "$RELEASE_TAG" == *-* ]] || test -s "docs/release-notes/${RELEASE_TAG#v}.json"
@@ -67,6 +67,8 @@ jobs:
           name="FastACME-Collector.$RELEASE_TAG.$rid"
           if [[ "$rid" == linux-x64 ]]; then
             test -x "$dir/FastACME.Collector"
+            version="$("$dir/FastACME.Collector" --version)"
+            test "$version" = "${RELEASE_TAG#v}"
             tar -C "$dir" -czf "out/release/$name.tar.gz" .
             packaging/debian/build.sh "$dir" "${RELEASE_TAG#v}" out/release
           else
@@ -94,7 +96,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: refs/tags/${{ env.RELEASE_TAG }}
+        ref: ${{ github.ref }}
         persist-credentials: false
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
@@ -110,7 +112,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: refs/tags/${{ env.RELEASE_TAG }}
+        ref: ${{ github.ref }}
         persist-credentials: false
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
@@ -118,7 +120,7 @@ jobs:
         path: out/win-x64
     - name: Build the installer
       shell: pwsh
-      run: packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer
+      run: packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer -TestWizard
     - name: Install, upgrade and uninstall
       shell: pwsh
       run: packaging/windows/test.ps1 -Installer (Get-Item out/installer/*-setup.exe).FullName
@@ -128,9 +130,16 @@ jobs:
         path: out/installer/*-setup.exe
         if-no-files-found: error
 
+  package-upgrade:
+    needs: [debian, installer]
+    uses: ./.github/workflows/package-upgrade.yml
+    with:
+      debian-artifact: archives
+      windows-artifact: installer
+
   checksums:
     name: Collect the release files
-    needs: [build, debian, installer]
+    needs: [build, debian, installer, package-upgrade]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -165,7 +174,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: refs/tags/${{ env.RELEASE_TAG }}
+        ref: ${{ github.ref }}
         persist-credentials: false
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:

@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using FastACME.Reporting;
+using FastACME.Updates;
 
 namespace FastACME.Collector;
 
@@ -41,18 +42,22 @@ internal sealed record CommandRequest(string Format, string ClientId, string Pay
 }
 
 // An update or a rollback has an empty renewal ID and its version as the detail. PreviousVersion is the version
-// that the host ran when an update was queued.
+// that the host ran when an update was queued, refreshed on first delivery.
 internal sealed record QueuedCommand(ulong Sequence, string Action, string RenewalId, DateTimeOffset IssuedAt,
     DateTimeOffset ExpiresAt, byte[] Payload, byte[] Signature, string? Detail = null, int Deliveries = 0,
     CommandOutcome? Outcome = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousVersion = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousVersion = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? RollbackSafe = null);
 
 // Signed management commands. The management private key is encrypted with a passphrase
 // that only the command line receives. The listener relays stored commands and cannot
 // create them.
 internal sealed partial class CollectorStore
 {
-    private sealed record CommandQueue(ulong NextSequence, QueuedCommand[] Commands)
+    internal sealed record ProgramChange(ulong Sequence, string? Version, string? PreviousVersion, bool? RollbackSafe);
+
+    internal sealed record CommandQueue(ulong NextSequence, QueuedCommand[] Commands,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ProgramChange? LastProgramChange = null)
     {
         // Evaluate expiry even when a client is offline. Readers need no write lock.
         public CommandQueue CloseExpired(DateTimeOffset now) => this with
@@ -153,8 +158,16 @@ internal sealed partial class CollectorStore
         "Command: " + Protocol.Printable(Encoding.UTF8.GetString(CommandRequest.Parse(requestJson).Bytes)) +
         Environment.NewLine;
 
+    internal const string RenewalAlreadyOpen =
+        "A renewal request for this certificate is already open. Cancel it or wait for its result.";
+
+    internal static QueuedCommand? OpenRenewal(IReadOnlyList<QueuedCommand>? commands, string? renewalId) =>
+        renewalId == null ? null : commands?.FirstOrDefault(c =>
+            c is { Outcome: null, Action: "renew" } && c.RenewalId == renewalId);
+
     public QueuedCommand QueueCommand(string id, string action, string renewalId, ReadOnlySpan<char> passphrase,
-        bool force = false, string? profile = null, string? certificateChain = null, TimeSpan? lifetime = null)
+        bool force = false, string? profile = null, string? certificateChain = null, TimeSpan? lifetime = null,
+        bool singleRenewal = false, string? confirmedVersion = null)
     {
         CheckRequest(action, renewalId, lifetime);
         if (!HasManagementKey)
@@ -162,6 +175,11 @@ internal sealed partial class CollectorStore
         using var signer = LoadManagementKey(passphrase);
         using var guard = files.Lock();
         var (queue, draft) = Draft(id, action, renewalId, force, profile, certificateChain, lifetime, null);
+        // Two dashboard submissions can both pass the page check before either takes the lock.
+        if (singleRenewal && action == "renew" && OpenRenewal(queue.Commands, renewalId) != null)
+            throw new CollectorException(RenewalAlreadyOpen);
+        if (confirmedVersion != null && draft.Detail != confirmedVersion)
+            throw new CollectorException("The rollback version has changed. Review it and confirm again.");
         return Enqueue(id, queue, draft with { Signature = ReportCommand.Sign(signer, draft.Payload) });
     }
 
@@ -231,7 +249,7 @@ internal sealed partial class CollectorStore
     // Validates a command against the client's latest state and builds its payload. With an imported
     // command, its sequence and times are kept if they are still acceptable. Callers hold the state lock.
     private (CommandQueue Queue, QueuedCommand Draft) Draft(string id, string action, string renewalId, bool force,
-        string? profile, string? certificateChain, TimeSpan? lifetime, Command? imported)
+        string? profile, string? certificateChain, TimeSpan? lifetime, Command? imported, UpdateState? updates = null)
     {
         var now = time.GetUtcNow();
         var client = Protocol.Decode(id, 16) != null && clients.Exists(FileName(id)) ? ReadClient(FileName(id)) : null;
@@ -250,16 +268,18 @@ internal sealed partial class CollectorStore
 
         var queue = ReadQueue(id).CloseExpired(now);
         string? detail = null, version = null, previous = null;
+        bool? rollbackSafe = null;
         switch (action)
         {
             case "update":
-                version = UpdateTarget(View(client), Updates(), queue.Commands, out string? blocked)?.ToString() ??
+                updates ??= Updates();
+                version = UpdateTarget(View(client), updates, queue.Commands, out string? blocked)?.ToString() ??
                     throw new CollectorException(blocked!);
-                // The prerelease of the new version has the same number, so a request cannot name it.
-                previous = StableVersion(client.Snapshot?.FastAcmeVersion) is { } installed && installed != version ? installed : null;
+                previous = PreviousVersion(client.Snapshot!.FastAcmeVersion, version);
+                rollbackSafe = updates.FastAcme!.Rules!.RollbackSafe;
                 break;
             case "rollback":
-                version = RollbackTarget(View(client), Updates(), queue.Commands) ??
+                version = RollbackTarget(View(client), Updates(), queue) ??
                     throw new CollectorException(NoRollback);
                 break;
             case "renew":
@@ -304,12 +324,13 @@ internal sealed partial class CollectorStore
             throw new CollectorException("Command sequence exhausted for this client.");
         byte[] payload = Protocol.Encode(new Command(1, id, sequence, issued, expires, action, program ? null : renewalId,
             force ? true : null, profile, certificateChain, version));
-        return (queue, new QueuedCommand(sequence, action, renewalId, issued, expires, payload, [], detail, PreviousVersion: previous));
+        return (queue, new QueuedCommand(sequence, action, renewalId, issued, expires, payload, [], detail,
+            PreviousVersion: previous, RollbackSafe: rollbackSafe));
     }
 
     private QueuedCommand Enqueue(string id, CommandQueue queue, QueuedCommand command)
     {
-        WriteQueue(id, new(command.Sequence + 1, [.. queue.Commands, command]));
+        WriteQueue(id, queue with { NextSequence = command.Sequence + 1, Commands = [.. queue.Commands, command] });
         return command;
     }
 
@@ -518,19 +539,19 @@ internal sealed partial class CollectorStore
             WriteQueue(id, queue with { Commands = commands });
         Save(Accepted(client!, request) with
         {
-            Snapshot = report.Certificates == null ? client!.Snapshot : new(report.ClientId, report.ReportedAt,
-                report.Nonce, report.FastAcmeVersion, report.Certificates),
+            Snapshot = report.Certificates == null
+                ? client!.Snapshot! with { FastAcmeVersion = report.FastAcmeVersion }
+                : new(report.ClientId, report.ReportedAt, report.Nonce, report.FastAcmeVersion, report.Certificates),
             ReceivedAt = report.Certificates == null ? client!.ReceivedAt : now,
             Watermark = report.ReportedAt,
             Nonces = client!.Nonces.Append(report.Nonce).TakeLast(64).ToArray(),
             Managed = new(now, report.LastSequence, report.Capabilities ?? [], report.ChallengeProfiles ?? [],
                 report.PendingRequests ?? [])
         });
+        if (report.Certificates != null || report.FastAcmeVersion != client!.Snapshot!.FastAcmeVersion)
+            TryPublish(id);
         if (report.Certificates != null)
-        {
-            Publish(id);
             Log?.Invoke($"Report accepted from {id}: {report.Certificates.Length} certificates.", id);
-        }
         foreach (var command in deliver)
             Log?.Invoke($"Command {command.Sequence} ({command.Action}) sent to {id}.", id);
         return new(true, Protocol.Encode(new ReplyBody("ok", deliver.Select(c =>
@@ -578,6 +599,10 @@ internal sealed partial class CollectorStore
                 else
                 {
                     size += cost;
+                    // A 1.4 rewrite can leave only the absence of a predecessor to prohibit rollback.
+                    if (current is { Action: "update", Deliveries: 0 } &&
+                        (current.PreviousVersion != null || current.RollbackSafe != null))
+                        current = current with { PreviousVersion = PreviousVersion(report.FastAcmeVersion, current.Detail) };
                     current = current with { Deliveries = current.Deliveries + 1 };
                     deliver.Add(current);
                 }
@@ -645,9 +670,9 @@ internal sealed partial class CollectorStore
             return new(1, []);
         try
         {
-            var queue = JsonSerializer.Deserialize<CommandQueue>(files.Read(name), JsonSerializerOptions.Strict);
-            if (queue != null && queue.Commands.All(c => c != null && c.Signature.Length == 64))
-                return queue;
+            var queue = JsonSerializer.Deserialize<CommandQueue>(CompatibleState.Read(files, name), JsonSerializerOptions.Strict);
+            if (queue?.Commands != null && queue.Commands.All(c => c is { Signature.Length: 64 }))
+                return queue.LastProgramChange == null ? RememberProgramChange(queue) : queue;
         }
         catch (JsonException)
         {
@@ -659,12 +684,44 @@ internal sealed partial class CollectorStore
         throw new CollectorException("Invalid command queue. Restore it from backup or revoke the client.");
     }
 
+    // Older queues only have command history. Recover the latest applied change before it can be trimmed.
+    // A rollback supersedes its update, even if an older result arrives out of order.
+    private CommandQueue RememberProgramChange(CommandQueue queue)
+    {
+        var last = queue.Commands.Where(c => Protocol.ChangesProgram(c.Action) && c.Outcome?.Status == "applied")
+            .MaxBy(c => c.Sequence);
+        if (last == null || queue.LastProgramChange?.Sequence >= last.Sequence)
+            return queue;
+        bool? safe = last.RollbackSafe;
+        if (last.Action == "update" && Updates().FastAcme is { Rules: { } rules } release && release.Latest == last.Detail)
+            safe = safe != false && rules.RollbackSafe;
+        return queue with
+        {
+            LastProgramChange = new(last.Sequence, last.Detail, last.Action == "update" ? last.PreviousVersion : null, safe)
+        };
+    }
+
     // Bound history on every write, including repeated enqueues while the host is offline.
     private void WriteQueue(string id, CommandQueue queue)
     {
+        queue = RememberProgramChange(queue);
         var finished = queue.Commands.Where(c => c.Outcome != null).OrderByDescending(c => c.Sequence)
             .Take(FinishedHistory).Select(c => c.Sequence).ToHashSet();
         var retained = queue.Commands.Where(c => c.Outcome == null || finished.Contains(c.Sequence)).ToArray();
-        files.Write(QueueName(id), JsonSerializer.SerializeToUtf8Bytes(queue with { Commands = retained }));
+        byte[] current = JsonSerializer.SerializeToUtf8Bytes(queue with { Commands = retained });
+        byte[] legacy = current;
+        if (queue.LastProgramChange != null || retained.Any(c => c.RollbackSafe != null))
+        {
+            // 1.4 offers rollback from PreviousVersion alone once a newer release is known.
+            // Honor a refusal recorded either at signing or when the host reported success.
+            ulong? blocked = queue.LastProgramChange is { RollbackSafe: false } last ? last.Sequence : null;
+            var commands = retained.Select(c => c with
+            {
+                RollbackSafe = null,
+                PreviousVersion = c.RollbackSafe == false || c.Sequence == blocked ? null : c.PreviousVersion
+            }).ToArray();
+            legacy = JsonSerializer.SerializeToUtf8Bytes(new CommandQueue(queue.NextSequence, commands));
+        }
+        CompatibleState.Write(files, QueueName(id), legacy, current);
     }
 }

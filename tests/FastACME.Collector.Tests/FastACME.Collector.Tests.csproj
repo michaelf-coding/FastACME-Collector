@@ -14,8 +14,10 @@
     <EmbeddedResource Include="../../packaging/debian/postinst" LogicalName="debian-postinst" />
     <EmbeddedResource Include="../../src/FastACME.Collector.Tray/CollectorService.cs" LogicalName="tray-service.cs" />
     <EmbeddedResource Include="../../src/FastACME.Collector.Tray/Actions.cs" LogicalName="tray-actions.cs" />
+    <EmbeddedResource Include="../../src/FastACME.Collector.Tray/Tray.cs" LogicalName="tray-menu.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/FastACME.Collector/FastACME.Collector.csproj" />
+    <ProjectReference Include="../../src/FastACME.Collector.Tray/FastACME.Collector.Tray.csproj" />
   </ItemGroup>
 </Project>

@@ -7,15 +7,20 @@ using FastACME.Updates;
 
 // Installing a collector release: the update service with stand-ins for GitHub and the package manager,
 // the requests of the running collector and the update page.
-internal static class SelfUpdateTests
+internal static partial class SelfUpdateTests
 {
     public static async Task Run(string directory)
     {
         await Install(Path.Combine(directory, "install"));
+        await Readiness(Path.Combine(directory, "readiness"));
+        await Recovery(Path.Combine(directory, "recovery"));
+        await Cleanup(Path.Combine(directory, "cleanup"));
         await Failures(Path.Combine(directory, "failures"));
         await Refusals(Path.Combine(directory, "refusals"));
         await Interruption(Path.Combine(directory, "interruption"));
         await Rollback(Path.Combine(directory, "rollback"));
+        await Requests(Path.Combine(directory, "transactions"));
+        Progress(Path.Combine(directory, "progress"));
         await Command();
         await Site(Path.Combine(directory, "site"));
     }
@@ -42,6 +47,129 @@ internal static class SelfUpdateTests
         test.Host.Starts = false;
         test.Releases.Add("1.7.0");
         Check(await test.Run(test.Request("1.7.0")) is { Outcome: UpdateOutcome.Updated }, "a stopped service is not required to start");
+    }
+
+    private static async Task Readiness(string directory)
+    {
+        var slow = new Fixture(Path.Combine(directory, "slow"));
+        slow.Host.InstallTime = TimeSpan.FromSeconds(91);
+        Check(await slow.Run(slow.Request("1.5.0")) is { Outcome: UpdateOutcome.Updated } && slow.Host.Installed == "1.5.0",
+            "a slow package still gets a readiness check");
+
+        foreach (var signal in new[] { "silent", "stale" })
+        {
+            var test = new Fixture(Path.Combine(directory, signal));
+            test.Host.InstallTime = TimeSpan.FromSeconds(80);
+            test.Host.ProbeTime = TimeSpan.FromSeconds(15);
+            if (signal == "silent")
+                test.Host.Silent = "1.5.0";
+            else
+                test.Host.Stale = "1.5.0";
+            Check(await test.Run(test.Request("1.5.0")) is { Outcome: UpdateOutcome.Restored } result &&
+                result.Reason!.Contains("did not become ready") && test.Host.Installed == "1.4.0" &&
+                test.Clock.Delays >= TimeSpan.FromSeconds(90 + 10),
+                "the readiness timeout starts after the version check and restore gets a fresh wait: " + signal);
+        }
+    }
+
+    private static async Task Recovery(string directory)
+    {
+        foreach (bool rollback in new[] { false, true })
+        foreach (bool active in new[] { false, true })
+        {
+            string name = (rollback ? "rollback" : "upgrade") + (active ? "-active" : "-stopped");
+            var test = new Fixture(Path.Combine(directory, name));
+            if (rollback)
+                await test.Run(test.Request("1.5.0"));
+            test.Host.Active = test.Host.Starts = active;
+            test.Host.FailInstall = "*";
+            var request = test.Request(rollback ? "1.4.0" : "1.5.0") with { Rollback = rollback };
+            if (rollback)
+                UpdateFiles.Write(test.Package.RequestFile, request);
+            Check(await test.Run(rollback ? null : request) is { Outcome: UpdateOutcome.Broken } &&
+                File.Exists(test.Package.JournalFile), "journal left after both installs failed: " + name);
+            test.Host.FailInstall = null;
+            if (active)
+            {
+                test.Host.Active = test.Host.Starts = false;
+                Check(await test.Run(null) is { Outcome: UpdateOutcome.Broken } && File.Exists(test.Package.JournalFile),
+                    "the installed version alone cannot confirm recovery: " + name);
+                test.Host.Active = test.Host.Starts = true;
+                test.Host.Crashes = "1.4.0";
+                Check(await test.Run(null) is { Outcome: UpdateOutcome.Broken } && File.Exists(test.Package.JournalFile),
+                    "recovery needs a stable service: " + name);
+                test.Host.Crashes = null;
+            }
+            var result = await test.Run(null);
+            Check(result?.Outcome == (rollback ? UpdateOutcome.RolledBack : UpdateOutcome.Restored) &&
+                result.RequestId == request.Id && test.Host.Installed == "1.4.0" && test.Host.Active == active &&
+                !File.Exists(test.Package.JournalFile) && !File.Exists(test.Package.PreviousFile), "recovered: " + name);
+        }
+    }
+
+    private static async Task Cleanup(string directory)
+    {
+        var test = new Fixture(Path.Combine(directory, "host"));
+        UpdateResult? recorded = null;
+        test.Host.OnAfterChanges = () =>
+        {
+            recorded = test.Package.Result();
+            throw new IOException("cleanup failed");
+        };
+        var result = await test.Run(test.Request("1.5.0"));
+        Check(result is { Outcome: UpdateOutcome.Updated } && result == recorded && result == test.Package.Result() &&
+            test.Log.Any(line => line.Contains("cleanup failed")), "success recorded before cleanup and cleanup failure logged");
+        var refused = await test.Run(test.Request("1.6.0"));
+        test.Host.OnAfterChanges = null;
+        test.Host.Calls.Clear();
+        Check(refused is { Outcome: UpdateOutcome.Refused } && await test.Run(null) == null &&
+            test.Package.Result() == refused && test.Host.Calls.SequenceEqual(["after"]),
+            "deferred cleanup survives an unrelated refusal and leaves its result intact");
+
+        // A restart just after the result was saved can leave both the result and the journal.
+        var committed = new Fixture(Path.Combine(directory, "committed"));
+        var request = committed.Request("1.5.0");
+        result = await committed.Run(request);
+        UpdateFiles.Write(committed.Package.JournalFile, new UpdateJournal(request.Id, "1.4.0", "1.5.0", "collector-1.4.0", true));
+        committed.Host.Calls.Clear();
+        Check(await committed.Run(null) == result && committed.Host.Calls.SequenceEqual(["after"]) &&
+            committed.Host.Installed == "1.5.0" && !File.Exists(committed.Package.JournalFile),
+            "a committed update is never undone by cleanup on restart");
+
+        committed.Host.OnAfterChanges = () => throw new IOException("cleanup failed");
+        UpdateFiles.Write(committed.Package.RequestFile, committed.Request("1.4.0") with { Rollback = true });
+        Check(await committed.Run(null) is { Outcome: UpdateOutcome.RolledBack } && File.Exists(committed.Package.PreviousFile),
+            "rollback cleanup can be deferred");
+        committed.Host.OnAfterChanges = null;
+        var replacement = new PreviousVersion("1.5.0", "collector-1.5.0", "1.6.0", "collector-1.6.0");
+        UpdateFiles.Write(committed.Package.PreviousFile, replacement);
+        Check(await committed.Run(null) == null && UpdateFiles.Read<PreviousVersion>(committed.Package.PreviousFile) == replacement,
+            "deferred rollback cleanup leaves a later backup intact");
+
+        // Windows prevents deletion of an open file unless the reader shares delete access.
+        if (!OperatingSystem.IsWindows())
+            return;
+        var locked = new Fixture(Path.Combine(directory, "locked"));
+        await locked.Run(locked.Request("1.5.0"));
+        locked.Releases.Add("1.6.0");
+        string obsolete = Path.Combine(locked.Package.Packages, "collector-1.4.0");
+        using (File.OpenRead(obsolete))
+        {
+            result = await locked.Run(locked.Request("1.6.0"));
+            Check(result is { Outcome: UpdateOutcome.Updated, To: "1.6.0" } && result == locked.Package.Result() &&
+                File.Exists(obsolete) && !File.Exists(locked.Package.JournalFile), "a locked old package cannot undo the update");
+        }
+        Check(await locked.Run(null) == null && locked.Package.Result() == result &&
+            locked.Packages().SequenceEqual(["collector-1.5.0", "collector-1.6.0"]), "obsolete package deletion retried");
+        using (File.OpenRead(locked.Package.PreviousFile))
+        {
+            UpdateFiles.Write(locked.Package.RequestFile, locked.Request("1.5.0") with { Rollback = true });
+            result = await locked.Run(null);
+            Check(result is { Outcome: UpdateOutcome.RolledBack, To: "1.5.0" } && result == locked.Package.Result() &&
+                File.Exists(locked.Package.PreviousFile), "a locked backup record cannot undo the rollback");
+        }
+        Check(await locked.Run(null) == null && locked.Package.Result() == result &&
+            !File.Exists(locked.Package.PreviousFile), "backup record deletion retried");
     }
 
     private static async Task Failures(string directory)
@@ -141,7 +269,7 @@ internal static class SelfUpdateTests
     private static async Task Rollback(string directory)
     {
         var test = new Fixture(directory);
-        UpdateRequest Administrator() => new(Guid.NewGuid().ToString("N"), "1.4.0", test.Clock.GetUtcNow(), Rollback: true);
+        UpdateRequest Administrator() => test.Request("1.4.0") with { Rollback = true };
         async Task<UpdateResult?> Back()
         {
             UpdateFiles.Write(test.Package.RequestFile, Administrator());
@@ -162,6 +290,17 @@ internal static class SelfUpdateTests
 
     private static async Task Command()
     {
+        var release = new AvailableUpdate(UpdateManifest.Collector, new Version(1, 5, 0), false);
+        using var output = new StringWriter();
+        Check(!UpdateCommand.ConfirmUpdate(release, false, new StringReader("\n"), output) &&
+            output.ToString() == $"Warning: {UpdateWarnings.Collector}{Environment.NewLine}Install FastACME Collector 1.5.0? [y/N] ",
+            "the CLI and tray warn before the default-no confirmation");
+        Check(UpdateCommand.ConfirmUpdate(release, false, new StringReader("yes\n"), TextWriter.Null), "interactive installation");
+        Test.Reject(() => UpdateCommand.ConfirmUpdate(release, false, null, TextWriter.Null), "redirected input requires --yes");
+        output.GetStringBuilder().Clear();
+        Check(UpdateCommand.ConfirmUpdate(release, true, null, output) &&
+            output.ToString().Trim() == $"Warning: {UpdateWarnings.Collector}", "--yes skips the question and keeps the warning");
+
         foreach (string[] invalid in new string[][] { ["--force"], ["1.5.0"], ["--yes", "--yes"], ["--data"], ["--run", "--yes"],
             ["--run", "--data", "x"], ["--wait", "5"], ["--status", "--yes"], ["--windows-service"], ["--run", "--wait", "x"] })
         {
@@ -185,12 +324,17 @@ internal static class SelfUpdateTests
         store.SetDashboardAuth("password");
         var package = new PackageInstallation("deb", directory, Path.Combine(directory, "home"));
         Directory.CreateDirectory(package.Home);
-        int starts = 0;
+        int starts = 0, logged = 0;
+        void Log(string line, string? id)
+        {
+            if (line.StartsWith("Dashboard: update to 1.5.0 requested by collector from ", StringComparison.Ordinal))
+                ++logged;
+        }
         var checker = new UpdateChecker(store, clock, _ => { }, (product, _) => Task.FromResult(UpdateCheckTests.Manifest(product, "1.5.0")), "1.4.0");
         await checker.CheckAsync(CancellationToken.None);
         using var cert = store.LoadCertificate();
         var options = new Options("serve", Path.Combine(directory, "data"), null, IPAddress.Loopback, 0, IPAddress.Loopback, 0, false);
-        await using var app = CollectorServer.Create(options, store, cert, null, null, clock, updates: checker,
+        await using var app = CollectorServer.Create(options, store, cert, null, Log, clock, updates: checker,
             install: new UpdateRequests(store, package, clock, () => ++starts > 0));
         await app.StartAsync();
         await using var manual = CollectorServer.Create(options, store, cert, null, null, clock, updates: checker,
@@ -205,16 +349,21 @@ internal static class SelfUpdateTests
         Check(page.Contains("· <a href=\"/settings/update\">Install</a>") && !page.Contains("Last update<"), "link in the settings");
         var shown = await user.Get("/settings/update");
         Check(shown.Body.Contains("Install FastACME Collector 1.5.0?") && !shown.Body.Contains("data-poll"), "update page");
+        Check(shown.Body.Contains("<p class=warn>Back up the entire Collector data directory") &&
+            shown.Body.Contains("briefly unavailable") && shown.Body.Contains("Paired hosts retry missed reports") &&
+            shown.Body.IndexOf(UpdateWarnings.Collector, StringComparison.Ordinal) < shown.Body.IndexOf("Install update</button>", StringComparison.Ordinal) &&
+            store.UpdateRequested() == null && starts == 0, "Collector warning precedes installation and viewing it starts nothing");
         string token = await user.Token("/settings/update");
         Task<Answer> Post(string version, string? form = null) => user.Post("/settings/update",
             new() { ["csrf"] = form ?? token, ["version"] = version });
 
         Check((await Post("1.5.0", "wrong")).Status == HttpStatusCode.Forbidden && store.UpdateRequested() == null, "form token required");
-        Check((await Post("1.4.9")).Location == "/settings/update" && store.UpdateRequested() == null, "only the version that was shown");
+        Check(await Post("1.4.9") is { Status: HttpStatusCode.SeeOther, Location: "/settings/update" } &&
+            store.UpdateRequested() == null && starts == 0 && logged == 0, "only the version that was shown");
         clock.UtcNow += TimeSpan.FromMinutes(16);
         Check((await Post("1.5.0")).Location == "/confirm?next=%2Fsettings%2Fupdate" && store.UpdateRequested() == null, "recent sign-in required");
         await user.Submit("/confirm", "/confirm", ("password", DashboardBrowser.Password), ("next", "/settings/update"));
-        Check((await Post("1.5.0")).Location == "/settings/update" && starts == 1 &&
+        Check(await Post("1.5.0") is { Status: HttpStatusCode.SeeOther, Location: "/settings/update" } && starts == 1 && logged == 1 &&
             store.UpdateRequested() is { Version: "1.5.0", Rollback: false } request && request.RequestedAt == clock.UtcNow, "request written");
         var requested = store.UpdateRequested()!;
         page = (await user.Get("/settings/update")).Body;
@@ -228,6 +377,8 @@ internal static class SelfUpdateTests
             return (await user.Get("/settings/update")).Body;
         }
         Check((await With(UpdateOutcome.Running)).Contains("FastACME Collector 1.5.0 is being downloaded and installed."), "running");
+        Check(await Post("1.5.0") is { Status: HttpStatusCode.SeeOther, Location: "/settings/update" } &&
+            store.UpdateRequested() == requested && starts == 1 && logged == 1, "no second request during installation");
         Check((await user.Get("/settings")).Body.Contains("In progress"), "progress in the settings");
         page = await With(UpdateOutcome.Restored, "<reason>");
         Check(page.Contains("1.4.0 was restored. &lt;reason&gt;") && page.Contains("Install update</button>") && !page.Contains("data-poll"),
@@ -262,10 +413,15 @@ internal static class SelfUpdateTests
     {
         private DateTimeOffset now = DateTimeOffset.UtcNow;
         public override DateTimeOffset GetUtcNow() => now;
+        public TimeSpan Delays { get; private set; }
+        public void Advance(TimeSpan span) => now += span;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             if (dueTime > TimeSpan.Zero)
+            {
+                Delays += dueTime;
                 now += dueTime;
+            }
             return System.CreateTimer(callback, state, TimeSpan.Zero, period);
         }
     }
@@ -275,6 +431,7 @@ internal static class SelfUpdateTests
         public Clock Clock { get; } = new();
         public FakeHost Host { get; }
         public FakeReleases Releases { get; } = new();
+        public List<string> Log { get; } = [];
         public PackageInstallation Package { get; }
         public UpdateRequest? LastRequest { get; private set; }
 
@@ -287,10 +444,11 @@ internal static class SelfUpdateTests
             Releases.Add("1.5.0");
         }
 
-        public UpdateRequest Request(string version) => LastRequest = new(Guid.NewGuid().ToString("N"), version, Clock.GetUtcNow());
+        public UpdateRequest Request(string version) =>
+            LastRequest = new(Guid.NewGuid().ToString("N"), version, Clock.GetUtcNow(), From: Host.Installed);
 
         public Task<UpdateResult?> Run(UpdateRequest? request) =>
-            new SelfUpdater(Package, Host, Releases, _ => { }, Clock, Host.Installed).RunAsync(request, CancellationToken.None);
+            new SelfUpdater(Package, Host, Releases, Log.Add, Clock, Host.Installed).RunAsync(() => request, CancellationToken.None);
 
         public string[] Packages() => [.. Directory.GetFiles(Package.Packages).Select(file => Path.GetFileName(file)!).Order()];
     }
@@ -299,7 +457,9 @@ internal static class SelfUpdateTests
     {
         public string Installed = "1.4.0";
         public bool Active = true, Starts = true;
-        public string? FailInstall, Silent, Crashes, Restarts;
+        public string? FailInstall, Silent, Crashes, Restarts, Stale;
+        public TimeSpan InstallTime, ProbeTime;
+        public Action? OnAfterChanges;
         public readonly Dictionary<string, string?> Reported = [];
         public readonly List<string> Calls = [];
         private RunningCollector? running;
@@ -320,17 +480,26 @@ internal static class SelfUpdateTests
             Calls.Add("install " + version);
             if (FailInstall == "*" || FailInstall == version)
                 throw new UpdateFailure("dpkg failed");
+            var started = clock.GetUtcNow();
+            clock.Advance(InstallTime);
             Installed = version;
             if (Starts && Silent != version)
-                running = new(version, clock.GetUtcNow());
+                running = new(version, Stale == version ? started.AddSeconds(-1) : clock.GetUtcNow());
             return Task.CompletedTask;
         }
 
-        public Task<string?> InstalledVersion(CancellationToken cancellationToken) =>
-            Task.FromResult(Reported.TryGetValue(Installed, out var version) ? version : Installed);
+        public Task<string?> InstalledVersion(CancellationToken cancellationToken)
+        {
+            clock.Advance(ProbeTime);
+            return Task.FromResult(Reported.TryGetValue(Installed, out var version) ? version : Installed);
+        }
 
         public void BeforeChanges() => Calls.Add("before");
-        public void AfterChanges() => Calls.Add("after");
+        public void AfterChanges()
+        {
+            Calls.Add("after");
+            OnAfterChanges?.Invoke();
+        }
     }
 
     private sealed class FakeReleases : IReleaseSource

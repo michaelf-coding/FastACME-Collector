@@ -1,0 +1,70 @@
+name: Upgrade a shipped Collector package
+
+# Use fresh hosted runners. These tests install services and remove the test installation.
+on:
+  workflow_call:
+    inputs:
+      debian-artifact:
+        required: true
+        type: string
+      windows-artifact:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: Upgrade from 1.4.0 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: ${{ inputs.debian-artifact }}
+            previous: fastacme-collector_1.4.0_amd64.deb
+            sha256: 6e6442103b5daf8d3f662b896231f7fc248deffcb4311ea81b3a58c2e01865a5
+          - os: windows-latest
+            artifact: ${{ inputs.windows-artifact }}
+            previous: FastACME-Collector.v1.4.0.win-x64-setup.exe
+            sha256: c533d928f084f0ff1e74d99964b2b7dda0cebcdda920297e265c78a27bebe587
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/candidate
+      - name: Verify the previous stable package against its pinned digest
+        shell: bash
+        env:
+          PREVIOUS: ${{ matrix.previous }}
+          EXPECTED_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/previous
+          cd out/previous
+          curl --fail --silent --show-error --location --retry 3 --output "$PREVIOUS" \
+            "https://github.com/michaelf-coding/FastACME-Collector/releases/download/v1.4.0/$PREVIOUS"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$PREVIOUS" | sha256sum --check --strict
+      - name: Upgrade the Debian service and verify retained state
+        if: runner.os == 'Linux'
+        env:
+          PREVIOUS: ${{ matrix.previous }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo packaging/debian/test.sh out/candidate/*.deb "out/previous/$PREVIOUS"
+      - name: Upgrade the Windows service and verify retained state
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PREVIOUS: ${{ matrix.previous }}
+        run: |
+          $candidate = @(Get-ChildItem out/candidate -Filter '*-setup.exe' -File -Recurse)
+          if ($candidate.Count -ne 1) { throw 'Expected exactly one candidate installer.' }
+          ./packaging/windows/test.ps1 -Installer $candidate[0].FullName -PreviousInstaller "out/previous/$env:PREVIOUS" -Logs out/logs

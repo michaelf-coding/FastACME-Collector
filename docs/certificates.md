@@ -11,15 +11,22 @@ These commands do not affect reporters. The reporting key and all pairings stay 
 | `local` | Default. Loopback requests need no password. Requests from other addresses receive `404`. |
 | `password` | Everyone [signs in](sign-in.md) with an account and a second step, including on loopback. |
 
+Choose one path on a new collector.
+
+- **Local access only.** Keep the default and skip `setup`.
+- **Sign-in with host controls.** Run `./FastACME.Collector setup` and open the link to create the [first administrator](sign-in.md#set-up-the-first-administrator). This enables password mode and [dashboard actions](dashboard-actions.md).
+- **Sign-in without host controls.** Run `./FastACME.Collector dashboard-key` and then `./FastACME.Collector dashboard-auth password`. Sign in as `collector` with the printed setup password. This path also works on Collector 1.4.0.
+
+With an existing administrator, `setup` enables password mode and preserves the dashboard actions setting. Avoid running `dashboard-key` again unless you intend to reset the administrator `collector`. Use `status` to check the stored mode.
+
+In password mode, administrators can manage users, email alerts and [Collector updates](deployment.md#install-an-update) with either actions setting. Turning actions on also allows pairing, labeling and revoking hosts and queuing or canceling renewals, FastACME updates and rollbacks on hosts.
+
+To return to local access on a configured collector, turn host controls off first.
+
 ```sh
-./FastACME.Collector setup
-./FastACME.Collector dashboard-auth password
+./FastACME.Collector dashboard-actions off
 ./FastACME.Collector dashboard-auth local
 ```
-
-`setup` turns on password mode and prints a link that creates the [first administrator](sign-in.md#set-up-the-first-administrator). `dashboard-auth` changes the mode later. `dashboard-auth password` is refused until an administrator exists. `dashboard-key` resets the administrator `collector` and prints a setup password. `status` shows the stored mode. See [sign in to the dashboard](sign-in.md) for users, passkeys and recovery.
-
-The dashboard is read-only in both modes. In password mode, `dashboard-actions on` lets administrators make changes from the browser, and `dashboard-auth local` is then refused until `dashboard-actions off`. See [dashboard actions](dashboard-actions.md).
 
 `serve --remote-dashboard` still forces password mode for that process, whatever the stored mode is. A non-loopback `--web-listen` address requires password mode, stored or forced, and `serve` refuses to start otherwise. If the mode changes to `local` while `serve` listens on a non-loopback address, remote requests receive `404` until the mode changes back.
 
@@ -35,11 +42,11 @@ A local reverse proxy makes remote users appear local. Use password mode behind 
 ./FastACME.Collector renew-cert --days 365 --name collector.example
 ```
 
-`renew-cert` creates a new key and certificate. Without `--name` it keeps the names of the current certificate. With `--name` the given names replace the previous additional names. The three loopback names are always included.
+`renew-cert` creates a new key and certificate. It always includes the three loopback names and accepts up to 32 additional DNS names or IP addresses. Without `--name` it keeps the names of the current certificate when they fit those rules. If an imported certificate contains a wildcard, another unsupported name or too many names, renewal stops before generating a key or changing either certificate. Use `renew-cert --name collector.example` and repeat `--name` for each additional host to include. This list replaces the previous additional names.
 
 After a renewal the fingerprint changes. Confirm the new SHA-256 fingerprint from `status` in each browser, and give API readers the new output of `server-cert`.
 
-`status` shows the fingerprint, expiry date, names and issuer. During the last 30 days of validity the dashboard shows a notice, and `serve` and `api` write a daily warning to standard error.
+`status` shows the fingerprint, expiry date, names and issuer. During the last 30 days of validity the dashboard shows a notice, and `serve` and `api` write a daily warning to standard error. Scheduled warnings and email alerts check for certificate changes even when no clients connect.
 
 ## Staged replacement
 
@@ -51,7 +58,9 @@ API readers that trust the exact server certificate fail from the moment it chan
 ./FastACME.Collector renew-cert --activate
 ```
 
-A staged certificate is stored next to the active one and is not served. Readers can trust both files during the transition. Activation rechecks the key and certificate chain, including current validity, before replacing the active identity. A failed validation preserves both files. `import-cert --stage` works the same way. A later `renew-cert` or `import-cert` without `--stage` discards a staged certificate.
+A staged certificate is stored next to the active one and is not served. Readers can trust both files during the transition. Activation rechecks the key and certificate chain, including current validity, before replacing the active identity. A failed validation preserves both files. `import-cert --stage` works the same way.
+
+A later `renew-cert` or `import-cert` without `--stage` discards the staged certificate. If a file lock prevents cleanup after the switch, the command succeeds, prints the new active fingerprint and warns that the previous staged certificate remains. Release the lock and replace that certificate with `--stage` before using `--activate`.
 
 ## Certificate from a certificate authority
 
@@ -64,7 +73,7 @@ The collector validates a certificate before it replaces the active one. On any 
 ./FastACME.Collector import-cert --cert chain.pem
 ```
 
-`new-csr` creates a P-256 key in the state directory and prints a signing request. The key never leaves the state directory. Have a certificate authority sign the request, then pass the result to `import-cert`. The file holds the leaf certificate first, followed by each intermediate in order. Running `new-csr` again replaces the pending key, and certificates for the earlier request can no longer be imported.
+`new-csr` creates a P-256 key in the state directory and prints a signing request. The key never leaves the state directory. Have a certificate authority sign the request, then pass the result to `import-cert`. The file holds the leaf certificate first, followed by each intermediate in order. If the import warns that the pending key could not be removed, release the file lock before the next request. Running `new-csr` again replaces the pending key, and certificates for the earlier request can no longer be imported.
 
 ### Existing key
 
@@ -106,6 +115,6 @@ sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector import-cer
 
 ## Recovery
 
-`renew-cert` replaces any installed certificate with a new self-signed one, including an expired or misconfigured certificate from a certificate authority. If a reload fails, the running process keeps the previous certificate and logs the failure. It retries a temporary file access failure on the next check. Replace a damaged identity file before trying again.
+`renew-cert` can replace an expired or misconfigured certificate from a certificate authority with a new self-signed one. Use explicit [host names](#self-signed-certificate) if the current names cannot be retained. If a reload fails, the running process keeps the previous certificate and logs the failure. It retries a temporary file access failure on the next check. Replace a damaged identity file before trying again.
 
 The TLS identity is stored without a password in the state directory and relies on that directory's permissions. Include it in the encrypted backup described in [state and recovery](deployment.md#state-and-recovery).

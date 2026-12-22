@@ -3,9 +3,13 @@ using FastACME.Collector;
 
 namespace FastACME.Updates;
 
-// A request to install a release. Requests of the collector service come from the state folder. They can
-// only name a version, and the update service accepts it only when it is the latest signed release.
-internal sealed record UpdateRequest(string Id, string? Version, DateTimeOffset RequestedAt, bool Rollback = false);
+// A request confirms both versions. The collector service may request only the latest signed
+// release. Requests made before From was recorded need a new confirmation.
+internal sealed record UpdateRequest(string Id, string? Version, DateTimeOffset RequestedAt, bool Rollback = false,
+    string? From = null)
+{
+    public static bool ValidId(string? id) => id is { Length: 32 } && id.All(char.IsAsciiHexDigit);
+}
 
 internal enum UpdateOutcome
 {
@@ -79,6 +83,7 @@ internal sealed record PackageInstallation(string Kind, string Program, string H
     public string Updater => Path.Combine(Home, UpdaterFolder);
     public string Packages => Path.Combine(Home, PackageFolder);
     public string ResultFile => Path.Combine(Home, "result.json");
+    public string History => Path.Combine(Home, "history");
     public string RequestFile => Path.Combine(Home, "request.json");
     public string PreviousFile => Path.Combine(Home, "previous.json");
     public string JournalFile => Path.Combine(Home, "in-progress.json");
@@ -107,4 +112,28 @@ internal sealed record PackageInstallation(string Kind, string Program, string H
     }
 
     public UpdateResult? Result() => UpdateFiles.Read<UpdateResult>(ResultFile);
+
+    // Keep the outcome for a waiting command even after a different request takes over result.json.
+    public UpdateResult? ResultFor(string id) => Result() is { } last && last.RequestId == id ? last
+        : UpdateRequest.ValidId(id) ? UpdateFiles.Read<UpdateResult>(Path.Combine(History, id + ".json")) : null;
+
+    public void Remember(UpdateResult result)
+    {
+        if (!UpdateRequest.ValidId(result.RequestId))
+            return;
+        Directory.CreateDirectory(History);
+        UpdateFiles.Write(Path.Combine(History, result.RequestId + ".json"), result);
+    }
+
+    public FileStream? TryLock()
+    {
+        try
+        {
+            return new FileStream(Path.Combine(Home, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
 }

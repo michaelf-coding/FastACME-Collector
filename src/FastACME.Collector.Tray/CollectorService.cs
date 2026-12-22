@@ -17,8 +17,18 @@ internal enum ServiceState
 
 // State and settings of the collector service. The settings come from the command line that the
 // service control manager stores, so the tray follows any change an administrator makes there.
-internal sealed record ServiceSnapshot(ServiceState State, string DataDirectory, string DashboardAddress)
+internal sealed record ServiceSnapshot(ServiceState State, string? DataPath, string Listener)
 {
+    public string DataDirectory => DataPath ?? throw new InvalidOperationException(
+        "Check the collector service command line. It must specify one absolute local --data directory.");
+
+    public string DashboardAddress(string[]? published)
+    {
+        string? origin = published is [var path, var address] &&
+            string.Equals(path, DataPath, StringComparison.OrdinalIgnoreCase) ? address : null;
+        return DashboardLaunch.Resolve(origin, Listener) + "/";
+    }
+
     public string Describe() => State switch
     {
         ServiceState.NotInstalled => "not installed",
@@ -52,8 +62,7 @@ internal static class CollectorService
             if (service == 0 || !QueryServiceStatus(service, out var status))
                 return new(ServiceState.NotInstalled, DefaultData, DefaultDashboard);
             var state = status.CurrentState is >= 1 and <= 4 ? (ServiceState)status.CurrentState : ServiceState.Other;
-            var arguments = Arguments(service);
-            return new(state, Value(arguments, "--data") ?? DefaultData, Dashboard(arguments));
+            return FromArguments(state, Arguments(service));
         }
         finally
         {
@@ -129,8 +138,10 @@ internal static class CollectorService
         }
     }
 
-    private static string[] Split(string commandLine)
+    internal static string[] Split(string commandLine)
     {
+        if (commandLine.Count(c => c == '"') % 2 != 0)
+            return [];
         nint list = CommandLineToArgvW(commandLine, out int count);
         if (list == 0)
             return [];
@@ -145,6 +156,27 @@ internal static class CollectorService
         {
             LocalFree(list);
         }
+    }
+
+    internal static ServiceSnapshot FromArguments(ServiceState state, string[] arguments) =>
+        new(state, DataDirectory(arguments), Dashboard(arguments));
+
+    // Like the installer, never substitute a default for an ambiguous service directory.
+    private static string? DataDirectory(string[] arguments)
+    {
+        int index = Array.IndexOf(arguments, "--data");
+        if (index < 1 || index + 1 >= arguments.Length || index != Array.LastIndexOf(arguments, "--data") ||
+            arguments.Any(argument => argument.StartsWith("--data=", StringComparison.Ordinal)))
+            return null;
+        if (index + 2 < arguments.Length && arguments[index + 2] != "serve" &&
+            !arguments[index + 2].StartsWith("--", StringComparison.Ordinal))
+            return null;
+        string path = arguments[index + 1];
+        if (path.Length < 4 || path.Trim() != path || path.Contains('%') || path.Contains('"') ||
+            !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] is not ('\\' or '/'))
+            return null;
+        path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        return path.Length > 3 ? path : null;
     }
 
     private static string? Value(string[] arguments, string option)

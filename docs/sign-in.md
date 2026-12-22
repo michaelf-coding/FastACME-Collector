@@ -17,15 +17,15 @@ Run these commands under the collector account with the same `--data` directory 
 ./FastACME.Collector setup
 ```
 
-`setup` turns on password mode and [dashboard actions](dashboard-actions.md), creates the administrator `collector` and prints a link. Open the link in a browser on the collector machine. It works once and for 15 minutes, and running `setup` again replaces it. Anyone with the link can create the account, so do not share it. If you plan to use passkeys, [set the dashboard address](#passkeys) first.
+`setup` turns on password mode and [dashboard actions](dashboard-actions.md), reuses a pending administrator or creates `collector`, and prints a link. Open the link in a browser on the collector machine. It works once and for 15 minutes, and running `setup` again replaces it. Anyone with the link can create the account, so do not share it. If you plan to use passkeys, [set the dashboard address](#passkeys) first.
 
-- **Windows installer.** Setup offers **Create the administrator account in the browser** on its last page and opens the link itself. Later, choose **Set up sign-in** in the menu of the tray icon.
-- **Linux without a browser.** Forward the port from your computer with `ssh -L 9443:127.0.0.1:9443 USER@HOST`, then open the link there.
-- **Existing administrator.** `setup` only turns on password mode and prints the dashboard address. It changes no account. `setup --check` changes nothing and ends with exit code 3 if no administrator has completed the first sign-in.
+- **Windows installer.** When offered, **Create the administrator account in the browser** is selected by default. Clear it before choosing **Finish** to keep your current access mode and dashboard actions setting. Later, choose **Set up sign-in** in the menu of the tray icon.
+- **Linux without a browser.** For a loopback address, run the SSH forwarding command printed by `setup` on your computer, then open the link there. The default is `ssh -L 9443:127.0.0.1:9443 USER@THIS-HOST`.
+- **After an administrator completes sign-in.** `setup` turns on password mode, keeps the current dashboard actions setting and prints the dashboard address. It changes no account. `setup --check` changes nothing and ends with exit code 3 if no administrator has completed the first sign-in.
 
 `setup` is available from Collector 1.5.0. In 1.4.0, run `dashboard-key`, `dashboard-auth password` and `dashboard-actions on`, and sign in as `collector` with the setup password that `dashboard-key` prints. The setup password is valid for one sign-in within 7 days and also works in later versions.
 
-Until an access mode is chosen, a notice above the certificates explains how to set up the sign-in. To keep the dashboard without a sign-in and hide the notice, run `dashboard-auth local`.
+Until you choose an access mode, a notice above the certificates explains how to set up sign-in. Setting or clearing the dashboard address leaves the notice in place. To keep the dashboard without a sign-in and hide the notice, run `dashboard-auth local`.
 
 The first sign-in has three steps, and no other page opens until they are complete.
 
@@ -59,6 +59,8 @@ Browsers bind a passkey to a host name. They need a DNS name and a certificate t
 ```
 
 The TLS certificate must cover that name. [Import one from a certificate authority](certificates.md#certificate-from-a-certificate-authority), or issue a self-signed certificate with `renew-cert --name` and add it to the trusted certificates of each device. A running `serve` applies the address within a second.
+
+`setup` uses this address, including its port. On Windows, run `dashboard-origin` from the installed collector command prompt to update the tray icon and Start menu shortcut too. They can read the public address without access to the private data directory. Run `dashboard-origin --clear` to use the dashboard listener address again.
 
 - Passkeys work only at this address. At any other address the dashboard offers the password with an authenticator app or a recovery code.
 - Changing the host name makes existing passkeys unusable. Changing only the port keeps them.

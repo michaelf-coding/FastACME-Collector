@@ -41,11 +41,15 @@ try
     await Test.Section("upgrade from earlier layouts", () => CheckUpgrade(data.CreateSubdirectory("upgrade").FullName));
     await Test.Section("storage, validation, dashboard and API", () => CheckStorage(data));
     await Test.Section("state files", () => FileTests.Run(data.CreateSubdirectory("files").FullName));
+    await Test.Section("state publication", () => CheckPublication(data.CreateSubdirectory("publication").FullName));
     await Test.Section("state rotation", () => FileTests.Rotation(data.CreateSubdirectory("rotation").FullName));
     await Test.Section("state revocation", () => CheckRevocation(data.CreateSubdirectory("revoke").FullName));
     await Test.Section("listener admission", () => ListenerTests.Run(data.CreateSubdirectory("listener").FullName));
     await Test.Section("UDP exchange", () => UdpTests.Run(data.CreateSubdirectory("udp").FullName));
     await Test.Section("email alerts", () => AlertTests.Run(data.CreateSubdirectory("alerts").FullName));
+    await Test.Section("alert inventory", AlertInventoryTests.Run);
+    await Test.Section("alert delivery", () => AlertDeliveryTests.Run(data.CreateSubdirectory("delivery").FullName));
+    await Test.Section("alert subscriptions", () => AlertSubscriptionTests.Run(data.CreateSubdirectory("alert-subscriptions").FullName));
     await Test.Section("management", () => ManagementTests.Run(data.CreateSubdirectory("management").FullName));
     await Test.Section("accounts", () => AccountTests.Run(data.CreateSubdirectory("accounts").FullName));
     await Test.Section("sign-in", () => SignInTests.Run(data.CreateSubdirectory("sign-in").FullName));
@@ -264,6 +268,15 @@ static void CheckUnits()
         api.Contains("InaccessiblePaths=/var/lib/fastacme-collector/state/identity.json") &&
         api.Contains("IPAddressDeny=any") && api.Contains("IPAddressAllow=localhost"), "API unit access");
     Check(!collector.Any(line => line.StartsWith("IPAddress", StringComparison.Ordinal)), "collector unit network");
+
+    var install = Unit("debian-postinst");
+    int migrate = Array.FindIndex(install, line => line.Contains(" migrate --data"));
+    int probe = Array.FindIndex(install, line => line.Contains(" setup --check --data"));
+    int start = Array.FindIndex(install, line => line.StartsWith("deb-systemd-invoke "));
+    Check(migrate >= 0 && migrate < probe && probe < start, "package migrates and checks setup before starting services");
+    Check(install.Any(line => line.Contains("is-enabled") && line.Contains("$api")) &&
+        install.Any(line => line.Contains("deb-systemd-invoke start \"$api\"")),
+        "conversion starts the optional read API only when enabled");
 }
 
 static void CheckUpgrade(string directory)
@@ -414,6 +427,69 @@ static void CheckUpgrade(string directory)
     }
 }
 
+static void CheckPublication(string directory)
+{
+    var clock = new TestClock();
+    var store = new CollectorStore(directory, clock);
+    store.Initialize(51877);
+    var log = new List<string>();
+    store.Log = (message, _) => log.Add(message);
+    var pairing = store.IssueKey("Web").Split('.');
+    string id = pairing[2];
+    using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var row = new CertificateRow("one.example", clock.UtcNow.AddDays(1), "RSA 2048", "dns-01");
+    string rows = Path.Combine(directory, "rows");
+    Directory.Move(rows, rows + ".away");
+    var receiver = new ReportListener.Receiver(store, time: clock);
+    var request = UdpTests.Pack(pairing, signer, new Report(id, clock.UtcNow, Nonce(), "2.7.0", [row]));
+    Check(receiver.Process(request.Fragments.Single(), new IPEndPoint(IPAddress.Loopback, 40000)) is [var ack] &&
+        ack.SequenceEqual(request.ExpectedAck) &&
+        new CollectorStore(directory, clock).Host(id) is { Paired: true } && store.Rows().Count == 1 &&
+        store.PublishedRows().Count == 0, "first report acknowledged and saved during an API publication failure");
+    Check(log.Any(message => message.Contains(id) && message.Contains("retry")), "API publication failure logged");
+
+    string managed = store.IssueKey("Mail").Split('.')[2];
+    using var replyKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+    var first = new ManagedReport(2, "report", managed, clock.UtcNow, Nonce(), "2.8.0",
+        Base64Url.EncodeToString(FastACME.Reporting.ReportCipher.Point(replyKey)),
+        Certificates: [row with { Website = "mail.example" }]);
+    byte[] body = Protocol.Encode(first);
+    Check(store.AcceptManaged(managed, signer.ExportSubjectPublicKeyInfo(),
+        signer.SignData(body, HashAlgorithmName.SHA256), body) != null && store.Host(managed) is { Paired: true },
+        "first managed report acknowledged during an API publication failure");
+    store.RetryPublications(CancellationToken.None);
+    Check(log.Count(message => message.Contains("retry")) == 2, "one publication warning per affected host");
+    Directory.Move(rows + ".away", rows);
+    store.RetryPublications(CancellationToken.None);
+    var api = new CollectorStore(directory, clock);
+    Check(api.PublishedRows().Count == 2 && api.PublishedRows().SequenceEqual(store.Rows()),
+        "API publication recovers without another report");
+    Check(log.Count(message => message.Contains("synchronized")) == 2, "publication recovery logged for each host");
+
+    // Two replacements within one filesystem tick can have the same timestamp and size.
+    string file = $"client-{Convert.ToHexString(Base64Url.DecodeFromChars(id))}.json";
+    var stamp = DateTime.UtcNow;
+    foreach (string label in new[] { "Web", "App" })
+    {
+        store.SetLabel(id, label);
+        File.SetLastWriteTimeUtc(Path.Combine(directory, "clients", file), stamp);
+        File.SetLastWriteTimeUtc(Path.Combine(rows, file), stamp);
+        Check(store.Hosts().Single(h => h.Id == id).Label == label &&
+            store.Rows().Single(r => r.ClientId == id).ClientLabel == label &&
+            api.PublishedRows().Single(r => r.ClientId == id).ClientLabel == label,
+            "rapid same-size replacement updates host, dashboard and API caches");
+    }
+    Directory.Move(rows, rows + ".away");
+    clock.UtcNow += TimeSpan.FromMinutes(1);
+    Check(Submit(store, signer, id, new Report(id, clock.UtcNow, Nonce(), "2.7.1", [row])),
+        "existing host can report during another outage");
+    Directory.Move(rows + ".away", rows);
+    new CollectorStore(directory, clock).Revoke(id);
+    store.RetryPublications(CancellationToken.None);
+    Check(store.Hosts().Single().Id == managed && store.Rows().Single().ClientId == managed &&
+        api.PublishedRows().SequenceEqual(store.Rows()), "retry after revoke cannot restore deleted rows");
+}
+
 static void CheckRevocation(string directory)
 {
     var clock = new TestClock();
@@ -473,18 +549,60 @@ static async Task CheckProcesses(string directory)
         return (await output).Trim();
     }
 
+    foreach (string host in new[] { "127.0.0.1", "127.0.0.2", "[::1]" })
+        Check(FastACME.Collector.Program.SetupTunnel(new Uri($"https://{host}:9555/setup/start?key=fixture")) ==
+            $"ssh -L 9555:{host}:9555 USER@THIS-HOST", $"setup forwards to the configured loopback listener {host}");
+    Check(FastACME.Collector.Program.SetupTunnel(new Uri("https://collector.example:9443/")) == null,
+        "no forwarding hint for a public dashboard origin");
+    await Exit(1, "migrate");
+    Check(!Directory.EnumerateFileSystemEntries(directory).Any(), "migration never initializes a missing identity");
     await Execute("init", "--port", "54321");
     var store = new CollectorStore(directory);
     Check(store.Settings().Port == 54321, "configured port");
     using var certificate = store.LoadCertificate();
     Check((await Execute("server-cert")).ReplaceLineEndings() == certificate.ExportCertificatePem().ReplaceLineEndings(),
         "public PEM export");
+    // Simulate the old single-folder layout, including a file that normal startup sweeps.
+    string[] Snapshot() => Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.AllDirectories)
+        .Order(StringComparer.Ordinal).Select(path => Path.GetRelativePath(directory, path) +
+            (Directory.Exists(path) ? "/" : " " + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))))).ToArray();
+    _ = store.IssueKey("legacy");
+    string client = Directory.EnumerateFiles(Path.Combine(directory, "clients"), "client-*.json").Single();
+    string legacy = Path.Combine(directory, "state", Path.GetFileName(client));
+    File.Move(client, legacy);
+    Directory.Delete(Path.Combine(directory, "clients"));
+    Directory.Delete(Path.Combine(directory, "accounts"));
+    string abandoned = Path.Combine(directory, "state", ".tmp-old");
+    File.WriteAllText(abandoned, "left over");
+    File.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-1));
+    string[] before = Snapshot();
     await Exit(3, "setup", "--check");
+    Check(before.SequenceEqual(Snapshot()), "setup check preserves the entire legacy tree");
+    await Execute("migrate");
+    Check(File.Exists(client) && !File.Exists(legacy) && !File.Exists(abandoned),
+        "explicit migration moves the legacy client and sweeps temporary files");
+    // A 1.3 password becomes a pending account only during migration.
+    var state = new StateFiles(directory);
+    state.Write("dashboard.sha256", SHA256.HashData("fixture"u8));
+    before = Snapshot();
+    await Exit(3, "setup", "--check");
+    Check(before.SequenceEqual(Snapshot()), "setup check leaves the legacy password and accounts alone");
+    await Execute("migrate");
+    Check(store.Accounts.Find("collector") is { Complete: false, Setup: not null }, "explicit password migration");
     string link = await Execute("setup");
     const string Start = "https://127.0.0.1:9443/setup/start?key=";
     Check(link.StartsWith(Start) && store.Accounts.FindBySetupLink(link[Start.Length..])?.Name == "collector",
         "setup link alone on standard output");
     await Exit(3, "setup", "--check");
+    var created = DateTimeOffset.UtcNow;
+    store.Accounts.Change("collector", account => account with
+    {
+        Setup = null, Password = PasswordHash.Create("fixture", created, 1000),
+        Authenticator = new(OneTimeCode.NewSecret(), created, 0), Recovery = new([], created)
+    });
+    before = Snapshot();
+    await Exit(0, "setup", "--check");
+    Check(before.SequenceEqual(Snapshot()), "setup check preserves a completed administrator");
     string setup = await Execute("dashboard-key");
     Check(store.Accounts.IsSetupPassword(store.Accounts.Find("collector")!, setup), "setup password alone on standard output");
     setup = await Execute("dashboard-user", "add", "alice", "--email", "alice@example.com");

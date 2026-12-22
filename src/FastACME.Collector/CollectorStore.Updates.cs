@@ -58,10 +58,10 @@ internal sealed partial class CollectorStore
 
     // The update service runs with more rights than the collector. It accepts only the version of the latest
     // signed release from this file.
-    public UpdateRequest RequestUpdate(string version)
+    public UpdateRequest RequestUpdate(string version, string from)
     {
         ReadIdentity();
-        var request = new UpdateRequest(Guid.NewGuid().ToString("N"), version, time.GetUtcNow());
+        var request = new UpdateRequest(Guid.NewGuid().ToString("N"), version, time.GetUtcNow(), From: from);
         files.Write(UpdateRequestFile, UpdateFiles.Serialize(request));
         return request;
     }
@@ -69,27 +69,40 @@ internal sealed partial class CollectorStore
     public UpdateRequest? UpdateRequested() => UpdateFiles.Read<UpdateRequest>(Path.Combine(files.FolderPath, UpdateRequestFile));
 
     // Paired hosts that report an older FastACME version than the latest release.
-    public IReadOnlyList<(HostView Host, AvailableUpdate Update)> OutdatedHosts(UpdateState state) =>
-        [.. Hosts().Where(host => host.Paired)
+    public IReadOnlyList<(HostView Host, AvailableUpdate Update)> OutdatedHosts(UpdateState state,
+        IReadOnlyList<HostView>? hosts = null) =>
+        [.. (hosts ?? Hosts()).Where(host => host.Paired)
             .Select(host => (Host: host, Update: state.For(UpdateManifest.FastAcme, host.FastAcmeVersion)))
             .Where(entry => entry.Update != null).Select(entry => (entry.Host, entry.Update!))];
 
     // The setting and the result as text, for status and update-check.
     public string DescribeUpdates(UpdateState state, string installed)
     {
+        string LastCheck(string product)
+        {
+            if (state.AttemptedAt == null)
+                return "";
+            if (state.Product(product).CheckedAt is not { } success)
+                return ", check failed, no successful check yet";
+            return (state.CheckFailed(product) ? ", check failed, stale result" : "") + $", last successful check {success:O}";
+        }
+
         var text = new System.Text.StringBuilder();
         text.AppendLine($"Update check: {(state.Enabled ? "on" : "off")}, " +
-            (state.AttemptedAt is { } last ? $"last run {last:O}" : "not run yet"));
+            (state.AttemptedAt is { } last ? $"last attempt {last:O}" : "not run yet"));
         text.Append($"Collector version: {installed}");
-        text.AppendLine(state.For(UpdateManifest.Collector, installed) is { } collector
+        text.Append(state.For(UpdateManifest.Collector, installed) is { } collector
             ? $", {collector.Title} is available: {collector.Notes}"
-            : state.Collector?.Latest != null ? ", up to date" : "");
+            : state.Collector?.Latest != null && !state.CheckFailed(UpdateManifest.Collector) ? ", up to date" : "");
+        text.AppendLine(LastCheck(UpdateManifest.Collector));
         if (state.FastAcme?.Latest is { } latest)
         {
             int outdated = OutdatedHosts(state).Count;
             text.AppendLine($"Latest FastACME version: {latest}, {outdated} {(outdated == 1 ? "host runs" : "hosts run")} " +
-                "an older version");
+                "an older version" + LastCheck(UpdateManifest.FastAcme));
         }
+        else if (state.AttemptedAt != null)
+            text.AppendLine("Latest FastACME version: unknown" + LastCheck(UpdateManifest.FastAcme));
         return text.ToString();
     }
 }

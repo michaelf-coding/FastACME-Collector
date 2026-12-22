@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using static FastACME.Collector.Tray.Native;
 
 namespace FastACME.Collector.Tray;
@@ -16,7 +17,16 @@ internal static class Actions
 
     private static string SystemProgram(string program) => Path.Combine(Environment.SystemDirectory, program);
 
-    public static void OpenDashboard(ServiceSnapshot service) => Open(service.DashboardAddress);
+    // Read on every launch so an already running tray follows dashboard-origin changes.
+    public static void OpenDashboard(ServiceSnapshot service)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = machine.OpenSubKey(DashboardLaunch.RegistryPath);
+        var published = key?.GetValue(DashboardLaunch.RegistryValue) as string[];
+        Open(service.DashboardAddress(published));
+    }
 
     public static void OpenDocumentation() => Open(Documentation);
 

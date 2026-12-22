@@ -33,7 +33,7 @@ These examples target Collector 1.5.0 from the [releases page](https://github.co
 
 Each release includes a Windows installer and a Debian package. Download one of them and `SHA256SUMS.txt` from the same release and [verify both files](docs/deployment.md#verify-a-release) first.
 
-- **Windows.** Run `FastACME-Collector.v1.5.0.win-x64-setup.exe`. Setup creates the collector keys, registers the **FastACME Collector** service and starts it. On its last page, setup offers to create the administrator account in the browser. Use the tray icon to open the dashboard, create a pairing key or show the status with the certificate fingerprint. See the [Windows installer](docs/deployment.md#windows-installer) guide.
+- **Windows.** Run `FastACME-Collector.v1.5.0.win-x64-setup.exe`. Setup creates the collector keys, registers the **FastACME Collector** service and starts it. When offered, **Create the administrator account in the browser** is selected by default. Clear it before choosing **Finish** to keep your current access mode and dashboard actions setting. Use the tray icon to open the dashboard, create a pairing key or show the status with the certificate fingerprint. See the [Windows installer](docs/deployment.md#windows-installer) guide.
 - **Debian and Ubuntu.** Run `sudo apt install ./fastacme-collector_1.5.0_amd64.deb`. The package creates the service account and the collector keys, then enables and starts `fastacme-collector.service`. Run commands with `sudo fastacme-collector`, for example `sudo fastacme-collector setup` to create the administrator account, `sudo fastacme-collector status` and `sudo fastacme-collector key`. See the [Debian package](docs/deployment.md#debian-package) guide.
 
 The service starts with the system. Continue with [pairing a reporter](#pair-a-reporter). In the commands of this guide, replace `./FastACME.Collector` with `sudo fastacme-collector` for the package, or with `FastACME.Collector.exe` in the command prompt from the Windows tray icon.
@@ -76,17 +76,17 @@ To name a host on the dashboard, create its key with `key --label "Web server"` 
 
 ## Upgrade an existing collector
 
-**Upgrade Collector to 1.5.0 first, then the reporting hosts to FastACME 2.9.0.** Keep existing pairings. Follow the [platform instructions](docs/deployment.md#upgrade-to-the-separated-folder-layout) before using the new binary. An existing installation from an archive can stay one, or [move to the package](docs/deployment.md#move-a-manual-installation-to-the-package) or the [Windows installer](docs/deployment.md#move-a-manual-installation-to-the-service), which can install later releases with one click.
+**If you update both products, upgrade Collector first.** FastACME 2.6.0 or later can keep reporting. Host updates require FastACME 2.9.0 or later and permission on the host. Keep existing pairings.
 
-A collector 1.4.0 from the Windows installer or the Debian package can [install the update itself](docs/deployment.md#install-an-update). It needs no manual steps. For other installations and older versions, follow these steps.
+**From 1.4.0 with the Windows installer or Debian package**, [back up the data directory](docs/deployment.md#updates), then [install the update](docs/deployment.md#install-an-update) in Settings, from the tray or with `update`. The dashboard will be briefly unavailable. Sign in again and check the host list after the restart.
 
-1. Review `command list` if you use management and pause the reporters. Stop `api` if used, then `serve`. Back up the complete Collector data directory and each host's reporter state with permissions intact. Keep the matching binaries and service settings.
-2. Install the verified Collector release. On Linux, update both installed units and preserve local overrides. Run `./FastACME.Collector status` as the collector account with the existing data directory. Collector 1.2.0 already uses the four folders. On older installations `status` moves files.
-3. Verify client IDs and the dashboard certificate fingerprint. Start `serve` to rebuild the published rows, then `api` if used. [Update each paired host](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md#upgrade-a-paired-host) without repeating `setup`. Confirm the next report under the same ID.
+For older installations and archives, follow the [backup and migration steps](docs/deployment.md#upgrade-to-the-separated-folder-layout). Use the [Windows installer](docs/deployment.md#upgrade-or-remove-the-windows-installation) or [Debian package](docs/deployment.md#upgrade-or-remove-the-package) for a packaged installation. Archive users can keep their current layout or switch to the [Windows service](docs/deployment.md#move-a-manual-installation-to-the-service) or [Debian package](docs/deployment.md#move-a-manual-installation-to-the-package).
+
+Verify client IDs and the dashboard certificate fingerprint. If you [update paired hosts](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md#upgrade-a-paired-host), skip `setup` and confirm the next report under the same ID.
 
 **In password mode**, when you upgrade from 1.3.0 or earlier, the dashboard password becomes the setup password of the user `collector`. See [coming from Collector 1.3.0](docs/sign-in.md#coming-from-collector-130).
 
-**Plan for rollback.** Restore the matching pre-upgrade backup with the older binaries and settings. Collector 1.4.0 can also read the data of 1.5.0. Collector 1.3.0 does not know dashboard users, and Collector 1.2.0 rejects client records rewritten by later versions. If you keep Collector after it has accepted a timed report or poll, returning that host to FastACME 2.7.1 or earlier requires [a fresh pairing](docs/deployment.md#roll-back-a-reporting-host).
+**Plan for rollback.** After an in-app upgrade from 1.4.0, [restore the previous package](docs/deployment.md#show-the-result-or-restore-the-previous-version) with `update --rollback`. For a full restore or older versions, use the matching pre-upgrade backup, binaries and settings. Collector 1.3.0 does not know dashboard users, and Collector 1.2.0 rejects client records rewritten by later versions. If you keep Collector after it has accepted a timed report or poll, returning that host to FastACME 2.7.1 or earlier requires [a fresh pairing](docs/deployment.md#roll-back-a-reporting-host).
 
 ## Read the dashboard
 
@@ -96,7 +96,7 @@ Rows appear in expiry order. Red marks expired certificates, amber marks certifi
 
 **Last updated** measures the time since the host's latest accepted report, in minutes, hours, or days and hours. Hosts report daily. A row older than 48 hours is marked amber and a notice above the table counts the hosts that have gone quiet. Change the threshold with `serve --stale-after HOURS`. An offline host leaves its previous snapshot visible. Check the live service separately to confirm which certificate it serves.
 
-The dashboard is read-only unless you turn on [dashboard actions](#dashboard-actions).
+[Dashboard actions](#dashboard-actions) control which host operations administrators can perform in the browser.
 
 Each new report replaces that host's entire snapshot, so an empty report clears its rows. A snapshot can contain up to 4,096 rows and 1 MiB of JSON. If any field fails the [text and website checks](docs/protocol.md#text-fields), Collector rejects the whole report.
 
@@ -177,13 +177,13 @@ Hosts with FastACME 2.9.0 or later that allow it can be updated from the collect
 
 ## Dashboard access and TLS
 
-By default, anyone with loopback access can view the dashboard without a password. On shared hosts or behind a reverse proxy, enable password mode. `setup` turns it on together with [dashboard actions](#dashboard-actions) and prints a link that creates the administrator `collector`. The Windows installer opens the link on its last page. The first sign-in asks for a new password and a second step, either a passkey or an authenticator app.
+A new installation starts in local mode. Anyone with loopback access can view the dashboard without signing in. On a shared host or behind a reverse proxy, enable password mode. The Windows installer can start setup on its last page. When offered, **Create the administrator account in the browser** is selected by default. Clear it before choosing **Finish** to keep your current access mode and dashboard actions setting. To set up the first administrator later, run the following command.
 
 ```sh
 ./FastACME.Collector setup
 ```
 
-`setup` is available from Collector 1.5.0. In 1.4.0, use `dashboard-key` and `dashboard-auth password` as described in [set up the first administrator](docs/sign-in.md#set-up-the-first-administrator).
+Collector 1.5.0 and later support `setup`. It enables password mode and [dashboard actions](#dashboard-actions), reuses a pending administrator or creates `collector`, and prints a link for the first sign-in. Once an administrator has completed sign-in, `setup` enables password mode and keeps the current actions setting. To enable sign-in without host controls on a new installation, use `dashboard-key` followed by `dashboard-auth password`. This also works on 1.4.0. See [set up the first administrator](docs/sign-in.md#set-up-the-first-administrator) and [dashboard access mode](docs/certificates.md#dashboard-access-mode).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sign-in-dark.png">
@@ -192,11 +192,11 @@ By default, anyone with loopback access can view the dashboard without a passwor
 
 Administrators can add users, who either administer the dashboard or only view it. Passkeys need a host name that browsers trust. On Linux, an included fail2ban jail blocks addresses that repeatedly fail to sign in. See [sign in to the dashboard](docs/sign-in.md).
 
-The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports. The API never changes state, and the dashboard does so only with dashboard actions on.
+The dashboard and optional read API share one TLS identity. You can [renew, stage or import a certificate](docs/certificates.md). Both listeners use HTTP/1.1 and allow up to eight simultaneous connections per client address. The read-only API runs separately, reads the rows published by `serve` and requires a [trusted reader certificate](docs/api.md#authorize-one-reader). Neither HTTPS listener accepts reports.
 
 ### Dashboard actions
 
-In password mode you can let administrators make changes from the browser.
+In password mode, administrators can manage users, email alerts and [Collector updates](docs/deployment.md#install-an-update) even with dashboard actions off. To enable host controls, run this command.
 
 ```sh
 ./FastACME.Collector dashboard-actions on
@@ -207,7 +207,7 @@ In password mode you can let administrators make changes from the browser.
   <img alt="The certificate table with an Actions column. Each row has a Renew button, and an open row menu offers Renew when due, Force renewal, Host details and Revoke host." src="docs/screenshots/certificates.png">
 </picture>
 
-The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Requesting a renewal or an update of FastACME also asks for the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` makes the dashboard read-only again. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
+The certificate table gains an Actions column, and the host pages gain the matching buttons. Administrators can create pairing keys, set labels, revoke hosts and cancel requests. Queuing renewals, FastACME updates or rollbacks on hosts also requires the management passphrase each time, and an installed service must be [allowed to read the management key](docs/dashboard-actions.md#let-the-service-read-the-management-key). `dashboard-actions off` disables these host controls. See [dashboard actions](docs/dashboard-actions.md) for each page, the request checks and the log entries.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">

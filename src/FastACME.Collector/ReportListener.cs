@@ -243,6 +243,7 @@ internal static class ReportListener
         private long lastWarning = -60_000;
         private long lastBusy = -60_000;
         private long nextSweep;
+        private long nextExpiry = long.MaxValue;
 
         internal void Warn()
         {
@@ -265,13 +266,20 @@ internal static class ReportListener
         // Moves transfers that passed their deadline into the finished history.
         private void Sweep(long now, long unixSeconds)
         {
+            nextExpiry = long.MaxValue;
             foreach (var state in clients.Values)
             {
-                foreach (var transfer in state.Transfers.Where(t => t.Deadline <= now).ToList())
-                    Finish(state, transfer);
+                // All transfers have the same lifetime, so the oldest has the first deadline.
+                while (state.Transfers.Count > 0 && state.Transfers[0].Deadline <= now)
+                    Finish(state, state.Transfers[0]);
+                if (state.Transfers.Count > 0)
+                    nextExpiry = Math.Min(nextExpiry, state.Transfers[0].Deadline);
                 state.Forget(unixSeconds);
             }
         }
+
+        private bool AtCapacity(ClientState state, int length) =>
+            state.Transfers.Count >= limits.Transfers || inFlight >= MaxTransfers || inFlightBytes + length > MaxTransferBytes;
 
         private void Finish(ClientState state, Transfer transfer)
         {
@@ -348,11 +356,17 @@ internal static class ReportListener
                 }
                 if (transfer == null)
                 {
-                    // A new transfer never replaces one in progress.
-                    if (state.Transfers.Count >= limits.Transfers || inFlight >= MaxTransfers ||
-                        inFlightBytes + length > MaxTransferBytes) return null;
+                    // Reclaim expired slots and bytes between periodic sweeps. Repeated refusals
+                    // need no further scan until another transfer could have expired.
+                    if (AtCapacity(state, length))
+                    {
+                        if (now < nextExpiry) return null;
+                        Sweep(now, unixSeconds);
+                        if (AtCapacity(state, length)) return null;
+                    }
                     transfer = new Transfer(header.ToArray(), peer, length, now + 5000, timed);
                     state.Transfers.Add(transfer);
+                    nextExpiry = Math.Min(nextExpiry, transfer.Deadline);
                     ++inFlight;
                     inFlightBytes += length;
                 }

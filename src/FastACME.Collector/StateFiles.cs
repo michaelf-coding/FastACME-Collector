@@ -85,6 +85,17 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
 
     public void Check()
     {
+        CheckAccess();
+        if (!swept)
+        {
+            swept = true;
+            RemoveAbandoned();
+        }
+    }
+
+    // Read-only status checks must not sweep even abandoned temporary files.
+    public void CheckAccess()
+    {
         var directory = new DirectoryInfo(folder);
         if (!directory.Exists)
             throw new CollectorException("Run init first.");
@@ -109,11 +120,6 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         }
         // Only an administrator can change the owner of an existing folder. Check it once per process.
         ownerVerified = true;
-        if (!swept)
-        {
-            swept = true;
-            RemoveAbandoned();
-        }
     }
 
     // Older writes used unprefixed random names that cannot be distinguished from operator files.
@@ -297,6 +303,12 @@ internal sealed class StateFiles(string data, string name = StateFiles.State)
         var file = new FileInfo(Path.Combine(folder, name));
         return (file.LastWriteTimeUtc, file.Exists ? file.Length : -1);
     }
+
+    // Read again next time if the file changed during the read or a rapid replacement
+    // could still share its timestamp and size.
+    public (DateTime Modified, long Length) StableStamp(string name, (DateTime Modified, long Length) before) =>
+        Stamp(name) == before && DateTime.UtcNow - before.Modified > TimeSpan.FromSeconds(2) ? before : default;
+
     public void Delete(string name) => File.Delete(Path.Combine(folder, name));
 
     // Move a private staged file into place in one operation under the state lock.

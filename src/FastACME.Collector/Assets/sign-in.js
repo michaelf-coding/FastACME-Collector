@@ -138,12 +138,17 @@
 
   // Follows an update. The collector restarts, so the page is loaded again when it answers after a failure,
   // when the session has ended, or when the update is no longer in progress.
-  if (document.querySelector("[data-poll]")) {
+  const status = document.querySelector("[data-poll] [role=status]");
+  if (status) {
     let failed = false;
     const poll = async () => {
       try {
         const response = await fetch(location.pathname, { redirect: "manual", signal: AbortSignal.timeout(5000) });
-        if (failed || !response.ok || !(await response.text()).includes("data-poll")) return location.reload();
+        if (failed || !response.ok) return location.reload();
+        const page = new DOMParser().parseFromString(await response.text(), "text/html");
+        const current = page.querySelector("[data-poll] [role=status]");
+        if (!current) return location.reload();
+        if (status.textContent !== current.textContent) status.textContent = current.textContent;
       } catch {
         failed = true;
       }

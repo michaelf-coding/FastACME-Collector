@@ -72,6 +72,17 @@ internal static class SignInTests
         Check(page.Status == HttpStatusCode.OK && page.Body.Contains("Sign-in is not set up") && page.Body.Contains("run the setup command") &&
             (await admin.Get("/setup/start?key=x")).Status == HttpStatusCode.NotFound, "hint before the setup");
 
+        var command = new CollectorStore(directory, clock);
+        command.SetDashboardOrigin("https://collector.example.net:10443");
+        Check((await admin.Get("/")).Body.Contains("Sign-in is not set up"), "setting an address first keeps the setup hint");
+        command.SetDashboardOrigin(null);
+        command.SetDashboardActions(false);
+        Check(new CollectorStore(directory, clock).ModeUndecided, "clearing the address and disabling actions do not choose a mode");
+        command.SetDashboardAuth("local");
+        command.SetDashboardOrigin("https://collector.example.net:10443");
+        Check(!(await admin.Get("/")).Body.Contains("Sign-in is not set up"), "an explicit choice of local mode dismisses the setup hint");
+        command.SetDashboardOrigin(null);
+
         // Another process changes the mode. The link works at once.
         string link = new Uri(new CollectorStore(directory, clock).SetUpDashboard().Address).PathAndQuery;
         string key = link.Split('=')[1];

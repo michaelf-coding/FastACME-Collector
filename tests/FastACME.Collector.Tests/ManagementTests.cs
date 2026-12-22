@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using FastACME.Collector;
 using FastACME.Reporting;
+using FastACME.Updates;
 
 // Version 2 requests, signed commands and replies. The helpers act as a reference reporter.
 internal static class ManagementTests
@@ -222,6 +223,10 @@ internal static class ManagementTests
         Check(history.Contains($"Last contact: {clock.UtcNow:O}") && history.Contains($"Last v2 contact: {now:O}") &&
             history.Contains("Capabilities: unconfirmed after v1 report (last v2: renew)"),
             "latest report and latest management contact survive restart");
+        var dashboard = DashboardPages.Host(new("", clock.UtcNow, TimeSpan.FromHours(48), []), store.Host(id)!, [], [], null, null);
+        Check(dashboard.Contains($"<dt>Last report</dt><dd><time datetime=\"{Dashboard.Iso(clock.UtcNow)}\"") &&
+            dashboard.Contains($"<dt>Last management contact</dt><dd><time datetime=\"{Dashboard.Iso(now)}\"") &&
+            !dashboard.Contains("<dt>Last contact</dt>"), "dashboard separates the latest v1 report from the earlier v2 contact");
         Check(Submit(store, signer, Request(capabilities: [])) != null &&
             store.Describe(id).Contains("Capabilities: none") && !store.Status().Contains("managed (") &&
             !store.Status().Contains("unconfirmed"), "v2 poll clears previous capabilities");
@@ -428,6 +433,18 @@ internal static class ManagementTests
 
         store.Revoke(id);
         Check(Directory.GetFiles(Path.Combine(data, "state"), "commands-*.json").Length == 0, "revocation removes the queue");
+
+        // A new pairing with the same collector and management key has its own sequence.
+        var reopened = new CollectorStore(data, clock);
+        string nextId = reopened.IssueKey().Split('.')[2];
+        using var nextSigner = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        Check(nextId != id && Submit(reopened, nextSigner, Request("report") with { ClientId = nextId }) != null,
+            "new pairing after revocation");
+        var initial = reopened.QueueCommand(nextId, "renew", "renewal-a", Passphrase);
+        var continuing = new CollectorStore(data, clock);
+        Check(Decode(initial.Payload) is { Sequence: 1, ClientId: var target } && target == nextId &&
+            continuing.QueueCommand(nextId, "renew", "renewal-b", Passphrase).Sequence == 2,
+            "the new client ID starts at one and keeps its progress across restarts");
     }
 
     private static async Task Udp(string data)
@@ -620,6 +637,19 @@ internal static class ManagementTests
             Base64Url.DecodeFromChars(command.Signature)) &&
             Decode(Base64Url.DecodeFromChars(command.Payload)) is { Sequence: 1, Force: true } renewal &&
             renewal.ExpiresAt - renewal.IssuedAt == TimeSpan.FromHours(2), "child command verifies");
+
+        Submit(store, signer, new(2, "poll", id, now.AddSeconds(2), Nonce(), "2.9.0", Point(replyKey), 0, ["update"]));
+        store.ChangeUpdates(state => state.With(UpdateManifest.FastAcme, new ProductState().With(
+            UpdateCheckTests.Manifest(UpdateManifest.FastAcme, "2.10.0", rollbackSafe: false), now)));
+        var export = await Execute(null, "command", "update", id, "--export", Path.Combine(directory, "update.json"));
+        Check(export.Code == 0 && export.Error.Contains("Rollback is unavailable") && store.Commands(id)!.Count == 2,
+            "exporting an update warns without signing or queuing");
+        var update = await Execute(Passphrase, "command", "update", id, "--ttl", "6");
+        Check(update.Code == 0 && update.Error.Contains($"FastACME 2.10.0 on host {id}") &&
+            update.Error.Contains(UpdateWarnings.Hosts(false)) && update.Output.StartsWith("Queued command 3 (update to 2.10.0)") &&
+            store.Commands(id)![^1] is { Action: "update", Detail: "2.10.0" } requestUpdate &&
+            requestUpdate.ExpiresAt - requestUpdate.IssuedAt == TimeSpan.FromHours(6),
+            "the host warning preserves redirected passphrase input, command output and lifetime");
     }
 
     // Recomputes every derived value of docs/protocol-vectors.json from its inputs.

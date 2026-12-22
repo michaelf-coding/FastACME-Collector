@@ -22,7 +22,7 @@ internal sealed record CertificateRow(string Website, DateTimeOffset ExpiresAt,
 // consecutive failed attempts that end with the latest one, and is 0 after a success.
 internal sealed record LastRenewal(DateTimeOffset At, string Status, int Failures);
 
-// Version 2 request body. A poll carries no certificates and leaves the stored snapshot unchanged.
+// A v2 poll updates the installed version without refreshing certificates or their report time.
 internal sealed record ManagedReport(int Protocol, string Kind, string ClientId, DateTimeOffset ReportedAt,
     string Nonce, string FastAcmeVersion, string ReplyKey, ulong LastSequence = 0, string[]? Capabilities = null,
     CommandResult[]? CommandResults = null, string[]? ChallengeProfiles = null,

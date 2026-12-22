@@ -57,19 +57,23 @@ Each entry in `files` has these fields.
 
 ## Publish a release
 
+Before cutting a new stable line, check the [upgrade workflow](../.github/workflows/package-upgrade.yml). Pin the last published stable Windows installer and Debian package by filename and SHA-256 from its verified manifest. On fresh hosted runners, both upgrades must retain the existing data directory, client IDs, TLS identity and optional API state after restarting the services. Keep the fresh installation and candidate reinstall tests too.
+
 1. Add `docs/release-notes/<version>.json` next to the release notes. It needs all five policy fields. The release workflow stops without it.
+
+   Enable one-click installation only after checking the shipped updater, the installation path and the saved data. The Collector updater restores the previous package if startup fails. It requires both flags below and an eligible installed version. Test that version’s readers against populated queues and alert data. The FastACME client can allow installation with rollback disabled. Its confirmation then warns users to keep a backup.
 
    ```json
    {
      "security": false,
      "oneClick": true,
      "rollbackSafe": true,
-     "minUpdateFrom": "1.3.0",
-     "requires": { "fastacme": "2.8.0" }
+     "minUpdateFrom": "1.4.0",
+     "requires": { "fastacme": "2.6.0" }
    }
    ```
 
-2. Push the version tag and approve the `release` environment. The workflow builds and attests the files, writes the manifest and creates a **draft** release.
+2. For a stable release, confirm the release line in `SECURITY.md` and keep the other supported lines until their support changes. Push the version tag and approve the `release` environment. If starting a manual run, use the same tag for the workflow ref and input, for example `gh workflow run release.yml --ref v1.4.0 -f tag=v1.4.0`. The workflow builds and attests the files, writes the manifest and creates a **draft** release.
 3. Verify the attestation of `update-manifest.json` against the release tag, sign the file with the release key and add `update-manifest.json.sig` to the draft.
 4. Publish the draft as the latest release. Programs read the manifest of the latest release only.
 

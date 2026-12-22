@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using FastACME.Collector;
+using FastACME.Collector.Alerts;
 using Microsoft.AspNetCore.Builder;
 
 // Dashboard auth mode, TLS certificate renewal, import and reload.
@@ -18,6 +19,7 @@ internal static class TlsTests
     {
         Arguments(directory);
         Activation(Path.Combine(directory, "activation"));
+        IdleMonitor(Path.Combine(directory, "idle"));
         await AuthMode(Path.Combine(directory, "auth"));
         await Renewal(Path.Combine(directory, "renewal"));
         await Import(Path.Combine(directory, "import"));
@@ -206,6 +208,41 @@ internal static class TlsTests
         Check(longest.NotAfter.ToUniversalTime() == clock.UtcNow.AddDays(CollectorStore.MaxDays).UtcDateTime &&
             longest.NotAfter.ToUniversalTime() - longest.NotBefore.ToUniversalTime() <= TimeSpan.FromDays(CollectorStore.MaxDays),
             "maximum renewal stays within the certificate validity limit");
+    }
+
+    private sealed class ReloadClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+        public override long GetTimestamp() => Now.UtcTicks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    private static void IdleMonitor(string directory)
+    {
+        var clock = new ReloadClock();
+        var store = new CollectorStore(directory, clock);
+        store.Initialize(0, days: 90);
+        using var source = new CertificateSource(store, clock: clock);
+        var writer = new CollectorStore(directory, clock);
+        var previous = FastACME.Collector.Program.CertificateSnapshot(source);
+        var (events, state) = AlertMonitor.Evaluate(MonitorState.Empty, [], clock.Now, TimeSpan.FromDays(1), [], previous);
+        foreach (int days in new[] { 6, 120 })
+        {
+            writer.RenewCertificate(days, [$"renewed-{days}.example"], stage: false);
+            using var active = writer.LoadCertificate();
+            Check(FastACME.Collector.Program.CertificateSnapshot(source) == previous,
+                "monitor shares the one-second reload interval");
+            clock.Now = clock.Now.AddMinutes(1);
+            var current = FastACME.Collector.Program.CertificateSnapshot(source);
+            Check(current.Thumbprint == Print(active) && current.ExpiresAt == active.NotAfter.ToUniversalTime(),
+                $"idle monitor reads the new fingerprint and {days}-day expiry without connections");
+            (events, state) = AlertMonitor.Evaluate(state, [], clock.Now, TimeSpan.FromDays(1), [], current);
+            Check(state.CollectorCertificate == current.Thumbprint &&
+                events.Any(e => e.Type == "collector-certificate") == (days == 6),
+                $"idle collector alert follows the {days}-day certificate");
+            previous = current;
+        }
     }
 
     private static async Task Renewal(string directory)
@@ -487,6 +524,30 @@ internal static class TlsTests
         Check(store.Status().Contains("issuer: self-signed") && Names(recovered).Contains("collector.example"),
             "self-signed recovery keeps names");
         await app.StopAsync();
+
+        // Imported identities can have SANs that a self-signed renewal cannot reproduce.
+        string[] many = Enumerable.Range(1, 33).Select(i => $"host{i}.example").ToArray();
+        CheckNameReplacement(["*.example"], "*.example");
+        CheckNameReplacement(many, "32");
+
+        void CheckNameReplacement(string[] inherited, string reason)
+        {
+            using var imported = Leaf(leafKey, hosts: inherited);
+            Import(Pem(imported, second, first), leafKey);
+            store.RenewCertificate(30, ["staged.example"], stage: true);
+            string staged = store.CertificateChainPem(staged: true);
+            string error = "";
+            try { store.RenewCertificate(30, null, stage: false); }
+            catch (CollectorException e) { error = e.Message; }
+            using var unchanged = store.LoadCertificate();
+            Check(error.Contains("renew-cert --name") && error.Contains(reason) &&
+                Print(unchanged) == Print(imported) && store.CertificateChainPem(staged: true) == staged,
+                $"renewal explains how to replace unsupported names ({reason}) and leaves both files alone");
+            store.RenewCertificate(30, many[..32], stage: false);
+            using var replacement = store.LoadCertificate();
+            Check(Names(replacement).ToHashSet().SetEquals(["localhost", "127.0.0.1", "::1", .. many[..32]]) &&
+                !store.Status().Contains("Staged"), "explicit replacement accepts 32 names and clears the stage");
+        }
     }
 
     private static async Task Cli(string directory)
@@ -551,9 +612,14 @@ internal static class TlsTests
         string files = Directory.CreateDirectory(Path.Combine(directory, "files")).FullName;
         string chain = Path.Combine(files, "chain.pem");
         File.WriteAllText(chain, signed.ExportCertificatePem() + "\n" + issuer.ExportCertificatePem() + "\n");
-        result = await Execute(null, "import-cert", "--cert", chain);
+        string pending = Path.Combine(directory, "state", "dashboard-pending.key");
+        using (var held = OperatingSystem.IsWindows() ? File.OpenRead(pending) : null)
+            result = await Execute(null, "import-cert", "--cert", chain);
         Check(result.Code == 0 && result.Output.Contains(Print(signed)) && result.Output.Contains("Active"),
             "CLI import for a signing request");
+        if (OperatingSystem.IsWindows())
+            Check(File.Exists(pending) && result.Output.Contains("pending key could not be removed"),
+                "CLI import warns when the used signing request key remains locked");
         result = await Execute(null, "server-cert");
         Check(result.Output.Split("-----BEGIN CERTIFICATE-----").Length == 3, "CLI chain export");
 
@@ -581,6 +647,28 @@ internal static class TlsTests
         Check(result.Code == 1 && result.Error.Contains("could not be read"), "CLI PFX with the wrong password");
         result = await Execute("pfx password", "import-cert", "--pfx", pfx);
         Check(result.Code == 0 && result.Output.Contains(Print(pfxLeaf)), "CLI PFX import");
+
+        if (OperatingSystem.IsWindows())
+        {
+            var store = new CollectorStore(directory);
+            store.RenewCertificate(30, ["staged.example"], stage: true);
+            string path = Path.Combine(directory, "state", "dashboard-next.pfx");
+            byte[] stage = File.ReadAllBytes(path);
+            foreach (bool renew in new[] { true, false })
+            {
+                using var before = store.LoadCertificate();
+                using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    result = renew ? await Execute(null, "renew-cert")
+                        : await Execute("pfx password", "import-cert", "--pfx", pfx);
+                using var active = store.LoadCertificate();
+                Check(result.Code == 0 && result.Output.Contains("Active.") &&
+                    result.Output.Contains("Dashboard certificate SHA256: " + Print(active)) &&
+                    Print(active) != Print(before) && (renew || Print(active) == Print(pfxLeaf)) &&
+                    result.Output.Contains("Warning:") && result.Output.Contains("staged certificate") &&
+                    File.ReadAllBytes(path).SequenceEqual(stage),
+                    $"CLI {(renew ? "renewal" : "import")} reports success and deferred cleanup of a locked stage");
+            }
+        }
 
         result = await Execute(null, "import-cert", "--cert", Path.Combine(files, "missing.pem"), "--key", "-");
         Check(result.Code == 1 && result.Error.StartsWith("Cannot read"), "CLI missing file");

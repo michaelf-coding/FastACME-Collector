@@ -80,8 +80,8 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\FastACME.Collector.Tray.exe"""; Tasks: tray; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\FastACME.Collector.Tray.exe"; Flags: nowait runasoriginaluser skipifsilent; Tasks: tray
-Filename: "{app}\FastACME.Collector.Tray.exe"; Parameters: "--open"; Description: "Open the dashboard"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: not SetupNeeded
+Filename: "{app}\FastACME.Collector.Tray.exe"; Flags: nowait runasoriginaluser skipifsilent; Tasks: tray; Check: InstallSucceeded
+Filename: "{app}\FastACME.Collector.Tray.exe"; Parameters: "--open"; Description: "Open the dashboard"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: DashboardReady
 
 [UninstallDelete]
 ; Downloaded packages and a copy of the program.
@@ -93,15 +93,18 @@ const
   ServiceName = '{#ServiceName}';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\{#ServiceName}';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  TrayKey = 'Software\FastACME\Collector';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppGuid}_is1';
 
 var
+  InstallData: String;
   UninstallData: String;
   DeleteData: Boolean;
   ServiceFailed: Boolean;
   InstalledVersion: String;
   DetectedPage: TOutputMsgWizardPage;
-  CreateAccount: TNewCheckBox;
+
+#include "installer-state.iss"
 
 function InitializeSetup: Boolean;
 begin
@@ -139,11 +142,7 @@ begin
   DetectedPage := CreateOutputMsgPage(wpWelcome, 'Existing installation', DetectedText,
     'Your pairings, settings, certificates and accounts are kept.' + #13#10#13#10 +
     'The collector stops while its files are replaced and starts again afterwards. Hosts do not need any change.');
-  CreateAccount := TNewCheckBox.Create(WizardForm);
-  CreateAccount.Parent := WizardForm.FinishedPage;
-  CreateAccount.Caption := 'Create the administrator account in the browser';
-  CreateAccount.Checked := True;
-  CreateAccount.Visible := False;
+  CreateAccountBox;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -151,29 +150,32 @@ begin
   Result := (PageID = DetectedPage.ID) and (InstalledVersion = '');
 end;
 
-// The data directory of an installed service is kept. A new installation uses the common application data folder.
+// The machine variable, service preparation and both setup actions must agree.
 function DataDirectory(Param: String): String;
-var
-  ImagePath: String;
-  Start, Finish: Integer;
 begin
-  Result := ExpandConstant('{commonappdata}\FastACME-Collector');
-  if RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', ImagePath) then
-  begin
-    Start := Pos('--data "', ImagePath);
-    if Start > 0 then
-    begin
-      Delete(ImagePath, 1, Start + 7);
-      Finish := Pos('"', ImagePath);
-      if Finish > 1 then
-        Result := Copy(ImagePath, 1, Finish - 1);
-    end;
-  end;
+  Result := InstallData;
 end;
 
 function ServiceExists: Boolean;
 begin
   Result := RegKeyExists(HKLM, ServiceKey);
+end;
+
+function ServiceDirectory: String;
+var
+  ImagePath: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', ImagePath) then
+    Result := ServiceDataDirectory(ImagePath);
+end;
+
+function ResolveDataDirectory: String;
+begin
+  if ServiceExists then
+    Result := ServiceDirectory
+  else
+    Result := ExpandConstant('{commonappdata}\FastACME-Collector');
 end;
 
 // Runs a program without a window, writes its output to the setup log and returns its exit code.
@@ -204,7 +206,7 @@ end;
 function GetCustomSetupExitCode: Integer;
 begin
   Result := 0;
-  if ServiceFailed then
+  if not InstallSucceeded then
     Result := {#ServiceFailedExitCode};
 end;
 
@@ -227,6 +229,11 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  InstallData := ResolveDataDirectory;
+  Result := 'Setup could not determine the data directory of the existing service. ' +
+    'Set --data to one absolute local directory in its command line and quote paths containing spaces.';
+  if InstallData = '' then
+    Exit;
   Result := '';
   CloseTray(WizardDirValue);
   StopService;
@@ -264,9 +271,11 @@ end;
 procedure ConfigureService;
 var
   Collector, Data, Sc: String;
+  CheckCode: Integer;
 begin
+  InstallResult := irFailed;
   Collector := ExpandConstant('{app}\FastACME.Collector.exe');
-  Data := DataDirectory('');
+  Data := InstallData;
   Sc := System32('sc.exe');
 
   // Access comes first, so that existing keys are found and kept. The command refuses data that
@@ -296,37 +305,22 @@ begin
   ConfigureUpdateService(Collector);
   ConfigureFirewall(Collector);
   Require(RunTool(System32('net.exe'), 'start ' + ServiceName), 'start the service');
+  if ServiceFailed then
+    Exit;
+  CheckCode := RunTool(Collector, 'setup --check --data "' + Data + '"');
+  InstallResult := CheckResult(CheckCode);
+  if not InstallSucceeded then
+    Require(CheckCode, 'check the administrator account');
 end;
 
-// True if the dashboard has no administrator yet.
-function SetupNeeded: Boolean;
+function UpdatedText: String;
 begin
-  Result := not ServiceFailed and (RunTool(ExpandConstant('{app}\FastACME.Collector.exe'),
-    'setup --check --data "' + DataDirectory('') + '"') = {#SetupNeededExitCode});
-end;
-
-procedure ShowFinishedPage;
-var
-  Text: TNewStaticText;
-begin
-  Text := WizardForm.FinishedLabel;
+  Result := '';
   if InstalledVersion <> '' then
   begin
-    Text.Caption := 'Setup has updated {#AppName} from v' + InstalledVersion + ' to v{#AppVersion}. The collector is running again.';
+    Result := 'Setup has updated {#AppName} from v' + InstalledVersion + ' to v{#AppVersion}. The collector is running again.';
     if CompareInstalled <= 0 then
-      Text.Caption := 'Setup has installed {#AppName} v{#AppVersion} again and the collector is running.';
-    if ServiceFailed then
-      Text.Caption := 'Setup has installed {#AppName} v{#AppVersion}, but the collector needs attention. ' +
-        'The setup log in your temporary folder has the details.';
-    WizardForm.RunList.Top := WizardForm.RunList.Top + Text.AdjustHeight;
-  end;
-  if SetupNeeded then
-  begin
-    Text.Caption := Text.Caption + #13#10#13#10 +
-      'The dashboard has no administrator yet. Create the account in your browser to finish.';
-    Text.AdjustHeight;
-    CreateAccount.SetBounds(Text.Left, Text.Top + Text.Height + ScaleY(12), Text.Width, ScaleY(17));
-    CreateAccount.Visible := True;
+      Result := 'Setup has installed {#AppName} v{#AppVersion} again and the collector is running.';
   end;
 end;
 
@@ -337,7 +331,7 @@ begin
   if (CurPageID = wpInstalling) and (InstalledVersion <> '') then
     WizardForm.PageDescriptionLabel.Caption := DetectedText + '.';
   if CurPageID = wpFinished then
-    ShowFinishedPage;
+    ShowFinishedPage(UpdatedText);
 end;
 
 // Turns on the dashboard sign-in and opens the link that creates the first administrator. The link is
@@ -350,7 +344,7 @@ var
 begin
   Link := '';
   try
-    if ExecAndCaptureOutput(ExpandConstant('{app}\FastACME.Collector.exe'), 'setup --data "' + DataDirectory('') + '"',
+    if ExecAndCaptureOutput(ExpandConstant('{app}\FastACME.Collector.exe'), 'setup --data "' + InstallData + '"',
       '', SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) and (ExitCode = 0) and (GetArrayLength(Output.StdOut) > 0) then
       Link := Trim(Output.StdOut[0]);
   except
@@ -364,7 +358,7 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if (CurPageID = wpFinished) and not WizardSilent and CreateAccount.Visible and CreateAccount.Checked then
+  if (CurPageID = wpFinished) and not WizardSilent and (InstallResult = irSetupNeeded) and CreateAccount.Checked then
     OpenSetupLink;
 end;
 
@@ -381,8 +375,9 @@ end;
 function InitializeUninstall: Boolean;
 begin
   Result := True;
-  UninstallData := DataDirectory('');
-  DeleteData := DirExists(UninstallData) and (SuppressibleMsgBox(
+  // With no readable service configuration, leave all data alone.
+  UninstallData := ServiceDirectory;
+  DeleteData := (UninstallData <> '') and DirExists(UninstallData) and (SuppressibleMsgBox(
     'Also delete the collector data in ' + UninstallData + '?' + #13#10#13#10 +
     'This removes the reporting identity, the pairings and the dashboard certificate. ' +
     'Every host must be paired again after a later installation.',
@@ -399,6 +394,8 @@ begin
       RunTool(System32('sc.exe'), 'delete ' + ServiceName);
     RunTool(System32('sc.exe'), 'delete {#UpdateServiceName}');
     RunTool(System32('netsh.exe'), 'advfirewall firewall delete rule name="{#FirewallRule}"');
+    RegDeleteValue(HKLM64, TrayKey, 'DashboardOrigin');
+    RegDeleteKeyIfEmpty(HKLM64, TrayKey);
   end;
   if (CurUninstallStep = usPostUninstall) and DeleteData then
     DelTree(UninstallData, True, True, True);

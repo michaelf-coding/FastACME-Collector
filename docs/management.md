@@ -76,7 +76,7 @@ The [update check](deployment.md#update-check) shows which hosts run an older Fa
 
 3. The host receives the request with its next poll, downloads the release from GitHub, verifies it and replaces its program files. It restores the previous version if the new one does not work. The result and the new version arrive with the first report after the restart. See the [result list](https://github.com/michaelf-coding/FastACME/blob/main/docs/collector.md#let-the-collector-renew-certificates-and-update-fastacme) in the FastACME guide.
 
-`command rollback CLIENT_ID` returns a host to the version that the last update from the collector replaced. It works once per update, while the host still runs the updated version and unless the release notes rule it out.
+`command rollback CLIENT_ID` returns a host to the version that the last update from the collector replaced. It works once per update, while the host still runs the updated version and unless the release notes rule it out. The collector keeps the last applied version change and its rollback policy separately from the 32 most recent completed commands. If an older collector already discarded that change, upgrading cannot recover it.
 
 The collector refuses the request, with the reason, in these cases:
 

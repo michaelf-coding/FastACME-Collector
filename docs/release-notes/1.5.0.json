@@ -1,5 +1,5 @@
 {
-  "security": false,
+  "security": true,
   "oneClick": true,
   "rollbackSafe": true,
   "minUpdateFrom": "1.4.0",

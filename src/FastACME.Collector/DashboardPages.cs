@@ -23,8 +23,8 @@ internal sealed record HostEntry(HostView Host, int OpenRequests);
 internal sealed record HostUpdate(HostView Host, string? Blocked);
 
 // The update page. Version is null when no host needs an update. Only is the ID when the page is about one host.
-internal sealed record HostUpdatesView(Version? Version, bool Security, string? KeyProblem, IReadOnlyList<HostUpdate> Hosts,
-    string? Only);
+internal sealed record HostUpdatesView(Version? Version, bool Security, bool RollbackSafe, string? KeyProblem,
+    IReadOnlyList<HostUpdate> Hosts, string? Only);
 
 // Values of the settings page. KeyState is "present", "offline" or "missing".
 internal sealed record SettingsView(string ReportingEndpoint, string ReportingKey, string? PreviousReportingKey,
@@ -190,7 +190,7 @@ internal static partial class DashboardPages
             html.Append("<dt>Last report</dt><dd>");
             AppendReported(html, view, host).Append("</dd>");
             if (host.SeenAt is { } seen)
-                html.Append("<dt>Last contact</dt><dd>").Append(Stamp(seen)).Append("</dd>");
+                html.Append("<dt>Last management contact</dt><dd>").Append(Stamp(seen)).Append("</dd>");
             html.Append("<dt>FastACME version</dt><dd>");
             Dashboard.AppendVersion(html, host.FastAcmeVersion, view.Updates);
             if (view.Actions && Outdated(view, host) != null)
@@ -356,11 +356,12 @@ internal static partial class DashboardPages
             <p>The host receives this request in the reply to its next poll and runs the renewal with its own plugins and credentials.</p>
             <dl><dt>Host</dt><dd>
             """);
-        AppendName(html, host, inline: true).Append("</dd><dt>Certificate</dt><dd><bdi>")
-            .Append(E(string.Join(", ", certificates.Select(c => c.Website)))).Append("</bdi>");
-        if (certificates.Count > 0)
-            html.Append("<span class=hint>Expires ").Append(Stamp(certificates.Min(c => c.ExpiresAt))).Append("</span>");
-        html.Append("</dd><dt>Renewal ID</dt><dd><code>").Append(E(renewalId)).Append("</code></dd></dl>");
+        AppendName(html, host, inline: true).Append("</dd>");
+        foreach (var certificate in certificates.OrderBy(c => c.ExpiresAt))
+            html.Append("<dt>Certificate</dt><dd><bdi>").Append(E(certificate.Website)).Append("</bdi>")
+                .Append("<span class=hint>").Append(certificate.ExpiresAt <= view.Now ? "Expired " : "Expires ")
+                .Append(Stamp(certificate.ExpiresAt)).Append("</span></dd>");
+        html.Append("<dt>Renewal ID</dt><dd><code>").Append(E(renewalId)).Append("</code></dd></dl>");
         if (blocked != null)
         {
             html.Append("<p class=warn>").Append(E(blocked)).Append("</p><div class=\"row top\"><a class=btn href=\"")
@@ -402,8 +403,8 @@ internal static partial class DashboardPages
         }
         string notes = new AvailableUpdate(UpdateManifest.FastAcme, version, update.Security).Notes;
         html.Append("<h2>Update to FastACME ").Append(version).Append("</h2><p>Each host receives this request in the reply to its next poll. ")
-            .Append("It downloads the release from github.com, checks its signature and installs it. If the new version does not work, ")
-            .Append("the host restores the previous one. Renewals continue afterwards.</p><dl><dt>Release</dt><dd><a href=\"").Append(E(notes))
+            .Append("It downloads the release from github.com, checks its signature and installs it.</p>")
+            .Append("<dl><dt>Release</dt><dd><a href=\"").Append(E(notes))
             .Append("\">Release notes</a>").Append(update.Security ? " <span class=\"pill bad\">Security release</span>" : "").Append("</dd></dl>");
         bool possible = update.KeyProblem == null && update.Hosts.Any(entry => entry.Blocked == null);
         if (update.KeyProblem != null)
@@ -417,8 +418,8 @@ internal static partial class DashboardPages
         {
             bool offered = possible && blocked == null;
             html.Append("<label class=choice><input type=checkbox name=\"client-").Append(E(host.Id)).Append("\" value=1")
-                .Append(!offered ? " disabled" : selected == null || selected.Contains(host.Id) ? " checked" : "").Append("><span><bdi>")
-                .Append(E(host.Label ?? host.Id)).Append("</bdi><small>Version ").Append(E(host.FastAcmeVersion ?? "")).Append(". ")
+                .Append(!offered ? " disabled" : selected == null || selected.Contains(host.Id) ? " checked" : "").Append("><span>");
+            AppendChoiceName(html, host.Id, host.Label).Append("<small>Version ").Append(E(host.FastAcmeVersion ?? "")).Append(". ")
                 .Append(E(blocked ?? "")).Append("</small></span></label>");
         }
         html.Append("</fieldset>");
@@ -427,6 +428,7 @@ internal static partial class DashboardPages
             html.Append("<div class=\"row top\"><a class=btn href=\"").Append(back).Append("\">Back</a></div></div>");
             return Page("Update hosts", "/hosts", view, html);
         }
+        html.Append("<p class=warn>").Append(E(UpdateWarnings.Hosts(update.RollbackSafe))).Append("</p>");
         AppendSigning(html, hours, "Signs one request for each selected host.", back, "Queue update");
         return Page("Update hosts", "/hosts", view, html.Append("</form></div>"));
     }
@@ -491,6 +493,7 @@ internal static partial class DashboardPages
         }
         html.Append("</dl><p class=\"warn red\">This cannot be undone.</p><form class=stack method=post action=\"/revoke\">")
             .Append(Hidden("csrf", view.Token)).Append(Hidden("client", host.Id))
+            .Append(Hidden("action", host.Paired ? "revoke" : "withdraw"))
             .Append("<div class=row><a class=btn href=\"/hosts\">Cancel</a><button class=\"btn danger primary\" type=submit>")
             .Append(host.Paired ? "Revoke host" : "Withdraw key").Append("</button></div></form></div>");
         return Page(host.Paired ? "Revoke host" : "Withdraw key", "/hosts", view, html);
@@ -577,22 +580,37 @@ internal static partial class DashboardPages
             $"<dt>Hosts allowing updates</dt><dd>{settings.HostsAllowingUpdates} of {settings.PairedHosts}</dd>" +
             $"<dt>Open requests</dt><dd>{settings.OpenRequests}</dd>");
         var updates = settings.Updates;
+        string LastCheck(string product)
+        {
+            if (updates.AttemptedAt == null)
+                return "";
+            if (updates.Product(product).CheckedAt is not { } success)
+                return "<span class=hint>Check failed. No successful check yet.</span>";
+            return "<span class=hint>" + (updates.CheckFailed(product) ? "<span class=\"pill wait\">Stale</span> Check failed. " : "") +
+                $"Last successful check {Stamp(success)}</span>";
+        }
+
+        string Install(AvailableUpdate update) => !settings.CanUpdate || updates.CheckFailed(UpdateManifest.Collector) ? ""
+            : update.InstallBlocked is { } reason ? " " + E(reason)
+            : " · <a href=\"/settings/update\">Install</a>";
+
         yield return new("updates", "Updates",
             "Once a day the collector downloads signed release information from github.com. It installs an update only on request.",
             "<dt>Daily check</dt><dd>" + (updates.Enabled ? "<span class=\"pill ok\">On</span>"
-                : "<span class=\"pill none\">Off</span>") + "</dd><dt>Last check</dt><dd>" +
+                : "<span class=\"pill none\">Off</span>") + "</dd><dt>Last attempt</dt><dd>" +
             (updates.AttemptedAt is { } last ? Stamp(last) : "Not run yet") + "</dd>" +
             $"<dt>Collector version</dt><dd>{E(settings.Version)}" +
             (updates.For(UpdateManifest.Collector, settings.Version) is { } update
                 ? $"<span class=hint>{E(update.Title)} is available. <a href=\"{E(update.Notes)}\">Release notes</a>" +
-                    (settings.CanUpdate ? " · <a href=\"/settings/update\">Install</a>" : "") + "</span>"
-                : updates.Collector?.Latest != null ? "<span class=hint>Up to date</span>" : "") + "</dd>" +
+                    Install(update) + "</span>"
+                : updates.Collector?.Latest != null && !updates.CheckFailed(UpdateManifest.Collector)
+                    ? "<span class=hint>Up to date</span>" : "") + LastCheck(UpdateManifest.Collector) + "</dd>" +
             (settings.Update.Stage != UpdateStage.None ? $"<dt>Last update</dt><dd>{Outcome(settings.Update)}" +
                 "<span class=hint><a href=\"/settings/update\">Details</a></span></dd>" : "") +
             "<dt>Latest FastACME</dt><dd>" + (updates.FastAcme?.Latest is { } latest
                 ? $"{E(latest)}<span class=hint>{Count(settings.OutdatedHosts, "host")} on an older version" +
                     (view.Actions && settings.OutdatedHosts > 0 ? " · <a href=\"/update\">Update hosts</a>" : "") + "</span>" : "Unknown") +
-            "</dd>",
+            LastCheck(UpdateManifest.FastAcme) + "</dd>",
             "<form class=row method=post action=\"/settings/updates\">" + Hidden("csrf", view.Token) +
             $"<button class=btn type=submit name=action value={(updates.Enabled ? "off>Turn off" : "on>Turn on")}</button>" +
             "<button class=btn type=submit name=action value=check>Check now</button></form>");
@@ -641,8 +659,7 @@ internal static partial class DashboardPages
         var (result, stage) = update.Progress;
         if (update.Progress.Active)
         {
-            html.Append("<div data-poll><h2>The update is in progress</h2><p role=status>").Append(result?.To is { } target
-                    ? $"FastACME Collector {E(target)} is being downloaded and installed." : "The update service is starting.")
+            html.Append("<div data-poll><h2>The update is in progress</h2><p role=status>").Append(E(update.Progress.Description))
                 .Append("</p><p>The dashboard is unavailable for a part of the update, and you have to sign in again afterwards. ")
                 .Append("Hosts repeat reports that they could not deliver.</p>")
                 .Append("<div class=\"row top\"><a class=btn href=\"/settings/update\">Show progress</a></div></div></div>");
@@ -650,23 +667,27 @@ internal static partial class DashboardPages
         }
 
         if (stage == UpdateStage.NoAnswer)
-            html.Append("<p class=\"warn red\">").Append(result == null ? "The update service did not start. " : "The update did not report a result. ")
+            html.Append("<p class=\"warn red\">").Append(E(update.Progress.Description)).Append(' ')
                 .Append(OperatingSystem.IsWindows() ? "Check the FastACME Collector Update service and its log <code>updates\\update.log</code> in the program folder."
                     : "Check it with <code>journalctl -u fastacme-collector-update</code>.").Append("</p>");
         else if (result != null)
             html.Append("<p class=\"").Append(result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ? "hint" : "warn red")
-                .Append("\">").Append(E(SelfUpdater.Describe(result))).Append(' ').Append(Stamp(result.At)).Append("</p>");
-        if (update.Available is not { } release)
+                .Append("\">").Append(E(update.Progress.Description)).Append(' ').Append(Stamp(result.At)).Append("</p>");
+        if (update.Available is not { InstallBlocked: null } release)
         {
-            html.Append("<h2>No update to install</h2><p>This collector runs version ").Append(E(update.Installed))
-                .Append(".</p><div class=\"row top\"><a class=btn href=\"/settings\">Back</a></div></div>");
+            html.Append(update.Available == null ? "<h2>No update to install</h2>" : "<h2>Automatic update unavailable</h2>")
+                .Append("<p>This collector runs version ").Append(E(update.Installed)).Append(".</p>");
+            if (update.Available?.InstallBlocked is { } reason)
+                html.Append("<p>").Append(E(reason)).Append(" <a href=\"").Append(E(update.Available.Notes))
+                    .Append("\">Release notes</a></p>");
+            html.Append("<div class=\"row top\"><a class=btn href=\"/settings\">Back</a></div></div>");
             return Page("Update", "/settings", view, html);
         }
         html.Append("<h2>Install ").Append(E(release.Title)).Append("?</h2><p>The update service downloads the package from github.com, ")
             .Append("checks its signature and installs it. If the new version does not start, the current version is restored.</p>")
             .Append("<dl><dt>Installed version</dt><dd>").Append(E(update.Installed)).Append("</dd><dt>New version</dt><dd>")
             .Append(release.Version).Append(" <span class=hint><a href=\"").Append(E(release.Notes)).Append("\">Release notes</a></span></dd></dl>")
-            .Append("<p>The dashboard is unavailable for about a minute, and everyone has to sign in again. Hosts repeat reports that they could not deliver.</p>")
+            .Append("<p class=warn>").Append(E(UpdateWarnings.Collector)).Append("</p>")
             .Append("<form class=stack method=post action=\"/settings/update\">").Append(Hidden("csrf", view.Token))
             .Append(Hidden("version", release.Version.ToString()))
             .Append("<div class=row><a class=btn href=\"/settings\">Cancel</a><button class=\"btn primary\" type=submit>Install update</button>")
@@ -681,6 +702,14 @@ internal static partial class DashboardPages
             .Append(E(message)).Append("</p><div class=\"row top\"><a class=btn href=\"").Append(E(back))
             .Append("\">Back</a></div></div>");
         return Page(title, "", view, html);
+    }
+
+    // Labels need not be unique. Include the start of the ID in the checkbox label, or the full ID if unnamed.
+    private static StringBuilder AppendChoiceName(StringBuilder html, string id, string? label)
+    {
+        if (label != null)
+            html.Append("<bdi>").Append(E(label)).Append("</bdi> ");
+        return html.Append("<code>").Append(E(label != null && id.Length > 8 ? id[..8] : id)).Append("</code>");
     }
 
     private static StringBuilder AppendName(StringBuilder html, HostView host, bool inline = false)

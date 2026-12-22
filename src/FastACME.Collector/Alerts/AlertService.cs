@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using FastACME.Updates;
@@ -6,8 +5,15 @@ using FastACME.Updates;
 namespace FastACME.Collector.Alerts;
 
 // Account names the dashboard user in a message about changes to the account.
+// A batch sharing one retry schedule can contain alerts queued at different times.
+// Older runtime files and batches from a single evaluation use Created for all events.
 internal sealed record PendingMail(string To, AlertEvent[] Events, bool Digest, int Attempts,
-    DateTimeOffset Created, DateTimeOffset NextAttempt, string? Account = null);
+    DateTimeOffset Created, DateTimeOffset NextAttempt, string? Account = null,
+    DateTimeOffset[]? CreatedPerEvent = null)
+{
+    public IEnumerable<(AlertEvent Event, DateTimeOffset Created)> Items() =>
+        Events.Select((item, i) => (item, CreatedPerEvent?.Length == Events.Length ? CreatedPerEvent[i] : Created));
+}
 
 // The confirmed address of an account and its latest activity at the previous evaluation.
 internal sealed record AccountState(string? Address, DateTimeOffset Latest);
@@ -17,7 +23,7 @@ internal sealed record AccountState(string? Address, DateTimeOffset Latest);
 internal sealed record AlertRuntime(MonitorState Monitor, PendingMail[] Outbox,
     Dictionary<string, AlertEvent[]> Digest, DateOnly? LastDigest, Dictionary<string, DateTimeOffset[]> Sent,
     DateTimeOffset? LastSuccess = null, string? LastError = null, DateTimeOffset? LastErrorAt = null,
-    Dictionary<string, AccountState>? Accounts = null)
+    Dictionary<string, AccountState>? Accounts = null, long DroppedAlerts = 0, Guid? ResetId = null)
 {
     public static AlertRuntime Empty => new(MonitorState.Empty, [], [], null, []);
 }
@@ -33,6 +39,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     public const int MaxPerHour = 30;
     public const int MaxOutbox = 500;
     public const int MaxDigestEvents = 1000;
+    private const int MaxPendingEvents = 1000;
     private static readonly TimeSpan GiveUpAfter = TimeSpan.FromHours(24);
 
     // Account activity that is mailed to the user. Sign-ins and new names are only listed in the profile.
@@ -42,15 +49,29 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
         "recovery-created", "recovery-used", "user-reset", "user-disabled", "user-enabled", "role-changed"
     ];
 
-    private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> refusals = new();
+    private readonly Dictionary<string, Queue<DateTimeOffset>> refusals = [];
+    private Guid? recording;
     private byte[]? lastWritten;
     private string? lastProblem;
 
     // Records a refused request from a known client for the reports-refused alert.
     public void RecordRefusal(string clientId, string code)
     {
-        if (refusals.Count < 4096 || refusals.ContainsKey(clientId))
-            refusals.GetOrAdd(clientId, _ => new()).Enqueue(time.GetUtcNow());
+        lock (refusals)
+        {
+            if (recording == null)
+                return;
+            if (!refusals.TryGetValue(clientId, out var queue))
+            {
+                if (refusals.Count >= 4096)
+                    return;
+                refusals[clientId] = queue = new();
+            }
+            // Only the latest threshold timestamps can affect the rolling one-hour test.
+            if (queue.Count == AlertMonitor.RefusalThreshold)
+                queue.Dequeue();
+            queue.Enqueue(time.GetUtcNow());
+        }
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -83,15 +104,21 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     {
         var settings = alerts.Load();
         var now = time.GetUtcNow();
-        var runtime = LoadRuntime();
-        if (!settings.Enabled || settings.Smtp == null)
+        Guid? active = settings.Enabled && settings.Smtp != null ? settings.ResetId : null;
+        lock (refusals)
         {
-            // Turning alerts on again starts from a fresh baseline instead of reporting old changes.
-            if (runtime.Monitor.Baselined || runtime.Outbox.Length > 0 || runtime.Digest.Count > 0)
-                SaveRuntime(AlertRuntime.Empty);
+            if (recording != active)
+                refusals.Clear();
+            recording = active;
+        }
+        if (active == null)
+        {
+            if (Directory.Exists(alerts.Files.FolderPath) && alerts.Files.Exists(RuntimeFile))
+                SaveRuntime(AlertRuntime.Empty with { ResetId = settings.ResetId });
             return;
         }
 
+        var runtime = LoadRuntime(alerts, settings);
         var (events, monitor) = AlertMonitor.Evaluate(runtime.Monitor, store.ClientViews(), now, staleAfter,
             settings.DueDays, collectorCertificate(), RefusalCounts(now), updates?.Invoke(), currentVersion);
         var accounts = store.Accounts.List();
@@ -99,21 +126,27 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
         runtime = Route(runtime with { Monitor = monitor }, recipients, events, now);
         runtime = AccountChanges(runtime, accounts, now);
         runtime = CollectDigest(runtime, settings, recipients, now);
+        // Persist the new baseline and its mail together before handing work to the relay.
+        if (!SaveRuntime(runtime))
+            return;
         runtime = await DeliverAsync(runtime, settings, recipients, now, cancellationToken);
         SaveRuntime(runtime);
     }
 
-    private Dictionary<string, int> RefusalCounts(DateTimeOffset now)
+    internal Dictionary<string, int> RefusalCounts(DateTimeOffset now)
     {
         var counts = new Dictionary<string, int>();
-        foreach (var (id, queue) in refusals)
+        lock (refusals)
         {
-            while (queue.TryPeek(out var at) && now - at > TimeSpan.FromHours(1))
-                queue.TryDequeue(out _);
-            if (queue.IsEmpty)
-                refusals.TryRemove(id, out _);
-            else
-                counts[id] = queue.Count;
+            foreach (var (id, queue) in refusals)
+            {
+                while (queue.TryPeek(out var at) && now - at > TimeSpan.FromHours(1))
+                    queue.Dequeue();
+                if (queue.Count == 0)
+                    refusals.Remove(id);
+                else
+                    counts[id] = queue.Count;
+            }
         }
         return counts;
     }
@@ -156,7 +189,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
             }
             states[account.Id] = new(account.ConfirmedEmail, latest);
         }
-        return runtime with { Accounts = states, Outbox = [.. outbox.TakeLast(MaxOutbox)] };
+        return runtime with { Accounts = states, Outbox = [.. outbox] };
     }
 
     private static AlertEvent Change(AccountEvent entry)
@@ -171,7 +204,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     // security release does not wait for the summary. Host filters apply to alerts about a host. With two
     // entries for an address, immediate wins.
     internal static AlertRuntime Route(AlertRuntime runtime, ILookup<string, Recipient> recipients,
-        IReadOnlyList<AlertEvent> events, DateTimeOffset now)
+        IReadOnlyList<AlertEvent> events, DateTimeOffset now, string? except = null)
     {
         if (events.Count == 0)
             return runtime;
@@ -179,19 +212,19 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
         var digest = runtime.Digest.ToDictionary(d => d.Key, d => d.Value.ToList(), StringComparer.OrdinalIgnoreCase);
         foreach (var recipient in recipients)
         {
+            if (string.Equals(recipient.Key, except, StringComparison.OrdinalIgnoreCase))
+                continue;
             var instant = new List<AlertEvent>();
             foreach (var item in events)
             {
-                var chosen = recipient.Where(r => item.ClientId == null || r.Hosts?.Contains(item.ClientId) != false)
-                    .Select(r => r.Events.GetValueOrDefault(item.Type)).ToList();
-                if (chosen.Contains(Delivery.Instant) || (item.Security && chosen.Contains(Delivery.Digest)))
+                var chosen = AlertSubscriptions.For(recipient, item);
+                if (chosen == Delivery.Instant)
                     instant.Add(item);
-                else if (chosen.Contains(Delivery.Digest))
+                else if (chosen == Delivery.Digest)
                 {
                     var list = digest.TryGetValue(recipient.Key, out var existing) ? existing
                         : digest[recipient.Key] = [];
-                    if (list.Count < MaxDigestEvents)
-                        list.Add(item);
+                    list.Add(item);
                 }
             }
             if (instant.Count > 0)
@@ -199,7 +232,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
         }
         return runtime with
         {
-            Outbox = [.. outbox.TakeLast(MaxOutbox)],
+            Outbox = [.. outbox],
             Digest = digest.ToDictionary(d => d.Key, d => d.Value.ToArray())
         };
     }
@@ -210,41 +243,103 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     {
         var local = TimeZoneInfo.ConvertTime(now, time.LocalTimeZone);
         var today = DateOnly.FromDateTime(local.DateTime);
-        if (local.Hour < settings.DigestHour || runtime.LastDigest == today)
-            return runtime;
+        bool due = local.Hour >= settings.DigestHour && runtime.LastDigest != today;
         var outbox = runtime.Outbox.ToList();
+        var digest = new Dictionary<string, AlertEvent[]>(StringComparer.OrdinalIgnoreCase);
         foreach (var (address, items) in runtime.Digest)
-            if (items.Length > 0 && recipients.Contains(address))
-                outbox.Add(new(address, items, true, 0, now, now));
-        return runtime with { Outbox = [.. outbox.TakeLast(MaxOutbox)], Digest = [], LastDigest = today };
+        {
+            var choices = recipients[address];
+            var allowed = items.Where(e => AlertSubscriptions.For(choices, e) != Delivery.Off).ToArray();
+            if (allowed.Length == 0)
+                continue;
+            if (due)
+                outbox.Add(new(address, allowed, true, 0, now, now));
+            else
+                digest[address] = allowed;
+        }
+        return runtime with { Outbox = [.. outbox], Digest = digest, LastDigest = due ? today : runtime.LastDigest };
+    }
+
+    // Split a stored batch by its original retry deadlines. Recheck the current subscriptions,
+    // including for work still in backoff. Account changes always use the previously confirmed address.
+    private static IEnumerable<PendingMail> Eligible(IEnumerable<PendingMail> outbox,
+        ILookup<string, Recipient> recipients)
+    {
+        foreach (var mail in outbox)
+        {
+            var choices = recipients[mail.To];
+            var items = mail.Items().Where(i => mail.Account != null ||
+                AlertSubscriptions.For(choices, i.Event) != Delivery.Off);
+            foreach (var batch in items.GroupBy(i => i.Created))
+                yield return mail with
+                {
+                    Created = batch.Key, Events = [.. batch.Select(i => i.Event)], CreatedPerEvent = null
+                };
+        }
+    }
+
+    // Keep the retry schedule of every item, even when the hourly limit gives several evaluations
+    // the same next send time. Bound the size of a batch as well as the number of batches.
+    private static IEnumerable<PendingMail> Coalesce(IEnumerable<PendingMail> outbox)
+    {
+        foreach (var group in outbox.GroupBy(m => (m.To, m.Account, m.Digest, m.Attempts, m.NextAttempt)))
+        {
+            var first = group.First();
+            foreach (var batch in group.SelectMany(m => m.Items()).Chunk(MaxPendingEvents))
+            {
+                var created = batch[0].Created;
+                yield return first with
+                {
+                    Events = [.. batch.Select(i => i.Event)], Created = created,
+                    CreatedPerEvent = batch.All(i => i.Created == created) ? null : [.. batch.Select(i => i.Created)]
+                };
+            }
+        }
+    }
+
+    // Limit only mail still waiting after delivery, including newly routed delivery failures.
+    private AlertRuntime LimitQueues(AlertRuntime runtime)
+    {
+        var outbox = Coalesce(runtime.Outbox).ToArray();
+        long dropped = outbox.SkipLast(MaxOutbox).Sum(m => (long)m.Events.Length);
+        var digest = new Dictionary<string, AlertEvent[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (address, items) in runtime.Digest)
+        {
+            dropped += Math.Max(0, items.Length - MaxDigestEvents);
+            digest[address] = items.Length > MaxDigestEvents ? items[..MaxDigestEvents] : items;
+        }
+        if (dropped > 0)
+            log($"Alert queue limits reached. Dropped {dropped} {(dropped == 1 ? "alert" : "alerts")}.");
+        return runtime with
+        {
+            Outbox = [.. outbox.TakeLast(MaxOutbox)], Digest = digest, DroppedAlerts = runtime.DroppedAlerts + dropped
+        };
     }
 
     private async Task<AlertRuntime> DeliverAsync(AlertRuntime runtime, AlertSettings settings,
         ILookup<string, Recipient> recipients, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var sent = runtime.Sent.ToDictionary(s => s.Key, s => s.Value.Where(t => now - t < TimeSpan.FromHours(1)).ToList());
-        var remaining = new List<PendingMail>();
-        var failures = new List<AlertEvent>();
+        var sent = runtime.Sent.GroupBy(s => s.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key,
+            g => g.SelectMany(s => s.Value).Where(t => now - t < TimeSpan.FromHours(1)).ToList(),
+            StringComparer.OrdinalIgnoreCase);
+        var pending = Eligible(runtime.Outbox, recipients).ToArray();
+        var remaining = pending.Where(m => m.NextAttempt > now).ToList();
+        var due = pending.Where(m => m.NextAttempt <= now).GroupBy(m => (m.To, m.Digest, m.Account)).ToArray();
+        var failures = new List<(string Address, AlertEvent Alert)>();
         string? password = null;
         bool passwordRead = false;
         DateTimeOffset? lastSuccess = runtime.LastSuccess, lastErrorAt = runtime.LastErrorAt;
         string? lastError = runtime.LastError;
 
-        foreach (var group in runtime.Outbox.GroupBy(m => (m.To, m.Digest, m.Account)))
+        for (int i = 0; i < due.Length; ++i)
         {
-            if (group.Key.Account == null && !recipients.Contains(group.Key.To))
-                continue; // The recipient was removed or unconfirmed.
-            var due = group.Where(m => m.NextAttempt <= now).ToList();
-            remaining.AddRange(group.Where(m => m.NextAttempt > now));
-            if (due.Count == 0)
-                continue;
-            // Merge waiting mail for the same recipient, so a backlog becomes one message.
-            var merged = new PendingMail(group.Key.To, [.. due.SelectMany(m => m.Events)], group.Key.Digest,
-                due.Max(m => m.Attempts), due.Min(m => m.Created), now, group.Key.Account);
-            var recent = sent.TryGetValue(merged.To, out var list) ? list : sent[merged.To] = [];
+            var group = due[i];
+            var (to, digest, account) = group.Key;
+            var recent = sent.TryGetValue(to, out var list) ? list : sent[to] = [];
             if (recent.Count >= MaxPerHour)
             {
-                remaining.Add(merged with { NextAttempt = recent.Min().AddHours(1) });
+                var next = recent.Min().AddHours(1);
+                remaining.AddRange(group.Select(m => m with { NextAttempt = next }));
                 continue;
             }
             if (!passwordRead)
@@ -252,45 +347,68 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
                 password = alerts.Password();
                 passwordRead = true;
             }
+            // Share the transport call, but only advance the retry state of the batches it included.
+            var events = group.SelectMany(m => m.Events).ToArray();
             try
             {
-                var message = merged.Account is { } account ? AlertMail.Account(settings, merged.To, account, merged.Events)
-                    : AlertMail.Build(settings, merged.To, merged.Events, merged.Digest,
-                        personal: AlertEditor.Find(settings, merged.To) is not { Confirmed: true });
+                cancellationToken.ThrowIfCancellationRequested();
+                var message = account != null ? AlertMail.Account(settings, to, account, events)
+                    : AlertMail.Build(settings, to, events, digest,
+                        personal: AlertEditor.Find(settings, to) is not { Confirmed: true });
                 await transport.SendAsync(settings.Smtp!, password, message, cancellationToken);
-                recent.Add(now);
-                lastSuccess = now;
-                log($"Alert email sent to {merged.To}: {merged.Events.Length} alerts.");
             }
-            catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The interrupted send may or may not have reached the relay. Keep it and any
+                // unsent groups, without replaying completed sends or counting shutdown as a failure.
+                remaining.AddRange(due.Skip(i).SelectMany(g => g));
+                SaveRuntime(Result());
+                throw;
+            }
+            catch (Exception e)
             {
                 lastError = Describe(e);
                 lastErrorAt = now;
-                log($"Alert email to {merged.To} failed: {lastError}");
-                int attempts = merged.Attempts + 1;
-                if (now - merged.Created >= GiveUpAfter)
+                log($"Alert email to {to} failed: {lastError}");
+                int expired = 0;
+                foreach (var mail in group)
                 {
-                    if (!merged.Events.All(x => x.Type == "delivery-failed"))
-                        failures.Add(new("delivery-failed", null, $"Alerts for {merged.To} could not be delivered",
-                            $"Alerts for {merged.To} could not be delivered",
-                            $"{merged.Events.Length} alerts for {merged.To} were dropped after 24 hours of failed " +
-                            $"attempts. Last error: {lastError}", now));
-                }
-                else
-                {
+                    if (now - mail.Created >= GiveUpAfter)
+                    {
+                        expired += mail.Events.Count(x => x.Type != "delivery-failed");
+                        continue;
+                    }
+                    int attempts = mail.Attempts + 1;
                     var delay = TimeSpan.FromMinutes(Math.Min(60, Math.Pow(2, attempts - 1)));
-                    remaining.Add(merged with { Attempts = attempts, NextAttempt = now + delay });
+                    remaining.Add(mail with { Attempts = attempts, NextAttempt = now + delay });
                 }
+                if (expired > 0)
+                {
+                    string summary = $"Alerts for {to} could not be delivered";
+                    string count = expired == 1 ? $"1 alert for {to} was" : $"{expired} alerts for {to} were";
+                    failures.Add((to, new("delivery-failed", null, summary, summary,
+                        $"{count} dropped after 24 hours of failed attempts. Last error: {lastError}", now)));
+                }
+                continue;
             }
+            recent.Add(now);
+            lastSuccess = now;
+            log($"Alert email sent to {to}: {events.Length} alerts.");
         }
+        return Result();
 
-        runtime = runtime with
+        AlertRuntime Result()
         {
-            Outbox = [.. remaining],
-            Sent = sent.Where(s => s.Value.Count > 0).ToDictionary(s => s.Key, s => s.Value.ToArray()),
-            LastSuccess = lastSuccess, LastError = lastError, LastErrorAt = lastErrorAt
-        };
-        return failures.Count == 0 ? runtime : Route(runtime, recipients, failures, now);
+            var updated = runtime with
+            {
+                Outbox = [.. remaining],
+                Sent = sent.Where(s => s.Value.Count > 0).ToDictionary(s => s.Key, s => s.Value.ToArray()),
+                LastSuccess = lastSuccess, LastError = lastError, LastErrorAt = lastErrorAt
+            };
+            foreach (var (address, failure) in failures)
+                updated = Route(updated, recipients, [failure], now, except: address);
+            return LimitQueues(updated);
+        }
     }
 
     internal static string Describe(Exception e)
@@ -301,28 +419,41 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
 
     public AlertRuntime LoadRuntime() => LoadRuntime(alerts);
 
-    public static AlertRuntime LoadRuntime(AlertStore alerts)
+    public static AlertRuntime LoadRuntime(AlertStore alerts, AlertSettings? settings = null)
     {
+        var reset = (settings ?? alerts.Load()).ResetId;
         if (!Directory.Exists(alerts.Files.FolderPath) || !alerts.Files.Exists(RuntimeFile))
-            return AlertRuntime.Empty;
+            return AlertRuntime.Empty with { ResetId = reset };
         try
         {
-            return JsonSerializer.Deserialize<AlertRuntime>(alerts.Files.Read(RuntimeFile), AlertStore.Json)
-                ?? AlertRuntime.Empty;
+            var runtime = JsonSerializer.Deserialize<AlertRuntime>(
+                CompatibleState.Read(alerts.Files, RuntimeFile), AlertStore.Json);
+            // 1.4 can rewrite either file independently. Its runtime has no reset
+            // ID and its settings use the initial ID. Adopt its delivery history
+            // unless both files record different generations of the queue.
+            if (runtime != null && (runtime.ResetId == reset || runtime.ResetId == null || reset == Guid.Empty))
+                return runtime with { ResetId = reset };
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or FileNotFoundException)
         {
-            return AlertRuntime.Empty; // Runtime state is rebuilt from a fresh baseline.
+            // The runtime was invalid or a concurrent disable removed it.
         }
+        return AlertRuntime.Empty with { ResetId = reset };
     }
 
-    private void SaveRuntime(AlertRuntime runtime)
+    private bool SaveRuntime(AlertRuntime runtime)
     {
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(runtime, AlertStore.Json);
-        if (lastWritten != null && bytes.AsSpan().SequenceEqual(lastWritten))
-            return;
         alerts.Files.Create();
-        alerts.Files.Write(RuntimeFile, bytes);
+        using var guard = alerts.Files.Lock();
+        // A disable during evaluation or delivery has already cleared the queue.
+        // Check even an unchanged checkpoint before retrying its pending mail.
+        if (alerts.Load().ResetId != runtime.ResetId)
+            return false;
+        if (lastWritten != null && bytes.AsSpan().SequenceEqual(lastWritten))
+            return true;
+        CompatibleState.Write(alerts.Files, RuntimeFile, LegacyAlerts.Runtime(runtime), bytes);
         lastWritten = bytes;
+        return true;
     }
 }
