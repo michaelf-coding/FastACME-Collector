@@ -26,6 +26,6 @@
     <None Include="../../deploy/fail2ban/jail.d/fastacme-collector.conf" Link="deploy/fail2ban/jail.d/fastacme-collector.conf" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="MailKit" Version="5.0.0" />
+    <PackageReference Include="MailKit" Version="5.1.0" />
   </ItemGroup>
 </Project>
