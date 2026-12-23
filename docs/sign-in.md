@@ -111,7 +111,7 @@ Changes on the command line apply to the next request.
 
 - A sign-in lasts at most 12 hours and ends after 60 minutes without activity. A page that only refreshes itself does not count as activity. Restarting `serve` ends every sign-in.
 - Security changes, user administration and [dashboard actions](dashboard-actions.md) other than renewals ask for the password or a passkey again when the last confirmation is older than 15 minutes.
-- A new password signs out your other browsers.
+- A new password signs out your other browsers. So does the first second step of an account.
 - The last second step cannot be removed. Add another one first.
 - The email address receives your alerts and messages about security changes to the account. It must be confirmed with a code first, which needs a [mail relay](alerts.md#set-up-alerts-in-the-dashboard). It is never used to sign in or to reset a password.
 

@@ -467,7 +467,10 @@ internal sealed partial class DashboardSite
         byte[] secret = session.NewSecret ??= OneTimeCode.NewSecret();
         if (form != null && OneTimeCode.Match(secret, form.GetValueOrDefault("code") ?? "", time.GetUtcNow(), 0) is { } step)
         {
-            Change(context, visitor, "app-added", account => account with { Authenticator = new(secret, time.GetUtcNow(), step) });
+            Change(context, visitor, "app-added", account => account with
+            {
+                Authenticator = new(secret, time.GetUtcNow(), step), Epoch = EpochWithSecondStep(account)
+            });
             session.NewSecret = null;
             Redirect(context, done);
             return;
@@ -510,9 +513,13 @@ internal sealed partial class DashboardSite
         Change(context, visitor, "passkey-added", account =>
             account.Passkeys.Length >= AccountStore.MaxPasskeys || account.Passkeys.Any(known => known.Key == passkey.Key)
                 ? throw new CollectorException("This passkey cannot be added to the account.")
-                : account with { Passkeys = [.. account.Passkeys, passkey] }, name);
+                : account with { Passkeys = [.. account.Passkeys, passkey], Epoch = EpochWithSecondStep(account) }, name);
         return null;
     }
+
+    // The first second step ends the other sessions of the account. They started with the password alone.
+    private static string EpochWithSecondStep(Account account) =>
+        account.HasSecondStep ? account.Epoch : AccountStore.NewEpoch();
 
     private static bool IsPasskeyName(string name) => Protocol.IsValid(name, 64);
 
