@@ -496,6 +496,46 @@ internal static class TlsTests
             Reject(() => store.ImportCertificate(null, null, [1, 2, 3], null, false), "unreadable PFX");
         }
 
+        // The chain may end in a cross-signed root.
+        string crossName = $"CN=Cross-signed root {run}";
+        string olderName = $"CN=Older root {run}";
+        using (var crossKey = ECDsa.Create(ECCurve.NamedCurves.nistP384))
+        using (var cross = Issue(crossName, crossKey, olderName, rootKey, now, authority: true))
+        using (var self = Issue(crossName, crossKey, crossName, crossKey, now, authority: true))
+        using (var older = Issue(olderName, rootKey, olderName, rootKey, now, authority: true))
+        using (var crossLeaf = Issue("CN=collector.example", leafKey, crossName, crossKey, now, false, names))
+        using (var withKey = crossLeaf.CopyWithPrivateKey(leafKey))
+        {
+            foreach (var issuers in new[] { new[] { cross }, [cross, older], [self] })
+                Check(Import(Pem([crossLeaf, .. issuers]), leafKey).Contains(Print(crossLeaf)),
+                    $"chain that ends in {issuers[^1].Subject}, issued by {issuers[^1].Issuer}");
+            store.ImportCertificate(null, null,
+                new X509Certificate2Collection { older, cross, withKey }.Export(X509ContentType.Pfx)!, null, false);
+            Check(store.CertificateChainPem().ReplaceLineEndings("\n").TrimEnd() == Pem(crossLeaf, cross, older).TrimEnd(),
+                "PFX import sorts a cross-signed root");
+            Reject(() => store.ImportCertificate(Pem(crossLeaf, self, cross), leafKey.ExportPkcs8PrivateKeyPem(), null, null, false),
+                "certificate after a self-signed root");
+        }
+
+        // Issuers that sign with RSA, with either padding.
+        foreach (var padding in new[] { RSASignaturePadding.Pkcs1, RSASignaturePadding.Pss })
+        {
+            using var rsaKey = RSA.Create(2048);
+            var authority = new CertificateRequest($"CN=RSA issuer {run}", rsaKey, HashAlgorithmName.SHA256, padding);
+            authority.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            using var rsaIssuer = authority.CreateSelfSigned(now.AddDays(-1), now.AddDays(365));
+            using var ordinary = Leaf(leafKey);
+            var issued = new CertificateRequest("CN=collector.example", leafKey, HashAlgorithmName.SHA384);
+            issued.CertificateExtensions.Add(ordinary.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single());
+            using var rsaIssued = issued.Create(rsaIssuer.SubjectName, X509SignatureGenerator.CreateForRSA(rsaKey, padding),
+                now.AddDays(-1), now.AddDays(90), RandomNumberGenerator.GetBytes(12));
+            Check(Import(Pem(rsaIssued, rsaIssuer), leafKey).Contains(Print(rsaIssued)), $"RSA issuer with {padding.Mode} padding");
+        }
+
+        // Constraints of an issuer still apply.
+        using (var noAuthority = Issue(secondName, secondKey, firstName, firstKey, now, authority: false, names))
+            Reject(() => Import(Pem(leaf, noAuthority, first), leafKey), "issuer that is not a CA");
+
         // Signing request: the key is created in the state directory and never leaves it.
         Reject(() => store.CreateSigningRequest([]), "signing request without names");
         Reject(() => store.CreateSigningRequest(["bad name"]), "signing request with an invalid name");
@@ -552,13 +592,22 @@ internal static class TlsTests
 
     private static async Task Cli(string directory)
     {
-        async Task<(int Code, string Output, string Error)> Execute(string? input, params string[] args)
+        Task<(int Code, string Output, string Error)> Execute(string? input, params string[] args) =>
+            ExecuteWith(null, input, args);
+
+        // roots replaces the system trust store of the child process on Linux.
+        async Task<(int Code, string Output, string Error)> ExecuteWith(string? roots, string? input, params string[] args)
         {
             var info = new ProcessStartInfo("dotnet")
             {
                 CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 RedirectStandardInput = true, UseShellExecute = false
             };
+            if (roots != null)
+            {
+                info.Environment["SSL_CERT_FILE"] = roots;
+                info.Environment["SSL_CERT_DIR"] = Path.GetDirectoryName(roots);
+            }
             Test.Collector(info);
             foreach (var arg in args) info.ArgumentList.Add(arg);
             info.ArgumentList.Add("--data");
@@ -647,6 +696,25 @@ internal static class TlsTests
         Check(result.Code == 1 && result.Error.Contains("could not be read"), "CLI PFX with the wrong password");
         result = await Execute("pfx password", "import-cert", "--pfx", pfx);
         Check(result.Code == 0 && result.Output.Contains(Print(pfxLeaf)), "CLI PFX import");
+
+        // The host trusts the self-signed root that the file contains as a cross-signed certificate.
+        if (OperatingSystem.IsLinux())
+        {
+            using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            string rootName = $"CN=Test root {Guid.NewGuid():N}";
+            using var trusted = Issue(rootName, rootKey, rootName, rootKey, now, authority: true);
+            using var cross = Issue(rootName, rootKey, issuerName, issuerKey, now, authority: true);
+            using var crossLeaf = Issue("CN=collector.example", leafKey, rootName, rootKey, now, false, names);
+            string roots = Path.Combine(Directory.CreateDirectory(Path.Combine(files, "roots")).FullName, "roots.pem");
+            File.WriteAllText(roots, trusted.ExportCertificatePem() + "\n");
+            File.WriteAllText(chain, crossLeaf.ExportCertificatePem() + "\n" + cross.ExportCertificatePem() + "\n");
+            result = await ExecuteWith(roots, leafKey.ExportPkcs8PrivateKeyPem(), "import-cert", "--cert", chain, "--key", "-", "--stage");
+            Check(result.Code == 0 && result.Output.Contains("Staged certificate SHA256: " + Print(crossLeaf)),
+                "CLI import of a chain that ends in a cross-signed root");
+            result = await ExecuteWith(roots, null, "renew-cert", "--activate");
+            Check(result.Code == 0 && result.Output.Contains(Print(crossLeaf)), "CLI activation with a cross-signed root");
+            Check((await Execute("pfx password", "import-cert", "--pfx", pfx)).Code == 0, "CLI PFX import after a cross-signed root");
+        }
 
         if (OperatingSystem.IsWindows())
         {

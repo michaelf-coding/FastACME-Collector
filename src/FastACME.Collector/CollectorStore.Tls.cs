@@ -508,7 +508,7 @@ internal sealed partial class CollectorStore
             TrackWindowsKeys();
             var now = time.GetUtcNow();
             if (pfx != null)
-                Sort(candidate, now);
+                Sort(candidate);
             string? warning = Validate(candidate, now);
             byte[] identity = candidate.Export(X509ContentType.Pfx)!;
             CheckIdentity(identity);
@@ -582,11 +582,7 @@ internal sealed partial class CollectorStore
             throw new CollectorException("The leaf certificate has no subject alternative name.");
 
         // Each provided certificate must be the verified issuer of the one before it.
-        using var chain = Chain(candidate, now);
-        const X509ChainStatusFlags tolerated = X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain;
-        if (chain.ChainElements.Count < candidate.Count ||
-            candidate.Where((c, i) => !chain.ChainElements[i].Certificate.RawData.AsSpan().SequenceEqual(c.RawData)).Any() ||
-            chain.ChainElements.Take(candidate.Count).Any(e => e.ChainElementStatus.Any(s => (s.Status & ~tolerated) != 0)))
+        if (!candidate.Zip(candidate.Skip(1)).All(pair => IsNext(pair.First, pair.Second)) || !Acceptable(candidate, now))
             throw new CollectorException(
                 "The chain is not valid. Provide the leaf first, then each issuing certificate in order, all currently valid.");
 
@@ -598,33 +594,45 @@ internal sealed partial class CollectorStore
         return warnings.Count == 0 ? null : string.Join(Environment.NewLine, warnings);
     }
 
-    // Builds the path from the leaf using only the provided certificates and local stores.
-    private static X509Chain Chain(X509Certificate2Collection candidate, DateTimeOffset now)
+    // Lets the platform check constraints and key usage along the path. The platform may build another
+    // valid path than the one provided, for example when its stores hold a root that the file contains as
+    // a cross-signed certificate, so only the provided certificates count. Trust is not checked: the
+    // system roots are left out, which keeps the result the same on every host.
+    private static bool Acceptable(X509Certificate2Collection candidate, DateTimeOffset now)
     {
-        var chain = new X509Chain();
+        const X509ChainStatusFlags tolerated = X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain;
+        using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         chain.ChainPolicy.DisableCertificateDownloads = true;
         chain.ChainPolicy.VerificationTime = now.UtcDateTime;
         chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.ExtraStore.AddRange(candidate);
         chain.Build(candidate[0]);
-        return chain;
+        return chain.ChainElements.Count > 0 && !chain.ChainElements
+            .Where(e => candidate.Any(c => c.RawData.AsSpan().SequenceEqual(e.Certificate.RawData)))
+            .Any(e => e.ChainElementStatus.Any(s => (s.Status & ~tolerated) != 0));
     }
+
+    // A self-signed certificate ends the path.
+    private static bool IsNext(X509Certificate2 certificate, X509Certificate2 issuer) =>
+        !SelfIssued(certificate) && CertificateSignature.IssuedBy(certificate, issuer);
+
+    private static bool SelfIssued(X509Certificate2 certificate) =>
+        certificate.SubjectName.RawData.AsSpan().SequenceEqual(certificate.IssuerName.RawData);
 
     // PKCS#12 files define no order, so issuers are sorted from the leaf upward.
     // Certificates outside the path stay at the end and fail validation.
-    private static void Sort(X509Certificate2Collection candidate, DateTimeOffset now)
+    private static void Sort(X509Certificate2Collection candidate)
     {
-        using var chain = Chain(candidate, now);
-        int next = 1;
-        foreach (var element in chain.ChainElements.Skip(1))
+        for (int next = 1; next < candidate.Count; ++next)
         {
-            var match = candidate.Skip(next)
-                .FirstOrDefault(c => c.RawData.AsSpan().SequenceEqual(element.Certificate.RawData));
-            if (match == null)
+            // A cross-signed root goes before the self-signed root of the same name.
+            var issuer = candidate.Skip(next).Where(c => IsNext(candidate[next - 1], c)).OrderBy(SelfIssued).FirstOrDefault();
+            if (issuer == null)
                 break;
-            candidate.Remove(match);
-            candidate.Insert(next++, match);
+            candidate.Remove(issuer);
+            candidate.Insert(next, issuer);
         }
     }
 
@@ -639,7 +647,7 @@ internal sealed partial class CollectorStore
             string? warning = null;
             if (revalidateAt is { } now)
             {
-                Sort(identity, now);
+                Sort(identity);
                 warning = Validate(identity, now);
             }
             Handshake(identity);
