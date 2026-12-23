@@ -61,6 +61,8 @@ Each signing command prompts for the management passphrase. With redirected inpu
 
 With [dashboard actions](dashboard-actions.md) on, the dashboard can queue and cancel `renew`, `update` and `rollback` requests and shows the same results on each host's page.
 
+If the command queue of a host is damaged, Collector still accepts its reports and holds back its commands. `status` and the log name the host. Restore the file from backup or revoke the client.
+
 `show CLIENT_ID` displays each command as queued, delivered, applied, failed, rejected, cancelled, expired or lost. Cancelling stops delivery only. A command that already left the collector stays valid on the host until it expires or the host accepts a command with a higher sequence, and the host's result then replaces the cancelled status. Use a short `--ttl` for commands that may need to be withdrawn.
 
 ## Update FastACME on a host

@@ -319,8 +319,15 @@ internal static class SignInTests
         Check((await admin.Get("/settings/users")).Body.Contains("alice@example.com") && (await Change("collector", "disable")).Status == HttpStatusCode.Conflict &&
             (await Change("nobody", "disable")).Status == HttpStatusCode.NotFound && (await Change("alice", "other")).Status == HttpStatusCode.NotFound,
             "refused user changes");
-        Check((await Change("alice", "role")).Location == "/settings/users?done=role" && accounts.Find("alice")!.Administrator &&
-            (await viewer.Get("/")).Location == "/login", "role change signs the user out");
+        // The form carries the wanted role, so sending it twice does not undo the change.
+        async Task<Answer> Role(params (string, string)[] role) => await admin.Submit("/settings/users/change?user=alice&do=role",
+            "/settings/users/change", [("user", "alice"), ("do", "role"), .. role]);
+        Check((await admin.Get("/settings/users/change?user=alice&do=role")).Body.Contains("name=role value=\"administrator\"") &&
+            (await Role()).Status == HttpStatusCode.Conflict && (await Role(("role", "owner"))).Status == HttpStatusCode.Conflict &&
+            !accounts.Find("alice")!.Administrator, "role change needs the wanted role");
+        for (int i = 0; i < 2; ++i)
+            Check((await Role(("role", "administrator"))).Location == "/settings/users?done=role" && accounts.Find("alice")!.Administrator &&
+                (await viewer.Get("/")).Location == "/login", "role change signs the user out");
         site.Clock.UtcNow += TimeSpan.FromSeconds(60);
         async Task<Answer> Alice()
         {
@@ -620,6 +627,7 @@ internal static class SignInTests
             Check((await SignIn(client, laptop)).Status == HttpStatusCode.Forbidden && (await SignIn(client, phone)).Location == "/hosts", "removed passkey no longer signs in");
         }
         site.Accounts.Add("backup", Account.AdministratorRole, null);
+        AccountTests.FinishSetup(site.Accounts, "backup", site.Clock.UtcNow);
         site.Accounts.SetDisabled("collector", true);
         using (var client = site.Browser(host))
             Check((await SignIn(client, phone)).Status == HttpStatusCode.Forbidden, "passkey of a disabled user");
