@@ -228,6 +228,17 @@ internal static partial class SelfUpdateTests
         await Refused("is not a release", test => test.Host.Installed = "1.5.0-rc.1");
         await Refused("offline", test => test.Releases.Failure = new HttpRequestException("offline"));
 
+        // The program folder cannot be trusted. Nothing is downloaded or installed until it can.
+        const string problem = "The folder is not protected.";
+        var folder = new Fixture(Path.Combine(directory, "folder"));
+        Check(await folder.Run(folder.Request("1.5.0"), problem) is { Outcome: UpdateOutcome.Refused, Reason: problem } &&
+            folder.Host.Calls.Count == 0 && folder.Releases.Requests.Count == 0, "refused: program folder");
+        var interrupted = new UpdateJournal(folder.LastRequest!.Id, "1.4.0", "1.5.0", "collector-1.4.0");
+        UpdateFiles.Write(folder.Package.JournalFile, interrupted);
+        var waiting = folder.Request("1.5.0");
+        Check(await folder.Run(waiting, problem) == null && folder.Host.Calls.Count == 0 && File.Exists(folder.Package.JournalFile) &&
+            folder.Package.ResultFor(waiting.Id) is { Outcome: UpdateOutcome.Refused, Reason: problem }, "an interrupted update waits for the program folder");
+
         var fixture = new Fixture(Path.Combine(directory, "requests"));
         var valid = fixture.Request("1.5.0");
         foreach (var (name, request) in new (string, UpdateRequest)[]
@@ -447,8 +458,8 @@ internal static partial class SelfUpdateTests
         public UpdateRequest Request(string version) =>
             LastRequest = new(Guid.NewGuid().ToString("N"), version, Clock.GetUtcNow(), From: Host.Installed);
 
-        public Task<UpdateResult?> Run(UpdateRequest? request) =>
-            new SelfUpdater(Package, Host, Releases, Log.Add, Clock, Host.Installed).RunAsync(() => request, CancellationToken.None);
+        public Task<UpdateResult?> Run(UpdateRequest? request, string? problem = null) =>
+            new SelfUpdater(Package, Host, Releases, Log.Add, Clock, Host.Installed, problem).RunAsync(() => request, CancellationToken.None);
 
         public string[] Packages() => [.. Directory.GetFiles(Package.Packages).Select(file => Path.GetFileName(file)!).Order()];
     }

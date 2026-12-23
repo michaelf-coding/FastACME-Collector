@@ -40,9 +40,10 @@ function Check([bool] $condition, [string] $name) {
     }
 }
 
-function Invoke-Setup([string] $program, [string] $log) {
-    $process = Start-Process -FilePath $program -Wait -PassThru `
-        -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="' + (Join-Path $Logs $log) + '"')
+function Invoke-Setup([string] $program, [string] $log, [string] $folder) {
+    $options = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="' + (Join-Path $Logs $log) + '"')
+    if ($folder) { $options += '/DIR="' + $folder + '"' }
+    $process = Start-Process -FilePath $program -Wait -PassThru -ArgumentList $options
     return $process.ExitCode
 }
 
@@ -268,6 +269,44 @@ Check ($stateAccess -notmatch [regex]::Escape($account)) 'previous account has n
 Check ((Invoke-Setup (Join-Path $app 'unins000.exe') 'manual-uninstall.log') -eq 0) 'uninstaller exit code after the move'
 Check (Wait-Until { $null -eq (Get-Service -Name $service -ErrorAction SilentlyContinue) }) 'service removed after the move'
 Remove-LocalUser -Name $account
+
+Write-Host '== Custom installation folder'
+Assert-CollectorTestData $data $marker
+$custom = Join-Path ([IO.Path]::GetPathRoot([Environment]::SystemDirectory)) "FastACME-Collector-test-$([guid]::NewGuid())"
+$occupied = Join-Path $custom 'occupied'
+$protected = Join-Path $custom 'protected'
+$collector = Join-Path $protected 'FastACME.Collector.exe'
+$users = '*S-1-5-32-545'
+New-Item -ItemType Directory -Path $custom | Out-Null
+icacls $custom /setowner '*S-1-5-32-544' /q | Out-Null
+icacls $custom /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${users}:(OI)(CI)M" /q | Out-Null
+New-Item -ItemType Directory -Path $occupied, $protected | Out-Null
+New-Item -ItemType File -Path (Join-Path $occupied 'retained') | Out-Null
+Check ((Invoke-Setup $Installer 'occupied.log' $occupied) -ne 0) 'installer refuses a folder with other files'
+Check (@(Get-ChildItem -LiteralPath $occupied -Force).Count -eq 1) 'refused folder unchanged'
+Check ($null -eq (Get-Service -Name $service, $updateService -ErrorAction SilentlyContinue)) 'no service for a refused folder'
+
+Check ((Invoke-Setup $Installer 'parent.log' $protected) -eq 10) 'installer refuses a parent folder that users can change'
+$access = (icacls $protected) -join "`n"
+Check ($access -match 'BUILTIN\\Users:\(OI\)\(CI\)\(RX\)' -and $access -notmatch '\(I\)|\(M\)|\(W\)') 'users can only read the program folder'
+Check ($null -eq (Get-Service -Name $service, $updateService -ErrorAction SilentlyContinue)) 'no service below an unprotected folder'
+icacls $custom /grant:r "${users}:(OI)(CI)RX" /q | Out-Null
+Check ((Invoke-Setup $Installer 'custom.log' $protected) -eq 0) 'installer exit code for a protected folder'
+Check (Wait-Until { (Get-Service -Name $service -ErrorAction SilentlyContinue).Status -eq 'Running' }) 'service running from a custom folder'
+Check ((Get-CimInstance Win32_Service -Filter "Name='$updateService'").PathName -eq "`"$collector`" update --run --windows-service") 'update service runs from the custom folder'
+
+icacls $protected /grant "${users}:(M)" /q | Out-Null
+$output = & $collector service-access --data $data 2>&1
+Check ($LASTEXITCODE -eq 4 -and "$output".Contains("$protected ")) 'a program folder that users can change is refused'
+Check ((Invoke-Setup $Installer 'changed.log') -eq 10) 'installer refuses an existing installation that users can change'
+icacls $protected /grant:r "${users}:(OI)(CI)RX" /q | Out-Null
+& $collector service-access --data $data | Out-Null
+Check ($LASTEXITCODE -eq 0) 'program folder accepted again'
+Check ((Invoke-Setup $Installer 'repaired.log') -eq 0) 'installer exit code after the repair'
+Check (Wait-Until { (Get-Service -Name $service -ErrorAction SilentlyContinue).Status -eq 'Running' }) 'service running after the repair'
+Check ((Invoke-Setup (Join-Path $protected 'unins000.exe') 'custom-uninstall.log') -eq 0) 'uninstaller exit code for a custom folder'
+Check (Wait-Until { -not (Test-Path -LiteralPath $protected) }) 'custom folder removed'
+Remove-Item -LiteralPath $custom -Recurse -Force
 
 # A failed check can leave folders that only another account may open.
 Assert-CollectorTestData $data $marker
