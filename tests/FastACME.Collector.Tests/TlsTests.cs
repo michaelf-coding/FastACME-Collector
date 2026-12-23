@@ -532,9 +532,17 @@ internal static class TlsTests
             Check(Import(Pem(rsaIssued, rsaIssuer), leafKey).Contains(Print(rsaIssued)), $"RSA issuer with {padding.Mode} padding");
         }
 
-        // Constraints of an issuer still apply.
+        // Constraints of an issuer still apply, also when the platform knows a valid certificate for the same issuer.
         using (var noAuthority = Issue(secondName, secondKey, firstName, firstKey, now, authority: false, names))
+        using (var noSigning = Issue(secondName, secondKey, firstName, firstKey, now, true, signing: X509KeyUsageFlags.CrlSign))
+        using (var shortPath = Issue(firstName, firstKey, rootName, rootKey, now, true, path: 0))
+        using (var longPath = Issue(firstName, firstKey, rootName, rootKey, now, true, path: 1))
+        {
             Reject(() => Import(Pem(leaf, noAuthority, first), leafKey), "issuer that is not a CA");
+            Reject(() => Import(Pem(leaf, noSigning, first), leafKey), "issuer that may not sign certificates");
+            Reject(() => Import(Pem(leaf, second, shortPath), leafKey), "issuer with an exceeded path length");
+            Check(Import(Pem(leaf, second, longPath), leafKey).Contains(Print(leaf)), "issuer with a sufficient path length");
+        }
 
         // Signing request: the key is created in the state directory and never leaves it.
         Reject(() => store.CreateSigningRequest([]), "signing request without names");
@@ -750,15 +758,15 @@ internal static class TlsTests
     // Certificate signed by the given issuer key. Validity is in days relative to now.
     private static X509Certificate2 Issue(string subject, AsymmetricAlgorithm key, string issuer, ECDsa issuerKey,
         DateTimeOffset now, bool authority, string[]? names = null, int from = -1, int to = 365,
-        string? usage = ServerUsage, HashAlgorithmName? hash = null)
+        string? usage = ServerUsage, HashAlgorithmName? hash = null, int? path = null,
+        X509KeyUsageFlags signing = X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign)
     {
         var request = key is RSA rsa
             ? new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
             : new CertificateRequest(subject, (ECDsa)key, HashAlgorithmName.SHA256);
-        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(authority, false, 0, true));
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(authority, path.HasValue, path ?? 0, true));
         if (authority)
-            request.CertificateExtensions.Add(new X509KeyUsageExtension(
-                X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            request.CertificateExtensions.Add(new X509KeyUsageExtension(signing, true));
         else if (usage != null)
             request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new(usage) }, false));
         if (names is { Length: > 0 })

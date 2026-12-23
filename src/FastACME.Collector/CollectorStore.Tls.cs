@@ -582,7 +582,8 @@ internal sealed partial class CollectorStore
             throw new CollectorException("The leaf certificate has no subject alternative name.");
 
         // Each provided certificate must be the verified issuer of the one before it.
-        if (!candidate.Zip(candidate.Skip(1)).All(pair => IsNext(pair.First, pair.Second)) || !Acceptable(candidate, now))
+        if (!candidate.Zip(candidate.Skip(1)).All(pair => IsNext(pair.First, pair.Second)) ||
+            !Enumerable.Range(1, candidate.Count - 1).All(i => MayIssue(candidate, i)) || !Acceptable(candidate, now))
             throw new CollectorException(
                 "The chain is not valid. Provide the leaf first, then each issuing certificate in order, all currently valid.");
 
@@ -594,7 +595,22 @@ internal sealed partial class CollectorStore
         return warnings.Count == 0 ? null : string.Join(Environment.NewLine, warnings);
     }
 
-    // Lets the platform check constraints and key usage along the path. The platform may build another
+    // Checks the constraints of a provided issuer. The platform check below cannot replace this,
+    // because the platform may build a path that leaves the certificate out.
+    private static bool MayIssue(X509Certificate2Collection candidate, int index)
+    {
+        var issuer = candidate[index];
+        var constraints = issuer.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+        var usage = issuer.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+        // Self-issued certificates do not count toward the path length (RFC 5280, section 4.2.1.9).
+        int intermediates = candidate.Skip(1).Take(index - 1).Count(c => !SelfIssued(c));
+        // Older self-signed roots may have no basic constraints.
+        return (constraints?.CertificateAuthority ?? SelfIssued(issuer)) &&
+            (constraints is not { HasPathLengthConstraint: true } || intermediates <= constraints.PathLengthConstraint) &&
+            (usage == null || usage.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign));
+    }
+
+    // Lets the platform check the remaining constraints along the path. The platform may build another
     // valid path than the one provided, for example when its stores hold a root that the file contains as
     // a cross-signed certificate, so only the provided certificates count. Trust is not checked: the
     // system roots are left out, which keeps the result the same on every host.
