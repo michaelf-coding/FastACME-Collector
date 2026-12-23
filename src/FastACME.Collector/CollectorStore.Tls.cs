@@ -591,7 +591,7 @@ internal sealed partial class CollectorStore
                 "The chain is not valid. Provide the leaf first, then each issuing certificate in order, all currently valid.");
 
         var warnings = new List<string>();
-        if (leaf.NotAfter.ToUniversalTime() < now.UtcDateTime.AddDays(30))
+        if (TimeSpan.FromDays(30).Within(leaf.NotAfter.ToUniversalTime(), now, leaf.Lifetime()))
             warnings.Add("Warning: the certificate expires within 30 days.");
         if (!names.Contains("localhost", StringComparer.OrdinalIgnoreCase))
             warnings.Add("Warning: the certificate does not cover localhost. Loopback access will show a name mismatch.");

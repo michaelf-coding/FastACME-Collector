@@ -32,7 +32,7 @@ internal sealed record CertificateState(string Website, string? RenewalId, strin
     internal bool SharedExpiry { get; init; }
 }
 
-internal sealed record CollectorCertificateView(string Thumbprint, DateTimeOffset ExpiresAt);
+internal sealed record CollectorCertificateView(string Thumbprint, DateTimeOffset ExpiresAt, TimeSpan? Lifetime = null);
 
 // Derives alerts by comparing the current client views with the state of the previous evaluation.
 // The first evaluation records a baseline and reports only current problems: due and expired
@@ -152,7 +152,8 @@ internal static class AlertMonitor
         {
             if (collector.Thumbprint != collectorThumbprint)
                 (collectorThumbprint, collectorSent) = (collector.Thumbprint, []);
-            var crossed = CollectorThresholds.Where(t => collector.ExpiresAt - now <= TimeSpan.FromDays(t)).ToArray();
+            var crossed = CollectorThresholds
+                .Where(t => TimeSpan.FromDays(t).Within(collector.ExpiresAt, now, collector.Lifetime)).ToArray();
             if (crossed.Except(collectorSent).Any())
             {
                 events.Add(new("collector-certificate", null,
@@ -263,7 +264,8 @@ internal static class AlertMonitor
             }
             else
             {
-                var crossed = thresholds.Where(t => row.ExpiresAt - now <= TimeSpan.FromDays(t)).ToArray();
+                var lifetime = view.Certificates[i].Lifetime();
+                var crossed = thresholds.Where(t => TimeSpan.FromDays(t).Within(row.ExpiresAt, now, lifetime)).ToArray();
                 if (crossed.Except(row.DueSent).Any())
                 {
                     changes.Add(("certificate-due", row, null));

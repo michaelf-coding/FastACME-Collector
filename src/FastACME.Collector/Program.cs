@@ -429,18 +429,18 @@ internal static class Program
     internal static Alerts.CollectorCertificateView CertificateSnapshot(CertificateSource source)
     {
         var leaf = source.Leaf;
-        return new(leaf.GetCertHashString(HashAlgorithmName.SHA256), leaf.NotAfter.ToUniversalTime());
+        return new(leaf.GetCertHashString(HashAlgorithmName.SHA256), leaf.NotAfter.ToUniversalTime(), leaf.Lifetime());
     }
 
-    // Warns once a day while the TLS certificate is within 30 days of expiry.
+    // Warns once a day during the last 30 days, or the last quarter of the lifetime if that is less.
     private static async Task WatchExpiry(CertificateSource source, CancellationToken cancellationToken)
     {
         try
         {
             while (true)
             {
-                var expires = CertificateSnapshot(source).ExpiresAt;
-                if (expires < DateTimeOffset.UtcNow.AddDays(30))
+                var (_, expires, lifetime) = CertificateSnapshot(source);
+                if (TimeSpan.FromDays(30).Within(expires, DateTimeOffset.UtcNow, lifetime))
                     EventLog.Write($"The TLS certificate expires on {expires:yyyy-MM-dd}. Run renew-cert or import-cert.");
                 await Task.Delay(TimeSpan.FromHours(24), cancellationToken);
             }

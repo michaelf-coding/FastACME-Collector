@@ -462,7 +462,7 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
             yield break;
         foreach (var cert in client.CompatibleCertificates())
             yield return new(cert.Website, cert.ExpiresAt.ToUniversalTime(), updated.ToUniversalTime(),
-                cert.CertificateType, cert.ChallengeType, snapshot.FastAcmeVersion, client.Id, client.Label);
+                cert.CertificateType, cert.ChallengeType, snapshot.FastAcmeVersion, client.Id, client.Label, cert.Lifetime());
     }
 
     // Rows published for the read API. They hold no key material, so the API process needs
