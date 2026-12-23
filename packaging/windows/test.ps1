@@ -124,6 +124,7 @@ if ($PreviousInstaller) {
 if ((Invoke-Setup $Installer 'install.log') -ne 0) { throw 'Candidate installation failed.' }
 Assert-CollectorTestData $data $marker
 Assert-InstalledVersion $Installer
+Check (((icacls $app) -join "`n") -notmatch 'BUILTIN\\Users:\S*\((F|M|W|[^)]*\bG[WA]\b[^)]*)\)') 'users cannot change the default program folder'
 if ($PreviousInstaller) { Test-Upgrade $previousIdentity $previousService.PathName }
 $installed = Get-CimInstance Win32_Service -Filter "Name='$service'"
 Check ($null -ne $installed) 'service registered'
@@ -299,7 +300,9 @@ icacls $protected /grant "${users}:(M)" /q | Out-Null
 $output = & $collector service-access --data $data 2>&1
 Check ($LASTEXITCODE -eq 4 -and "$output".Contains("$protected ")) 'a program folder that users can change is refused'
 Check ((Invoke-Setup $Installer 'changed.log') -eq 10) 'installer refuses an existing installation that users can change'
-icacls $protected /grant:r "${users}:(OI)(CI)RX" /q | Out-Null
+icacls $protected /setowner '*S-1-5-32-544' /t /q | Out-Null
+icacls $protected /reset /t /q | Out-Null
+icacls $protected /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${users}:(OI)(CI)RX" /q | Out-Null
 & $collector service-access --data $data | Out-Null
 Check ($LASTEXITCODE -eq 0) 'program folder accepted again'
 Check ((Invoke-Setup $Installer 'repaired.log') -eq 0) 'installer exit code after the repair'

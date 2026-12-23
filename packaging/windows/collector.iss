@@ -236,7 +236,7 @@ begin
     Exit;
   end;
   Icacls := System32('icacls.exe');
-  if not ForceDirectories(Folder) or
+  if not ForceDirectories(ExtractFileDir(Folder)) or not CreateDir(Folder) or
      (RunTool(Icacls, '"' + Folder + '" /setowner *S-1-5-32-544') <> 0) or
      (RunTool(Icacls, '"' + Folder + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F ' +
        '*S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX') <> 0) then

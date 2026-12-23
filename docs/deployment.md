@@ -101,7 +101,7 @@ To repair an existing installation, either remove the collector, keep its data a
 
 ```bat
 icacls "D:\Apps\FastACME-Collector" /setowner *S-1-5-32-544 /t
-icacls "D:\Apps\FastACME-Collector\*" /reset /t
+icacls "D:\Apps\FastACME-Collector" /reset /t
 icacls "D:\Apps\FastACME-Collector" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX
 ```
 
