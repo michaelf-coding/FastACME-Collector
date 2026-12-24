@@ -23,6 +23,8 @@ internal sealed partial class CollectorStore
     public const int DefaultDays = 730;
     public const int MaxDays = 825; // Apple platforms reject server certificates valid for longer.
     private const string PreferencesFile = "settings.json";
+    private const int MaxNames = 32;
+    private static readonly string[] LoopbackNames = ["localhost", "127.0.0.1", "::1"];
     private const string PendingModeFile = "dashboard-mode-pending";
     private const string NextCertificateFile = "dashboard-next.pfx";
     private const string PendingKeyFile = "dashboard-pending.key";
@@ -47,17 +49,35 @@ internal sealed partial class CollectorStore
     {
         try
         {
-            if (!files.Exists(PreferencesFile))
-                return new("local");
-            var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile),
-                JsonSerializerOptions.Strict);
-            return preferences?.DashboardAuth == "local" ? new("local", DashboardOrigin: preferences.DashboardOrigin)
-                : new("password", preferences is { DashboardAuth: "password", DashboardActions: true },
-                    preferences?.DashboardOrigin);
+            return StoredPreferences();
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
             return new("password"); // Fail closed when the stored modes cannot be read: password, no actions.
+        }
+    }
+
+    private Preferences StoredPreferences()
+    {
+        if (!files.Exists(PreferencesFile))
+            return new("local");
+        var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile), JsonSerializerOptions.Strict)
+            ?? throw new JsonException();
+        return preferences.DashboardAuth == "local" ? new("local", DashboardOrigin: preferences.DashboardOrigin)
+            : new("password", preferences is { DashboardAuth: "password", DashboardActions: true }, preferences.DashboardOrigin);
+    }
+
+    // The settings that a change starts from. Saving over a file that cannot be read would lose the others.
+    private Preferences PreferencesToChange()
+    {
+        try
+        {
+            return StoredPreferences();
+        }
+        catch (JsonException)
+        {
+            throw new CollectorException("Invalid dashboard settings. Restore state/settings.json from backup, or delete it " +
+                "and set the access mode, dashboard actions and dashboard address again.");
         }
     }
 
@@ -113,7 +133,7 @@ internal sealed partial class CollectorStore
         using var guard = files.Lock();
         if (mode == "password" && !Accounts.HasAdministrator())
             throw new CollectorException("Run setup to create the first administrator before selecting password mode.");
-        var current = ReadPreferences();
+        var current = PreferencesToChange();
         if (mode == "local" && current.DashboardActions)
             throw new CollectorException("Dashboard actions need password mode. Run dashboard-actions off first.");
         WritePreferences(current with { DashboardAuth = mode }, choseMode: true);
@@ -124,6 +144,7 @@ internal sealed partial class CollectorStore
     public (string Address, string? User) SetUpDashboard()
     {
         ReadIdentity();
+        PreferencesToChange(); // Fail before creating a setup link.
         string address = DashboardLaunch.Resolve(Origin, DashboardAddress() ?? DefaultDashboardAddress);
         if (!Accounts.NeedsSetup())
         {
@@ -141,7 +162,7 @@ internal sealed partial class CollectorStore
     {
         ReadIdentity();
         using var guard = files.Lock();
-        var current = ReadPreferences();
+        var current = PreferencesToChange();
         if (enabled && (current.DashboardAuth != "password" || !Accounts.HasAdministrator()))
             throw new CollectorException(
                 "Dashboard actions need password mode and an administrator. Run setup first.");
@@ -157,7 +178,7 @@ internal sealed partial class CollectorStore
                 "name and without a path. Passkeys do not work with IP addresses.");
         ReadIdentity();
         using var guard = files.Lock();
-        WritePreferences(ReadPreferences() with { DashboardOrigin = normal });
+        WritePreferences(PreferencesToChange() with { DashboardOrigin = normal });
         return normal;
     }
 
@@ -399,7 +420,7 @@ internal sealed partial class CollectorStore
         X509Extension alternatives;
         try
         {
-            alternatives = AlternativeNames(["localhost", "127.0.0.1", "::1", .. names]).Build();
+            alternatives = AlternativeNames([.. LoopbackNames, .. names], MaxNames + LoopbackNames.Length).Build();
         }
         catch (CollectorException e) when (inherited)
         {
@@ -421,12 +442,12 @@ internal sealed partial class CollectorStore
         return certificate.Export(X509ContentType.Pfx);
     }
 
-    private static SubjectAlternativeNameBuilder AlternativeNames(IEnumerable<string> names)
+    private static SubjectAlternativeNameBuilder AlternativeNames(IEnumerable<string> names, int limit = MaxNames)
     {
         var builder = new SubjectAlternativeNameBuilder();
         var distinct = names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (distinct.Length > 35)
-            throw new CollectorException("Provide at most 32 names.");
+        if (distinct.Length > limit)
+            throw new CollectorException($"Provide at most {MaxNames} names.");
         foreach (string name in distinct)
         {
             if (IPAddress.TryParse(name, out var address))
@@ -588,7 +609,7 @@ internal sealed partial class CollectorStore
                 "The chain is not valid. Provide the leaf first, then each issuing certificate in order, all currently valid.");
 
         var warnings = new List<string>();
-        if (leaf.NotAfter.ToUniversalTime() < now.UtcDateTime.AddDays(30))
+        if (TimeSpan.FromDays(30).Within(leaf.NotAfter.ToUniversalTime(), now, leaf.Lifetime()))
             warnings.Add("Warning: the certificate expires within 30 days.");
         if (!names.Contains("localhost", StringComparer.OrdinalIgnoreCase))
             warnings.Add("Warning: the certificate does not cover localhost. Loopback access will show a name mismatch.");

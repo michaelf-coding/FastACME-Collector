@@ -16,19 +16,31 @@ permissions:
 
 jobs:
   upgrade:
-    name: Upgrade from 1.4.0 (${{ matrix.os }})
+    name: Upgrade from ${{ matrix.version }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             artifact: ${{ inputs.debian-artifact }}
+            version: 1.4.0
             previous: fastacme-collector_1.4.0_amd64.deb
             sha256: 6e6442103b5daf8d3f662b896231f7fc248deffcb4311ea81b3a58c2e01865a5
+          - os: ubuntu-latest
+            artifact: ${{ inputs.debian-artifact }}
+            version: 1.5.0
+            previous: fastacme-collector_1.5.0_amd64.deb
+            sha256: c1ff17633359bdfa084f2c45c5880276c8c2bb7456102b685a161e59e5e63a75
           - os: windows-latest
             artifact: ${{ inputs.windows-artifact }}
+            version: 1.4.0
             previous: FastACME-Collector.v1.4.0.win-x64-setup.exe
             sha256: c533d928f084f0ff1e74d99964b2b7dda0cebcdda920297e265c78a27bebe587
+          - os: windows-latest
+            artifact: ${{ inputs.windows-artifact }}
+            version: 1.5.0
+            previous: FastACME-Collector.v1.5.0.win-x64-setup.exe
+            sha256: a8cdaf2c02949b4a247d556daca15d8e5e4844c627ba69af1725aaabff00cc1a
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -42,6 +54,7 @@ jobs:
       - name: Verify the previous stable package against its pinned digest
         shell: bash
         env:
+          VERSION: ${{ matrix.version }}
           PREVIOUS: ${{ matrix.previous }}
           EXPECTED_SHA256: ${{ matrix.sha256 }}
         run: |
@@ -49,7 +62,7 @@ jobs:
           mkdir -p out/previous
           cd out/previous
           curl --fail --silent --show-error --location --retry 3 --output "$PREVIOUS" \
-            "https://github.com/michaelf-coding/FastACME-Collector/releases/download/v1.4.0/$PREVIOUS"
+            "https://github.com/michaelf-coding/FastACME-Collector/releases/download/v$VERSION/$PREVIOUS"
           printf '%s  %s\n' "$EXPECTED_SHA256" "$PREVIOUS" | sha256sum --check --strict
       - name: Upgrade the Debian service and verify retained state
         if: runner.os == 'Linux'

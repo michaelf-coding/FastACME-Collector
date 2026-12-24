@@ -341,8 +341,9 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
 
     private string? CertificateNotice()
     {
-        var expires = certificate().NotAfter.ToUniversalTime();
-        return expires < DateTime.UtcNow.AddDays(30)
+        var current = certificate();
+        var expires = current.NotAfter.ToUniversalTime();
+        return TimeSpan.FromDays(30).Within(expires, time.GetUtcNow(), current.Lifetime())
             ? $"The collector's TLS certificate expires on {expires:MMM d, yyyy}. Renew it with renew-cert or import-cert."
             : null;
     }
@@ -851,7 +852,7 @@ internal sealed partial class DashboardSite(Options options, CollectorStore stor
             yield break;
         foreach (var row in host.Certificates)
             yield return (row, new(row.Website, row.ExpiresAt.ToUniversalTime(), received.ToUniversalTime(),
-                row.CertificateType, row.ChallengeType, host.FastAcmeVersion ?? "", host.Id, host.Label));
+                row.CertificateType, row.ChallengeType, host.FastAcmeVersion ?? "", host.Id, host.Label, row.Lifetime()));
     }
 
     // Certificate rows of the given hosts, soonest expiry first, with the state of each renewal.

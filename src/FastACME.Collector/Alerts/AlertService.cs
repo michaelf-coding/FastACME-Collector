@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text.Json;
 using FastACME.Updates;
+using MailKit.Security;
 
 namespace FastACME.Collector.Alerts;
 
 // Account names the dashboard user in a message about changes to the account.
 // A batch sharing one retry schedule can contain alerts queued at different times.
+// Created is the time an alert was queued and, from the first failed attempt on, the time of that attempt.
 // Older runtime files and batches from a single evaluation use Created for all events.
 internal sealed record PendingMail(string To, AlertEvent[] Events, bool Digest, int Attempts,
     DateTimeOffset Created, DateTimeOffset NextAttempt, string? Account = null,
@@ -373,14 +375,16 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
                 int expired = 0;
                 foreach (var mail in group)
                 {
-                    if (now - mail.Created >= GiveUpAfter)
+                    // Time spent waiting for the hourly limit or for a stopped collector is not a failure.
+                    var since = mail.Attempts == 0 ? now : mail.Created;
+                    if (now - since >= GiveUpAfter)
                     {
                         expired += mail.Events.Count(x => x.Type != "delivery-failed");
                         continue;
                     }
                     int attempts = mail.Attempts + 1;
                     var delay = TimeSpan.FromMinutes(Math.Min(60, Math.Pow(2, attempts - 1)));
-                    remaining.Add(mail with { Attempts = attempts, NextAttempt = now + delay });
+                    remaining.Add(mail with { Created = since, Attempts = attempts, NextAttempt = now + delay });
                 }
                 if (expired > 0)
                 {
@@ -413,8 +417,17 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
 
     internal static string Describe(Exception e)
     {
-        string message = Protocol.Printable(e.Message.ReplaceLineEndings(" "));
-        return $"{e.GetType().Name}: {(message.Length > 200 ? message[..200] : message)}";
+        string message = e.Message.ReplaceLineEndings("\n");
+        string hint = "";
+        if (e is SslHandshakeException tls)
+        {
+            // The first paragraph only says that the connection failed. The reasons follow it.
+            message = message[(message.IndexOf("\n\n", StringComparison.Ordinal) + 1)..];
+            if (tls.ServerCertificate != null)
+                hint = " The check includes revocation. Pin the relay certificate if its authority publishes no revocation list.";
+        }
+        message = Protocol.Printable(string.Join(' ', message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+        return $"{e.GetType().Name}: {(message.Length > 200 ? message[..200] : message)}{hint}";
     }
 
     public AlertRuntime LoadRuntime() => LoadRuntime(alerts);

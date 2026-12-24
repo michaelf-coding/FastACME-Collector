@@ -277,6 +277,13 @@ internal static class AccountTests
             Reject(() => Options.Parse(invalid), "arguments " + string.Join(' ', invalid));
     }
 
+    // Gives an account a password, a second step and recovery codes.
+    internal static void FinishSetup(AccountStore accounts, string name, DateTimeOffset now) => accounts.Change(name, account => account with
+    {
+        Setup = null, Password = PasswordHash.Create("indigo", now, 1000),
+        Authenticator = new(OneTimeCode.NewSecret(), now, 0), Recovery = new([], now)
+    });
+
     private static void Store(string directory)
     {
         var clock = new TestClock();
@@ -329,6 +336,20 @@ internal static class AccountTests
         accounts.ResetFirst();
         Check(accounts.Find("collector") is { Disabled: false, Administrator: true }, "reset of the first administrator enables it");
         accounts.SetRole("alice", Account.ViewerRole);
+
+        // An administrator who has not finished the setup does not replace one who has.
+        accounts.Add("bob", Account.AdministratorRole, null);
+        FinishSetup(accounts, "collector", clock.UtcNow);
+        Reject(() => accounts.SetRole("collector", Account.ViewerRole), "role of the last administrator who can sign in");
+        Reject(() => accounts.SetDisabled("collector", true), "last administrator who can sign in disabled");
+        Reject(() => accounts.Remove("collector"), "last administrator who can sign in removed");
+        accounts.SetRole("bob", Account.ViewerRole);
+        accounts.SetRole("bob", Account.AdministratorRole);
+        FinishSetup(accounts, "bob", clock.UtcNow);
+        accounts.SetRole("collector", Account.ViewerRole);
+        accounts.SetRole("collector", Account.AdministratorRole);
+        accounts.Remove("bob");
+        accounts.ResetFirst();
 
         // Second steps.
         byte[] secret = OneTimeCode.NewSecret();

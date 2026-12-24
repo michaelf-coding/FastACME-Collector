@@ -21,17 +21,10 @@ internal sealed partial class CollectorStore
         var views = new List<ClientView>();
         foreach (var client in Clients())
         {
-            CommandView[] commands;
-            try
-            {
-                commands = ReadQueue(client.Id).CloseExpired(now).Commands
-                    .Select(c => new CommandView(c.Sequence, c.Action, c.RenewalId, c.IssuedAt, c.Outcome?.Status,
-                        c.Outcome?.Reason, c.Outcome?.Message)).ToArray();
-            }
-            catch (CollectorException)
-            {
-                commands = []; // An unreadable queue is reported by show and status.
-            }
+            // An unreadable queue is reported by show and status.
+            CommandView[] commands = ReadableQueue(client.Id)?.CloseExpired(now).Commands
+                .Select(c => new CommandView(c.Sequence, c.Action, c.RenewalId, c.IssuedAt, c.Outcome?.Status,
+                    c.Outcome?.Reason, c.Outcome?.Message)).ToArray() ?? [];
             views.Add(new(client.Id, client.Label, client.Access.PendingUntil == null, client.Access.PendingUntil,
                 client.ReceivedAt, client.CompatibleCertificates().ToArray(), commands,
                 client.Snapshot?.FastAcmeVersion));

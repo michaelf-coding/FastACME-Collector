@@ -131,7 +131,8 @@ internal static partial class DashboardPages
         AppendError(html, alerts.RulesError);
         html.Append("<form class=stack method=post action=\"/settings/alerts/rules\">").Append(Hidden("csrf", view.Token));
         AppendText(html, "Due for renewal, days before expiry", "due", rules.DueDays, 60,
-            "Up to 8 thresholds from 1 to 365. One alert per certificate and threshold.", required: true);
+            "Up to 8 thresholds from 1 to 365. One alert per certificate and threshold. A threshold never exceeds a " +
+            "quarter of a certificate's lifetime, if the host reports when it was renewed.", required: true);
         html.Append("<label>Daily summary<select name=hour>");
         for (int hour = 0; hour < 24; ++hour)
             html.Append("<option value=").Append(hour).Append($"{hour}" == rules.Hour ? " selected>" : ">")

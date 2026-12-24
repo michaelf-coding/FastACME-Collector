@@ -22,6 +22,7 @@ internal static class HostUpdateTests
         History(Path.Combine(directory, "history"));
         Delivery(Path.Combine(directory, "delivery"));
         Downgrade(Path.Combine(directory, "downgrade"));
+        DamagedQueue(Path.Combine(directory, "damaged"));
         Offline(Path.Combine(directory, "offline"));
         Several(Path.Combine(directory, "several"));
         await Site(Path.Combine(directory, "site"));
@@ -267,6 +268,46 @@ internal static class HostUpdateTests
         Reject(() => store.ExportCommand(host.Id, "update", ""), "invalid queue prevents a new command");
         store.Revoke(host.Id);
         Check(Directory.GetFiles(state, "commands-*").Length == 0, "revoke removes both queue formats");
+    }
+
+    // A damaged queue concerns the commands of one host. Reports and other hosts continue.
+    private static void DamagedQueue(string directory)
+    {
+        var clock = new TestClock();
+        var store = Store(directory, clock);
+        var log = new List<string>();
+        store.Log = (line, _) => log.Add(line);
+        using var host = new Host(store, clock) { Capabilities = ["renew"] };
+        using var other = new Host(store, clock) { Capabilities = ["renew"] };
+        host.Report();
+        other.Report();
+        store.QueueCommand(host.Id, "renew", "renewal-a", Passphrase);
+        string path = Directory.GetFiles(Path.Combine(directory, "state"), "commands-*.json").Single();
+        byte[] saved = File.ReadAllBytes(path);
+        store.QueueCommand(other.Id, "renew", "renewal-a", Passphrase);
+        Check(!store.Status().Contains("invalid command queue"), "status without a damaged queue");
+
+        File.WriteAllText(path, "{");
+        log.Clear();
+        host.Version = "2.9.1";
+        host.Report();
+        Check(host.Poll().Length == 0 && store.Host(host.Id) is { FastAcmeVersion: "2.9.1" } view && view.ReceivedAt == clock.UtcNow.AddSeconds(-1),
+            "reports are accepted while the queue is damaged");
+        Check(log.Count(line => line.Contains($"Commands for {host.Id} were skipped. Invalid command queue.")) == 2, "log names the host");
+        Check(File.ReadAllText(path) == "{", "a damaged queue is not replaced");
+        string[] status = store.Status().Split(Environment.NewLine);
+        Check(status.Single(line => line.StartsWith(host.Id)).Contains($"invalid command queue (run show {host.Id})") &&
+            !status.Single(line => line.StartsWith(other.Id)).Contains("invalid"), "status names the host");
+        Check(store.Describe(host.Id).Contains("host.example") && store.Describe(host.Id).Contains("Commands: Invalid command queue."),
+            "show describes the certificates of the host");
+        string open = store.OpenCommands();
+        Check(open.Contains($"{host.Id}  Invalid command queue.") && open.Contains($"{other.Id}  #1  renew"), "list continues with other hosts");
+        Check(store.ClientViews().Single(v => v.Id == host.Id) is { Commands: [], Certificates.Length: 1 }, "alerts see the certificates");
+        Reject(() => store.QueueCommand(host.Id, "renew", "renewal-a", Passphrase), "no new command for a damaged queue");
+        Check(other.Poll().Length == 1, "commands of other hosts are delivered");
+
+        File.WriteAllBytes(path, saved);
+        Check(host.Poll() is [{ Action: "renew" }], "a restored queue is delivered");
     }
 
     private static void Offline(string directory)
