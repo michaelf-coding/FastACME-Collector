@@ -57,6 +57,10 @@ SolidCompression=yes
 ChangesEnvironment=yes
 CloseApplications=no
 SetupLogging=yes
+#ifdef SignedUninstallerDir
+SignedUninstaller=yes
+SignedUninstallerDir={#SignedUninstallerDir}
+#endif
 
 [Messages]
 FinishedLabel=Setup has installed [name]. The collector runs as a Windows service and starts with Windows. Use the tray icon to open the dashboard and to create pairing keys for your hosts.

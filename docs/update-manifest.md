@@ -74,6 +74,7 @@ Before cutting a new stable line, check the [upgrade workflow](../.github/workfl
    ```
 
 2. For a stable release, confirm the release line in `SECURITY.md` and keep the other supported lines until their support changes. Push the version tag and approve the `release` environment. If starting a manual run, use the same tag for the workflow ref and input, for example `gh workflow run release.yml --ref v1.4.0 -f tag=v1.4.0`. The workflow builds and attests the files, writes the manifest and creates a **draft** release.
+   The workflow signs the Windows programs, the installer and its uninstaller when the `signing` environment has an Azure Artifact Signing account, and otherwise adds a warning to the run. Set it up as described for [FastACME](https://github.com/michaelf-coding/FastACME/blob/main/CONTRIBUTING.md#code-signing), with a separate federated credential for this repository.
 3. Verify the attestation of `update-manifest.json` against the release tag, sign the file with the release key and add `update-manifest.json.sig` to the draft.
 4. Publish the draft as the latest release. Programs read the manifest of the latest release only.
 

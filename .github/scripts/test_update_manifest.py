@@ -44,7 +44,8 @@ class UpdateManifestTests(unittest.TestCase):
                          dict(zip(COLLECTOR + packages, ["archive", "archive", "deb", "installer"])))
 
     def test_fastacme(self):
-        self.add(FASTACME + ["plugin.validation.dns.route53.v2.9.0.zip", "FastACME.2.9.0.nupkg", "SHA256SUMS.txt"])
+        self.add(FASTACME + ["plugin.validation.dns.route53.v2.9.0.zip", "FastACME.2.9.0.nupkg", "SHA256SUMS.txt",
+                             "FastACME.v2.9.0.win-x64-setup.exe", "FastACME.v2.9.0.win-arm64-setup.exe"])
         files = self.build("fastacme", "2.9.0")["files"]
         self.assertEqual(len(files), len(FASTACME) + 1)
         plugin = next(f for f in files if f["kind"] == "plugin")

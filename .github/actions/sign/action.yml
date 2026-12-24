@@ -1,0 +1,27 @@
+name: Sign files
+description: Sign the files in out/signing/files with Azure Artifact Signing. Needs azure/login first.
+inputs:
+  endpoint:
+    description: Endpoint of the Artifact Signing account
+    required: true
+  account:
+    description: Name of the Artifact Signing account
+    required: true
+  profile:
+    description: Name of the certificate profile
+    required: true
+runs:
+  using: composite
+  steps:
+  - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+    with:
+      endpoint: ${{ inputs.endpoint }}
+      signing-account-name: ${{ inputs.account }}
+      certificate-profile-name: ${{ inputs.profile }}
+      files-folder: ${{ github.workspace }}\out\signing\files
+      files-folder-filter: exe,dll
+      file-digest: SHA256
+      timestamp-rfc3161: http://timestamp.acs.microsoft.com
+      timestamp-digest: SHA256
+      description: FastACME Collector
+      description-url: https://github.com/michaelf-coding/FastACME-Collector

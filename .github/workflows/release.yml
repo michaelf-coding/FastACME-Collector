@@ -74,7 +74,6 @@ jobs:
           else
             test -s "$dir/FastACME.Collector.exe"
             test -s "$dir/FastACME.Collector.Tray.exe"
-            (cd "$dir" && zip -qr "../release/$name.zip" .)
           fi
         done
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -82,12 +81,13 @@ jobs:
         name: archives
         path: out/release/
         if-no-files-found: error
-    # The installer packages the same files as the ZIP archive.
+    # The installer and the ZIP archive package the same files.
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: win-x64
+        name: win-x64-unsigned
         path: out/win-x64/
         if-no-files-found: error
+        retention-days: 5
 
   debian:
     name: Test the Debian package
@@ -105,9 +105,102 @@ jobs:
     - name: Install, upgrade, remove and purge
       run: sudo packaging/debian/test.sh out/release/*.deb
 
-  installer:
-    name: Build and test the Windows installer
+  # Signs the Windows programs and the installer when the "signing" environment has a signing account.
+  # The .NET build and the installation tests run in other jobs, so that they cannot request a signature.
+  windows:
+    name: Build the Windows installer
     needs: build
+    runs-on: windows-latest
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SIGN: ${{ vars.SIGNING_ACCOUNT != '' }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.ref }}
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: win-x64-unsigned
+        path: out/win-x64
+    - name: Sign in to Azure
+      if: env.SIGN == 'true'
+      uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+      with:
+        client-id: ${{ vars.AZURE_CLIENT_ID }}
+        tenant-id: ${{ vars.AZURE_TENANT_ID }}
+        subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    - name: Collect the programs
+      if: env.SIGN == 'true'
+      shell: pwsh
+      run: packaging/windows/signing.ps1 -Step Prepare -Path 'out/win-x64/FastACME.Collector*.exe', 'out/win-x64/FastACME.Collector*.dll'
+    - name: Sign the programs
+      if: env.SIGN == 'true'
+      uses: ./.github/actions/sign
+      with:
+        endpoint: ${{ vars.SIGNING_ENDPOINT }}
+        account: ${{ vars.SIGNING_ACCOUNT }}
+        profile: ${{ vars.SIGNING_PROFILE }}
+    - name: Verify the programs and create the uninstaller
+      if: env.SIGN == 'true'
+      shell: pwsh
+      run: |
+        packaging/windows/signing.ps1 -Step Complete
+        packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer -UninstallerDir out/uninstaller -UninstallerOnly
+        packaging/windows/signing.ps1 -Step Prepare -Path 'out/uninstaller/*.e32'
+    - name: Sign the uninstaller
+      if: env.SIGN == 'true'
+      uses: ./.github/actions/sign
+      with:
+        endpoint: ${{ vars.SIGNING_ENDPOINT }}
+        account: ${{ vars.SIGNING_ACCOUNT }}
+        profile: ${{ vars.SIGNING_PROFILE }}
+    - name: Verify the uninstaller
+      if: env.SIGN == 'true'
+      shell: pwsh
+      run: packaging/windows/signing.ps1 -Step Complete
+    - name: Build the installer
+      shell: pwsh
+      run: |
+        $options = @{}
+        if ($env:SIGN -eq 'true') { $options.UninstallerDir = 'out/uninstaller' }
+        packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer -TestWizard @options
+    - name: Collect the installer
+      if: env.SIGN == 'true'
+      shell: pwsh
+      run: packaging/windows/signing.ps1 -Step Prepare -Path 'out/installer/*-setup.exe'
+    - name: Sign the installer
+      if: env.SIGN == 'true'
+      uses: ./.github/actions/sign
+      with:
+        endpoint: ${{ vars.SIGNING_ENDPOINT }}
+        account: ${{ vars.SIGNING_ACCOUNT }}
+        profile: ${{ vars.SIGNING_PROFILE }}
+    - name: Verify the installer
+      if: env.SIGN == 'true'
+      shell: pwsh
+      run: packaging/windows/signing.ps1 -Step Complete
+    - name: Report unsigned files
+      if: env.SIGN != 'true'
+      shell: bash
+      run: echo "::warning::The signing environment has no signing account. The Windows files are not signed."
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: win-x64
+        path: out/win-x64/
+        if-no-files-found: error
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: installer
+        path: out/installer/*-setup.exe
+        if-no-files-found: error
+
+  installer:
+    name: Test the Windows installer
+    needs: windows
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,19 +209,11 @@ jobs:
         persist-credentials: false
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: win-x64
-        path: out/win-x64
-    - name: Build the installer
-      shell: pwsh
-      run: packaging/windows/build.ps1 -Source out/win-x64 -Version $env:RELEASE_TAG.Substring(1) -Output out/installer -TestWizard
+        name: installer
+        path: out/installer
     - name: Install, upgrade and uninstall
       shell: pwsh
       run: packaging/windows/test.ps1 -Installer (Get-Item out/installer/*-setup.exe).FullName
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: installer
-        path: out/installer/*-setup.exe
-        if-no-files-found: error
 
   package-upgrade:
     needs: [debian, installer]
@@ -150,6 +235,15 @@ jobs:
       with:
         name: installer
         path: out/release
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: win-x64
+        path: out/win-x64
+    - name: Create the Windows archive
+      run: |
+        set -euo pipefail
+        test -s out/win-x64/FastACME.Collector.exe
+        cd out/win-x64 && zip -qr "../release/FastACME-Collector.$RELEASE_TAG.win-x64.zip" .
     - name: Write checksums
       working-directory: out/release
       run: |
