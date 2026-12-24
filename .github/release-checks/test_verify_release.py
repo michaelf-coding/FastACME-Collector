@@ -1,8 +1,10 @@
-"""A tagged checkout, a matching workflow ref and a supported stable train are required."""
+"""A tagged checkout, a matching workflow ref, a supported stable train and package lock files are required."""
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
-from verify_release import verify
+from verify_release import verify, verify_locks
 
 
 class ReleaseTests(unittest.TestCase):
@@ -37,3 +39,23 @@ class ReleaseTests(unittest.TestCase):
                       if all(n.isdecimal() for n in notes.stem.split(".")))
         tag = "v" + ".".join(map(str, version))
         verify(tag, "refs/tags/" + tag, policy)
+
+    def test_every_project_has_a_lock_file(self):
+        verify_locks(Path(__file__).resolve().parents[2])
+
+    def test_missing_and_incomplete_lock_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(ValueError, "No projects"):
+                verify_locks(root)
+            project = root / "src" / "Example"
+            project.mkdir(parents=True)
+            (project / "Example.csproj").touch()
+            with self.assertRaisesRegex(ValueError, "is missing"):
+                verify_locks(root)
+            lock = project / "packages.lock.json"
+            lock.write_text(json.dumps({"dependencies": {"net10.0": {}, "net10.0/linux-x64": {}}}))
+            with self.assertRaisesRegex(ValueError, "win-x64"):
+                verify_locks(root)
+            lock.write_text(json.dumps({"dependencies": {"net10.0/linux-x64": {}, "net10.0/win-x64": {}}}))
+            verify_locks(root)

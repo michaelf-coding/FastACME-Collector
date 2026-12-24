@@ -510,7 +510,7 @@ internal static class SignInTests
             site.Lines("auth: success client=127.0.0.1 method=passkey user=collector").Length == 1, "passkey is a complete sign-in");
         await visitor.Submit("/hosts", "/logout");
 
-        // Refused answers. Each one runs from another address, so that no pause hides the reason.
+        // Refused answers. Time passes between them, so that no pause hides the reason.
         int attempt = 0;
         async Task Refused(string name, Action<SoftwarePasskey> change, Action<byte[]>? damage = null)
         {
@@ -521,6 +521,7 @@ internal static class SignInTests
             Check(answer.Status == HttpStatusCode.Forbidden && answer.Body.Contains("The passkey was not accepted.") &&
                 (await client.Get("/")).Location == "/login", "passkey refused: " + name);
             (laptop.Origin, laptop.Domain, laptop.Counter, laptop.Verified, laptop.CrossOrigin, laptop.UserHandle) = (saved, domain, counter, true, false, null);
+            site.Clock.UtcNow += TimeSpan.FromMinutes(3);
             ++attempt;
         }
         laptop.Counter = 6;
@@ -552,6 +553,11 @@ internal static class SignInTests
         (laptop.Counter, answerOnce) = (7, laptop.Get(options));
         site.Clock.UtcNow += TimeSpan.FromMinutes(6);
         Check((await Send(visitor, sealedState)).Status == HttpStatusCode.BadRequest, "expired challenge");
+        (options, sealedState, _) = await Ask(visitor, "/login", "/login/passkey");
+        answerOnce = "{}";
+        Check((await Send(visitor, sealedState)).Status == HttpStatusCode.Forbidden, "refused answer");
+        answerOnce = laptop.Get(options);
+        Check((await Send(visitor, sealedState)).Status == HttpStatusCode.BadRequest, "challenge after a refused answer");
 
         // An unknown passkey is reported to the browser, which can stop offering it.
         using var unknown = new SoftwarePasskey(origin) { UserHandle = "AAAA" };
@@ -561,33 +567,53 @@ internal static class SignInTests
 
         // Malformed answers are refused without an error page.
         var random = new Random(1);
-        (options, sealedState, _) = await Ask(visitor, "/login", "/login/passkey");
-        string valid = laptop.Get(options);
-        string token = await visitor.Token("/login");
-        foreach (string credential in new[] { "", "null", "[]", "{}", "{\"id\":5}", "{\"id\":\"AA\",\"rawId\":\"AA\",\"type\":\"public-key\",\"response\":{}}", new string('[', 5000) }
-            .Concat(Enumerable.Range(0, 150).Select(_ =>
-            {
-                char[] text = valid.ToCharArray();
-                for (int i = random.Next(1, 4); i > 0; --i)
-                    text[random.Next(text.Length)] = (char)random.Next(' ', 127);
-                return new string(text);
-            })))
+        string[] malformed = ["", "null", "[]", "{}", "{\"id\":5}", "{\"id\":\"AA\",\"rawId\":\"AA\",\"type\":\"public-key\",\"response\":{}}", new string('[', 5000)];
+        for (int n = 0; n < malformed.Length + 150; ++n)
         {
+            site.Clock.UtcNow += TimeSpan.FromMinutes(3);
+            (options, sealedState, _) = await Ask(visitor, "/login", "/login/passkey");
+            string valid = laptop.Get(options);
+            char[] text = valid.ToCharArray();
+            for (int i = random.Next(1, 4); i > 0; --i)
+                text[random.Next(text.Length)] = (char)random.Next(' ', 127);
+            string credential = n < malformed.Length ? malformed[n] : new string(text);
             if (credential == valid)
                 continue;
-            var answer = await visitor.Post("/login/passkey", new() { ["csrf"] = token, ["credential"] = credential, ["state"] = sealedState });
+            var answer = await visitor.Submit("/login", "/login/passkey", ("credential", credential), ("state", sealedState));
             // A change of an unused member leaves the answer valid.
             if (answer.Status == HttpStatusCode.SeeOther)
             {
                 await visitor.Submit("/hosts", "/logout");
-                (options, sealedState, _) = await Ask(visitor, "/login", "/login/passkey");
                 ++laptop.Counter;
-                (valid, token) = (laptop.Get(options), await visitor.Token("/login"));
                 continue;
             }
             if (answer.Status != HttpStatusCode.Forbidden)
                 Check(false, $"malformed passkey answer gave {answer.Status}: {credential[..Math.Min(200, credential.Length)]}");
         }
+
+        // Refused passkeys pause sign-in with a passkey from the address. Wrong passwords do not.
+        site.Clock.UtcNow += TimeSpan.FromHours(2);
+        for (int i = 0; i < 5; ++i)
+            Check((await visitor.SignIn("collector", "wrong")).Status == HttpStatusCode.Forbidden, "wrong password");
+        Check((await visitor.SignIn("collector", DashboardBrowser.Password)).Status == HttpStatusCode.TooManyRequests, "passwords paused");
+        ++laptop.Counter;
+        Check((await SignIn(visitor, laptop)).Location == "/hosts", "passkey during a pause for passwords");
+        await visitor.Submit("/hosts", "/logout");
+        site.Clock.UtcNow += TimeSpan.FromHours(2);
+        ++laptop.Counter;
+        (options, sealedState, _) = await Ask(visitor, "/login", "/login/passkey");
+        answerOnce = laptop.Get(options);
+        for (int i = 0; i < 5; ++i)
+            refused = await SignIn(visitor, unknown);
+        Check(refused.Status == HttpStatusCode.Forbidden && refused.Body.Contains("Too many attempts. Try again in 60 seconds."), "fifth refused passkey");
+        int lines = site.Lines("reason=passkey").Length;
+        Check((await Send(visitor, sealedState)).Status == HttpStatusCode.TooManyRequests && site.Lines("reason=passkey").Length == lines &&
+            (await visitor.Get("/")).Location == "/login", "passkeys paused");
+        var asked = await visitor.Submit("/login", "/login/passkey/options");
+        Check(asked.Status == HttpStatusCode.TooManyRequests && asked.Body.Contains("Too many attempts. Try again in 60 seconds."), "passkey options paused");
+        site.Clock.UtcNow += TimeSpan.FromMinutes(1);
+        Check((await Send(visitor, sealedState)).Location == "/", "passkey after the pause");
+        await visitor.Submit("/hosts", "/logout");
 
         // With a passkey the second step offers it after the password. At another address it does not work.
         using (var elsewhere = site.Browser("other.example.net"))

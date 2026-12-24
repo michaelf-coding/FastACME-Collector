@@ -109,7 +109,7 @@ Queuing a renewal or an update from the dashboard needs the encrypted management
 
 ### Linux service
 
-The systemd unit from the archive and the [Debian package](deployment.md#debian-package) hides the `management` folder from the service. With the unit unchanged, the dashboard offers every action except renewals and updates, and Settings reports the management key as not available. To allow them, clear the hidden path with a drop-in:
+The systemd unit from the archive and the [Debian package](deployment.md#debian-package) hides the `management` folder from the service. With the unit unchanged, the dashboard offers every action except renewals and updates, and Settings reports the management key as not available. To allow them, make the folder readable with a drop-in. The first line clears the list of hidden paths and the second keeps the folder read-only:
 
 ```sh
 sudo systemctl edit fastacme-collector.service
@@ -118,6 +118,7 @@ sudo systemctl edit fastacme-collector.service
 ```ini
 [Service]
 InaccessiblePaths=
+ReadOnlyPaths=-/var/lib/fastacme-collector/management
 ```
 
 ```sh
@@ -143,7 +144,9 @@ icacls "C:\ProgramData\FastACME-Collector\management" /grant "NT SERVICE\FastACM
 
 ### After the change
 
-At startup the log states that dashboard actions are on and whether the process can read the key. The key file stays encrypted with the passphrase. Keep the folder hidden if you prefer to sign on the command line only.
+At startup the log states that dashboard actions are on and whether the process can read the key. The key file stays encrypted with the passphrase.
+
+With this access, the process that serves the dashboard also reads the key file and receives the passphrase. To keep both away from it, leave the folder hidden and sign on the command line or [on a separate machine](management.md#sign-commands-on-another-machine).
 
 If you [sign on a separate machine](management.md#sign-commands-on-another-machine), the private key is not on the collector and the dashboard cannot queue renewals or updates.
 

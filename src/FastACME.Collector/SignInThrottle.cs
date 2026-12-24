@@ -10,6 +10,8 @@ internal sealed class SignInThrottle(TimeProvider time)
     private readonly FailureCounter addresses = new(time, 5, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(15));
     private readonly FailureCounter passwords = new(time, 10, TimeSpan.FromHours(1), TimeSpan.FromMinutes(15), TimeSpan.FromHours(1));
     private readonly FailureCounter codes = new(time, 10, TimeSpan.FromHours(1), TimeSpan.FromMinutes(15), TimeSpan.FromHours(1));
+    // Counted apart from the address, so that a passkey still signs in while passwords from there are paused.
+    private readonly FailureCounter passkeys = new(time, 5, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(15));
 
     // The remaining pause before the next password from this address or for this username, or null.
     public TimeSpan? PasswordPause(string client, string name) => Longer(addresses.Pause(Network(client)), passwords.Pause(name));
@@ -17,7 +19,8 @@ internal sealed class SignInThrottle(TimeProvider time)
     // The remaining pause before the next second-step code for this account, or null.
     public TimeSpan? CodePause(string client, string account) => Longer(addresses.Pause(Network(client)), codes.Pause(account));
 
-    public TimeSpan? AddressPause(string client) => addresses.Pause(Network(client));
+    // The remaining pause before the next passkey from this address, or null.
+    public TimeSpan? PasskeyPause(string client) => passkeys.Pause(Network(client));
 
     public void PasswordFailed(string client, string name)
     {
@@ -31,7 +34,11 @@ internal sealed class SignInThrottle(TimeProvider time)
         codes.Failed(account);
     }
 
-    public void PasskeyFailed(string client) => addresses.Failed(Network(client));
+    public void PasskeyFailed(string client)
+    {
+        addresses.Failed(Network(client));
+        passkeys.Failed(Network(client));
+    }
 
     // A complete sign-in clears the counters of the account. The address keeps its count, so one valid
     // account does not help to guess another.

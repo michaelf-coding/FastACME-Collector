@@ -28,11 +28,13 @@ internal static partial class DashboardPages
         $"<meta http-equiv=\"refresh\" content=\"0;url={E(location)}\">").Append("<main class=box><p><a href=\"")
         .Append(E(location)).Append("\">Continue to the dashboard</a></p></main></body></html>").ToString();
 
+    public static string Paused(TimeSpan pause) => "Too many attempts. Try again in " + (pause.TotalSeconds > 90
+        ? Count((int)Math.Ceiling(pause.TotalMinutes), "minute") : Count((int)Math.Ceiling(pause.TotalSeconds), "second")) + ".";
+
     private static StringBuilder AppendError(StringBuilder html, string? error, TimeSpan? pause = null)
     {
         if (pause is { } wait)
-            error = "Too many attempts. Try again in " + (wait.TotalSeconds > 90
-                ? Count((int)Math.Ceiling(wait.TotalMinutes), "minute") : Count((int)Math.Ceiling(wait.TotalSeconds), "second")) + ".";
+            error = Paused(wait);
         return error == null ? html : html.Append("<p class=\"warn red\" role=alert id=error>").Append(E(error)).Append("</p>");
     }
 

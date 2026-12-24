@@ -133,8 +133,9 @@ The answer to a failed sign-in does not show whether the username exists. The co
 | Client address (IPv6: `/64` network) | 5 failures in 10 minutes | 1 minute, doubling up to 15 minutes |
 | Username, for passwords | 10 failures in an hour | 15 minutes, doubling up to 1 hour |
 | Username, for codes | 10 failures in an hour | 15 minutes, doubling up to 1 hour |
+| Client address (IPv6: `/64` network), for passkeys | 5 refused passkeys in 10 minutes | 1 minute, doubling up to 15 minutes |
 
-A pause does not affect people who are already signed in, and a passkey still signs in during a pause. Five wrong codes in a row also end the sign-in that they belong to.
+A pause does not affect people who are already signed in. A passkey still signs in during a pause for passwords or codes, because only refused passkeys pause sign-in with a passkey. Five wrong codes in a row also end the sign-in that they belong to.
 
 ### fail2ban
 

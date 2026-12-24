@@ -425,6 +425,8 @@ internal static class DashboardAlertTests
         Check(mail.Sent.Count == 0, "earlier account activity is not mailed");
         store.Accounts.Note("dana", "sign-in", "10.8.0.20", null, "a passkey");
         store.Accounts.Note("dana", "recovery-created", "10.8.0.20", "Firefox on Linux");
+        for (int i = 0; i < 25; ++i)
+            store.Accounts.Note("dana", "sign-in", "10.8.0.20", null, "a passkey");
         await Tick();
         Check(mail.Sent is [("dana@example.net", _, _)] && mail.Sent[0].Message.Subject!.EndsWith("Recovery codes created", StringComparison.Ordinal) &&
             mail.Sent[0].Message.TextBody!.Contains("UTC, 10.8.0.20, Firefox on Linux") &&
