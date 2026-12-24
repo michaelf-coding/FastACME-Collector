@@ -201,6 +201,11 @@ static async Task CheckStorage(DirectoryInfo data)
           ordered[rowTwo..rowThree].Contains("class=\"expiry soon\"") &&
           ordered[rowThree..].Contains("class=\"expiry valid\""), "inclusive calendar month in leap year");
 
+    // A known lifetime limits the warning to its last quarter.
+    foreach (var (days, tone) in new[] { (12, "valid"), (11, "soon") })
+        Check(Dashboard.Render([Site("short.example", cutoff.AddDays(days)) with { Lifetime = TimeSpan.FromDays(45) }], cutoff)
+            .Contains($"class=\"expiry {tone}\""), $"45-day certificate with {days} days left is {tone}");
+
     // Labels, offsets and row order.
     var labelled = store.IssueKey("Edge \u05D0 proxy").Split('.')[2];
     Reject(() => store.IssueKey(new string('x', 65)), "label length");

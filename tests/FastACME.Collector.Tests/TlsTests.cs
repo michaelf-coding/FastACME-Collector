@@ -245,9 +245,13 @@ internal static class TlsTests
             Check(current.Thumbprint == Print(active) && current.ExpiresAt == active.NotAfter.ToUniversalTime(),
                 $"idle monitor reads the new fingerprint and {days}-day expiry without connections");
             (events, state) = AlertMonitor.Evaluate(state, [], clock.Now, TimeSpan.FromDays(1), [], current);
-            Check(state.CollectorCertificate == current.Thumbprint &&
-                events.Any(e => e.Type == "collector-certificate") == (days == 6),
-                $"idle collector alert follows the {days}-day certificate");
+            Check(state.CollectorCertificate == current.Thumbprint && events.Count == 0,
+                $"no idle collector alert for a new {days}-day certificate");
+            clock.Now = clock.Now.AddDays(5);
+            current = FastACME.Collector.Program.CertificateSnapshot(source);
+            (events, state) = AlertMonitor.Evaluate(state, [], clock.Now, TimeSpan.FromDays(1), [], current);
+            Check(events.Any(e => e.Type == "collector-certificate") == (days == 6),
+                $"idle collector alert follows the lifetime of the {days}-day certificate");
             previous = current;
         }
     }
@@ -460,7 +464,7 @@ internal static class TlsTests
             "imported leaf and intermediates served without restart");
 
         // Encrypted key, root included, and a warning for a certificate without localhost.
-        using (var remoteOnly = Leaf(leafKey, hosts: ["collector.example"], to: 20))
+        using (var remoteOnly = Leaf(leafKey, hosts: ["collector.example"], from: -70, to: 20))
         {
             status = store.ImportCertificate(Pem(remoteOnly, second, first, root), encrypted, null, () => "key passphrase", false);
             Check(status.Contains(Print(remoteOnly)) && status.Contains("expires within 30 days") &&
@@ -468,6 +472,15 @@ internal static class TlsTests
             await Task.Delay(1100);
             using var client = Client(app);
             Check((await client.GetStringAsync("/")).Contains("TLS certificate expires on"), "dashboard expiry notice");
+        }
+
+        // A short-lived certificate is not reported as expiring from the day it was issued.
+        using (var brief = Leaf(leafKey, to: 6))
+        {
+            Check(!Import(Pem(brief, second, first), leafKey).Contains("Warning"), "no warning for a new short-lived certificate");
+            await Task.Delay(1100);
+            using var client = Client(app);
+            Check(!(await client.GetStringAsync("/")).Contains("TLS certificate expires on"), "no notice for a new short-lived certificate");
         }
 
         // RSA leaf, staged and then activated.
@@ -501,6 +514,54 @@ internal static class TlsTests
             Reject(() => store.ImportCertificate(null, null, new X509Certificate2Collection { leaf, second }.Export(X509ContentType.Pfx)!,
                 null, false), "PFX without a private key");
             Reject(() => store.ImportCertificate(null, null, [1, 2, 3], null, false), "unreadable PFX");
+        }
+
+        // The chain may end in a cross-signed root.
+        string crossName = $"CN=Cross-signed root {run}";
+        string olderName = $"CN=Older root {run}";
+        using (var crossKey = ECDsa.Create(ECCurve.NamedCurves.nistP384))
+        using (var cross = Issue(crossName, crossKey, olderName, rootKey, now, authority: true))
+        using (var self = Issue(crossName, crossKey, crossName, crossKey, now, authority: true))
+        using (var older = Issue(olderName, rootKey, olderName, rootKey, now, authority: true))
+        using (var crossLeaf = Issue("CN=collector.example", leafKey, crossName, crossKey, now, false, names))
+        using (var withKey = crossLeaf.CopyWithPrivateKey(leafKey))
+        {
+            foreach (var issuers in new[] { new[] { cross }, [cross, older], [self] })
+                Check(Import(Pem([crossLeaf, .. issuers]), leafKey).Contains(Print(crossLeaf)),
+                    $"chain that ends in {issuers[^1].Subject}, issued by {issuers[^1].Issuer}");
+            store.ImportCertificate(null, null,
+                new X509Certificate2Collection { older, cross, withKey }.Export(X509ContentType.Pfx)!, null, false);
+            Check(store.CertificateChainPem().ReplaceLineEndings("\n").TrimEnd() == Pem(crossLeaf, cross, older).TrimEnd(),
+                "PFX import sorts a cross-signed root");
+            Reject(() => store.ImportCertificate(Pem(crossLeaf, self, cross), leafKey.ExportPkcs8PrivateKeyPem(), null, null, false),
+                "certificate after a self-signed root");
+        }
+
+        // Issuers that sign with RSA, with either padding.
+        foreach (var padding in new[] { RSASignaturePadding.Pkcs1, RSASignaturePadding.Pss })
+        {
+            using var rsaKey = RSA.Create(2048);
+            var authority = new CertificateRequest($"CN=RSA issuer {run}", rsaKey, HashAlgorithmName.SHA256, padding);
+            authority.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            using var rsaIssuer = authority.CreateSelfSigned(now.AddDays(-1), now.AddDays(365));
+            using var ordinary = Leaf(leafKey);
+            var issued = new CertificateRequest("CN=collector.example", leafKey, HashAlgorithmName.SHA384);
+            issued.CertificateExtensions.Add(ordinary.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single());
+            using var rsaIssued = issued.Create(rsaIssuer.SubjectName, X509SignatureGenerator.CreateForRSA(rsaKey, padding),
+                now.AddDays(-1), now.AddDays(90), RandomNumberGenerator.GetBytes(12));
+            Check(Import(Pem(rsaIssued, rsaIssuer), leafKey).Contains(Print(rsaIssued)), $"RSA issuer with {padding.Mode} padding");
+        }
+
+        // Constraints of an issuer still apply, also when the platform knows a valid certificate for the same issuer.
+        using (var noAuthority = Issue(secondName, secondKey, firstName, firstKey, now, authority: false, names))
+        using (var noSigning = Issue(secondName, secondKey, firstName, firstKey, now, true, signing: X509KeyUsageFlags.CrlSign))
+        using (var shortPath = Issue(firstName, firstKey, rootName, rootKey, now, true, path: 0))
+        using (var longPath = Issue(firstName, firstKey, rootName, rootKey, now, true, path: 1))
+        {
+            Reject(() => Import(Pem(leaf, noAuthority, first), leafKey), "issuer that is not a CA");
+            Reject(() => Import(Pem(leaf, noSigning, first), leafKey), "issuer that may not sign certificates");
+            Reject(() => Import(Pem(leaf, second, shortPath), leafKey), "issuer with an exceeded path length");
+            Check(Import(Pem(leaf, second, longPath), leafKey).Contains(Print(leaf)), "issuer with a sufficient path length");
         }
 
         // Signing request: the key is created in the state directory and never leaves it.
@@ -560,13 +621,22 @@ internal static class TlsTests
 
     private static async Task Cli(string directory)
     {
-        async Task<(int Code, string Output, string Error)> Execute(string? input, params string[] args)
+        Task<(int Code, string Output, string Error)> Execute(string? input, params string[] args) =>
+            ExecuteWith(null, input, args);
+
+        // roots replaces the system trust store of the child process on Linux.
+        async Task<(int Code, string Output, string Error)> ExecuteWith(string? roots, string? input, params string[] args)
         {
             var info = new ProcessStartInfo("dotnet")
             {
                 CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 RedirectStandardInput = true, UseShellExecute = false
             };
+            if (roots != null)
+            {
+                info.Environment["SSL_CERT_FILE"] = roots;
+                info.Environment["SSL_CERT_DIR"] = Path.GetDirectoryName(roots);
+            }
             Test.Collector(info);
             foreach (var arg in args) info.ArgumentList.Add(arg);
             info.ArgumentList.Add("--data");
@@ -656,6 +726,25 @@ internal static class TlsTests
         result = await Execute("pfx password", "import-cert", "--pfx", pfx);
         Check(result.Code == 0 && result.Output.Contains(Print(pfxLeaf)), "CLI PFX import");
 
+        // The host trusts the self-signed root that the file contains as a cross-signed certificate.
+        if (OperatingSystem.IsLinux())
+        {
+            using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            string rootName = $"CN=Test root {Guid.NewGuid():N}";
+            using var trusted = Issue(rootName, rootKey, rootName, rootKey, now, authority: true);
+            using var cross = Issue(rootName, rootKey, issuerName, issuerKey, now, authority: true);
+            using var crossLeaf = Issue("CN=collector.example", leafKey, rootName, rootKey, now, false, names);
+            string roots = Path.Combine(Directory.CreateDirectory(Path.Combine(files, "roots")).FullName, "roots.pem");
+            File.WriteAllText(roots, trusted.ExportCertificatePem() + "\n");
+            File.WriteAllText(chain, crossLeaf.ExportCertificatePem() + "\n" + cross.ExportCertificatePem() + "\n");
+            result = await ExecuteWith(roots, leafKey.ExportPkcs8PrivateKeyPem(), "import-cert", "--cert", chain, "--key", "-", "--stage");
+            Check(result.Code == 0 && result.Output.Contains("Staged certificate SHA256: " + Print(crossLeaf)),
+                "CLI import of a chain that ends in a cross-signed root");
+            result = await ExecuteWith(roots, null, "renew-cert", "--activate");
+            Check(result.Code == 0 && result.Output.Contains(Print(crossLeaf)), "CLI activation with a cross-signed root");
+            Check((await Execute("pfx password", "import-cert", "--pfx", pfx)).Code == 0, "CLI PFX import after a cross-signed root");
+        }
+
         if (OperatingSystem.IsWindows())
         {
             var store = new CollectorStore(directory);
@@ -690,15 +779,15 @@ internal static class TlsTests
     // Certificate signed by the given issuer key. Validity is in days relative to now.
     private static X509Certificate2 Issue(string subject, AsymmetricAlgorithm key, string issuer, ECDsa issuerKey,
         DateTimeOffset now, bool authority, string[]? names = null, int from = -1, int to = 365,
-        string? usage = ServerUsage, HashAlgorithmName? hash = null)
+        string? usage = ServerUsage, HashAlgorithmName? hash = null, int? path = null,
+        X509KeyUsageFlags signing = X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign)
     {
         var request = key is RSA rsa
             ? new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
             : new CertificateRequest(subject, (ECDsa)key, HashAlgorithmName.SHA256);
-        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(authority, false, 0, true));
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(authority, path.HasValue, path ?? 0, true));
         if (authority)
-            request.CertificateExtensions.Add(new X509KeyUsageExtension(
-                X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            request.CertificateExtensions.Add(new X509KeyUsageExtension(signing, true));
         else if (usage != null)
             request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new(usage) }, false));
         if (names is { Length: > 0 })

@@ -231,7 +231,7 @@ internal static partial class DashboardPages
             {
                 html.Append("<tr><th scope=row><bdi>").Append(E(entry.Row.Website))
                     .Append("</bdi></th><td data-label=\"SSL cert expiry\">");
-                Dashboard.AppendExpiry(html, entry.Row.ExpiresAt, view.Now)
+                Dashboard.AppendExpiry(html, entry.Row, view.Now)
                     .Append("</td><td data-label=\"Challenge type\"><code>").Append(E(entry.Row.ChallengeType))
                     .Append("</code></td><td data-label=\"Renewal ID\">")
                     .Append(entry.RenewalId == null ? "–" : $"<code>{E(entry.RenewalId)}</code>")
