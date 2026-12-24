@@ -194,12 +194,10 @@ internal static class SignInTests
         Check((await NewPassword(DashboardBrowser.Password)).Location == "/setup/second-step" && before != null &&
             admin.Cookie("__Host-collector-session") is { } after && after != before, "new password renews the session cookie");
         Check(!accounts.IsSetupPassword(accounts.Find("collector")!, site.Setup), "setup password works once");
-        using (var other = site.Browser())
-        {
-            Check((await other.SignIn("collector", site.Setup)).Status == HttpStatusCode.Forbidden &&
-                (await other.SignIn("collector", DashboardBrowser.Password)).Location == "/setup" &&
-                (await other.Get("/setup")).Location == "/setup/second-step", "interrupted setup continues with the second step");
-        }
+        using var parallel = site.Browser();
+        Check((await parallel.SignIn("collector", site.Setup)).Status == HttpStatusCode.Forbidden &&
+            (await parallel.SignIn("collector", DashboardBrowser.Password)).Location == "/setup" &&
+            (await parallel.Get("/setup")).Location == "/setup/second-step", "interrupted setup continues with the second step");
         page = await admin.Get("/setup/second-step");
         Check(page.Body.Contains("/setup/app") && !page.Body.Contains("data-passkey=create") && page.Body.Contains("127.0.0.1"), "no passkeys at an IP address");
         Check((await admin.Post("/setup/passkey/options", new() { ["csrf"] = await admin.Token("/setup/app") })).Status == HttpStatusCode.BadRequest &&
@@ -213,6 +211,8 @@ internal static class SignInTests
         Check((await admin.Submit("/setup/app", "/setup/app", ("code", Code(5)))).Status == HttpStatusCode.BadRequest &&
             !accounts.Find("collector")!.HasSecondStep, "wrong first code");
         Check((await admin.Submit("/setup/app", "/setup/app", ("code", Code()))).Location == "/setup/recovery", "authenticator app turned on");
+        Check((await parallel.Get("/setup/recovery")).Location == "/login?next=%2Fsetup%2Frecovery" && (await parallel.Get("/")).Location == "/login" &&
+            (await admin.Get("/")).Location == "/setup/recovery", "the first authenticator app ends the other sessions");
         page = await admin.Get("/setup/recovery");
         string[] codes = DashboardBrowser.RecoveryCodes(page.Body);
         var file = await admin.Get("/setup/recovery-codes.txt");
@@ -481,9 +481,14 @@ internal static class SignInTests
         string stale = laptop.Create(creation);
         Check((await browser.Submit("/setup/second-step", "/setup/passkey", ("credential", stale), ("state", "session"))).Status == HttpStatusCode.BadRequest,
             "registration for an earlier challenge");
+        using var parallel = site.Browser(host);
+        Check((await parallel.SignIn("collector", DashboardBrowser.Password)).Location == "/setup" &&
+            (await parallel.Get("/setup")).Location == "/setup/second-step", "second browser in the setup");
         Check((await Create(browser, "/setup/second-step", "/setup/passkey", laptop)).Location == "/setup/recovery" &&
             site.Accounts.Find("collector")!.Passkeys.Single() is { Name: "Laptop", Synced: true, BackedUp: true } stored && stored.Key == laptop.Key,
             "passkey registered");
+        Check((await parallel.Get("/")).Location == "/login" && (await browser.Get("/")).Location == "/setup/recovery",
+            "the first passkey ends the other sessions");
         string[] codes = DashboardBrowser.RecoveryCodes((await browser.Get("/setup/recovery")).Body);
         await browser.Submit("/setup/recovery", "/setup/recovery", ("saved", "yes"));
 
@@ -614,11 +619,12 @@ internal static class SignInTests
         using var phone = new SoftwarePasskey(origin);
         var (more, _, _) = await Ask(visitor, "/settings/profile/passkey", "/settings/profile/passkey");
         Check(more.GetProperty("excludeCredentials").EnumerateArray().Single().GetProperty("id").GetString() == laptop.Key, "known passkeys are excluded");
+        string epoch = site.Accounts.Find("collector")!.Epoch;
         Check((await Create(visitor, "/settings/profile/passkey", "/settings/profile/passkey", phone)).Location == "/settings/profile?done=passkey" &&
             (await visitor.Submit("/settings/profile", "/settings/profile/passkey/rename", ("id", phone.Key), ("name", "Phone <1>"))).Location ==
                 "/settings/profile?done=passkey-renamed" && (await visitor.Get("/settings/profile")).Body.Contains("Phone &lt;1&gt;"), "second passkey added and renamed");
         Check((await Create(visitor, "/settings/profile/passkey", "/settings/profile/passkey", phone)).Status == HttpStatusCode.BadRequest &&
-            site.Accounts.Find("collector")!.Passkeys.Length == 2, "passkey registered twice");
+            site.Accounts.Find("collector")! is { Passkeys.Length: 2 } both && both.Epoch == epoch, "passkey registered once, and other sessions stay");
         Check((await visitor.Submit("/settings/profile", "/settings/profile/passkey/remove", ("id", laptop.Key))).Location == "/settings/profile?done=passkey-removed" &&
             site.Accounts.Find("collector")!.Passkeys.Single().Key == phone.Key, "passkey removed");
         using (var client = site.Browser(host))

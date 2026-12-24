@@ -76,6 +76,8 @@ internal static class Program
                                                    Windows: let the installed service and administrators
                                                    use the data directory. With --management on, the service
                                                    can also use the management key for dashboard actions.
+                                                   Exits with code 4 and changes nothing if other accounts
+                                                   can change the folder of the installed program.
         {{Alerts.AlertCommand.Usage}}
           --version
 
@@ -313,6 +315,11 @@ internal static class Program
                 case "service-access":
                     if (!OperatingSystem.IsWindows())
                         throw new CollectorException("The service-access command requires Windows.");
+                    if (PackageInstallation.Current is { } installation && ProgramFolder.Problem(installation) is { } problem)
+                    {
+                        Console.Error.WriteLine(problem);
+                        return ProgramFolder.ExitCode;
+                    }
                     bool? management = options.Management == null ? null : options.Management == "on";
                     store.GrantServiceAccess(management);
                     // A file that the upgrade moves keeps the access inherited from its previous
