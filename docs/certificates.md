@@ -46,7 +46,7 @@ A local reverse proxy makes remote users appear local. Use password mode behind 
 
 After a renewal the fingerprint changes. Confirm the new SHA-256 fingerprint from `status` in each browser, and give API readers the new output of `server-cert`.
 
-`status` shows the fingerprint, expiry date, names and issuer. During the last 30 days of validity the dashboard shows a notice, and `serve` and `api` write a daily warning to standard error. Scheduled warnings and email alerts check for certificate changes even when no clients connect.
+`status` shows the fingerprint, expiry date, names and issuer. During the last 30 days of validity, or the last quarter of the lifetime if that is less, the dashboard shows a notice, and `serve` and `api` write a daily warning to standard error. Scheduled warnings and email alerts check for certificate changes even when no clients connect.
 
 ## Staged replacement
 
@@ -98,7 +98,7 @@ The collector validates a certificate before it replaces the active one. On any 
 - The file holds at most seven intermediates. Each certificate is the verified issuer of the one before it, and all are currently valid. A PKCS#12 file may hold them in any order.
 - A TLS handshake on a loopback socket succeeds with the new identity.
 
-The command warns if the certificate expires within 30 days or does not cover `localhost`. Without `localhost`, loopback access reports a name mismatch.
+The command warns if the certificate expires within 30 days, unless more than a quarter of its lifetime is left. It also warns if the certificate does not cover `localhost`. Without `localhost`, loopback access reports a name mismatch.
 
 The collector does not check whether clients trust the issuer. Browsers and API readers must trust the root of the installed chain. `server-cert` prints the leaf and the intermediates.
 

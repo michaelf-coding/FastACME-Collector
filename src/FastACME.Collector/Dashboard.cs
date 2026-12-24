@@ -85,7 +85,7 @@ internal static class Dashboard
         html.Append("<tr><th scope=row><svg class=site aria-hidden=true><use href=#globe /></svg><bdi>")
             .Append(E(row.Website)).Append("</bdi></th>");
         html.Append("<td data-label=\"SSL cert expiry\">");
-        AppendExpiry(html, row.ExpiresAt, now).Append("</td>");
+        AppendExpiry(html, row, now).Append("</td>");
         html.Append("<td data-label=\"Last updated\">");
         AppendAge(html, row.LastUpdated, age, age > staleAfter ? staleAfter : null).Append("</td>");
         html.Append("<td data-label=\"Certificate type\"><bdi>").Append(E(row.CertificateType)).Append("</bdi></td>")
@@ -98,11 +98,11 @@ internal static class Dashboard
     }
 
     // The expiry date with a status color, symbol and text.
-    internal static StringBuilder AppendExpiry(StringBuilder html, DateTimeOffset expiresAt, DateTimeOffset now)
+    internal static StringBuilder AppendExpiry(StringBuilder html, DashboardRow row, DateTimeOffset now)
     {
-        var expiry = expiresAt.ToUniversalTime();
+        var expiry = row.ExpiresAt.ToUniversalTime();
         var (tone, label, symbol) = expiry <= now ? ("expired", "Expired", "cross") :
-            expiry <= now.AddMonths(1) ? ("soon", "Expires within one month", "clock") :
+            (now.AddMonths(1) - now).Within(expiry, now, row.Lifetime) ? ("soon", "Expires soon", "clock") :
             ("valid", "Valid", "check");
         return html.Append("<span class=\"expiry ").Append(tone)
             .Append("\" title=\"").Append(label).Append("\"><svg aria-hidden=true><use href=#")

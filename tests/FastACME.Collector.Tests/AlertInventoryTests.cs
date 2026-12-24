@@ -12,6 +12,7 @@ internal static class AlertInventoryTests
         Formats();
         Upgrade();
         Outcomes();
+        Lifetimes();
         return Task.CompletedTask;
     }
 
@@ -24,6 +25,43 @@ internal static class AlertInventoryTests
         var at = state.Hosts.GetValueOrDefault("host")?.ReceivedAt?.AddMinutes(1) ?? Now;
         return AlertMonitor.Evaluate(state, [new("host", null, true, null, at, rows, commands)],
             at, TimeSpan.FromHours(48), [30, 14, 7]);
+    }
+
+    // A threshold covers at most a quarter of the lifetime, so a certificate that is renewed on schedule
+    // stays quiet. FastACME renews when 30% of the lifetime is left.
+    private static void Lifetimes()
+    {
+        foreach (var (hours, expected) in new[] { (160, 2), (45 * 24, 4), (64 * 24, 5), (90 * 24, 5), (365 * 24, 5) })
+        {
+            var lifetime = TimeSpan.FromHours(hours);
+            var row = new CertificateRow("a.example.org", Now + lifetime, "RSA", "http-01", "r1", null,
+                new(Now, "succeeded", 0));
+            int[] due = [30, 14, 7, 3, 1];
+            List<AlertEvent> At(TimeSpan left, ref MonitorState state, CertificateRow? changed = null)
+            {
+                var at = row.ExpiresAt - left;
+                (var events, state) = AlertMonitor.Evaluate(state, [new("host", null, true, null, at, [changed ?? row], [])],
+                    at, TimeSpan.FromHours(48), due);
+                return events;
+            }
+
+            var state = MonitorState.Empty;
+            Test.Check(At(lifetime, ref state).Count == 0 && At(lifetime * 0.29, ref state).Count == 0,
+                $"no due alert before a scheduled renewal after 70% of {hours} hours");
+            int alerts = 0;
+            for (var left = lifetime * 0.25; left > TimeSpan.Zero; left -= TimeSpan.FromHours(1))
+                alerts += At(left, ref state).Count(e => e.Type == "certificate-due");
+            Test.Check(alerts == expected, $"each distinct threshold of a certificate for {hours} hours is reported once ({alerts})");
+
+            // Without a successful latest renewal the lifetime is unknown.
+            foreach (var last in new[] { null, new LastRenewal(Now, "failed", 1) })
+            {
+                state = MonitorState.Empty;
+                var left = TimeSpan.FromDays(Math.Min(29, lifetime.TotalDays));
+                Test.Check(At(left, ref state, row with { LastRenewal = last }).Any(e => e.Type == "certificate-due"),
+                    $"configured thresholds apply without a known lifetime ({hours} hours, {last?.Status ?? "no result"})");
+            }
+        }
     }
 
     private static MonitorState Restart(MonitorState state) =>

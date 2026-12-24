@@ -238,9 +238,13 @@ internal static class TlsTests
             Check(current.Thumbprint == Print(active) && current.ExpiresAt == active.NotAfter.ToUniversalTime(),
                 $"idle monitor reads the new fingerprint and {days}-day expiry without connections");
             (events, state) = AlertMonitor.Evaluate(state, [], clock.Now, TimeSpan.FromDays(1), [], current);
-            Check(state.CollectorCertificate == current.Thumbprint &&
-                events.Any(e => e.Type == "collector-certificate") == (days == 6),
-                $"idle collector alert follows the {days}-day certificate");
+            Check(state.CollectorCertificate == current.Thumbprint && events.Count == 0,
+                $"no idle collector alert for a new {days}-day certificate");
+            clock.Now = clock.Now.AddDays(5);
+            current = FastACME.Collector.Program.CertificateSnapshot(source);
+            (events, state) = AlertMonitor.Evaluate(state, [], clock.Now, TimeSpan.FromDays(1), [], current);
+            Check(events.Any(e => e.Type == "collector-certificate") == (days == 6),
+                $"idle collector alert follows the lifetime of the {days}-day certificate");
             previous = current;
         }
     }
@@ -453,7 +457,7 @@ internal static class TlsTests
             "imported leaf and intermediates served without restart");
 
         // Encrypted key, root included, and a warning for a certificate without localhost.
-        using (var remoteOnly = Leaf(leafKey, hosts: ["collector.example"], to: 20))
+        using (var remoteOnly = Leaf(leafKey, hosts: ["collector.example"], from: -70, to: 20))
         {
             status = store.ImportCertificate(Pem(remoteOnly, second, first, root), encrypted, null, () => "key passphrase", false);
             Check(status.Contains(Print(remoteOnly)) && status.Contains("expires within 30 days") &&
@@ -461,6 +465,15 @@ internal static class TlsTests
             await Task.Delay(1100);
             using var client = Client(app);
             Check((await client.GetStringAsync("/")).Contains("TLS certificate expires on"), "dashboard expiry notice");
+        }
+
+        // A short-lived certificate is not reported as expiring from the day it was issued.
+        using (var brief = Leaf(leafKey, to: 6))
+        {
+            Check(!Import(Pem(brief, second, first), leafKey).Contains("Warning"), "no warning for a new short-lived certificate");
+            await Task.Delay(1100);
+            using var client = Client(app);
+            Check(!(await client.GetStringAsync("/")).Contains("TLS certificate expires on"), "no notice for a new short-lived certificate");
         }
 
         // RSA leaf, staged and then activated.

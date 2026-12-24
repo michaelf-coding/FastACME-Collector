@@ -9,7 +9,8 @@ using System.Text.Json.Serialization;
 namespace FastACME.Collector;
 
 internal sealed record DashboardRow(string Website, DateTimeOffset ExpiresAt, DateTimeOffset LastUpdated,
-    string CertificateType, string ChallengeType, string FastAcmeVersion, string ClientId, string? ClientLabel = null);
+    string CertificateType, string ChallengeType, string FastAcmeVersion, string ClientId, string? ClientLabel = null,
+    [property: JsonIgnore] TimeSpan? Lifetime = null);
 
 internal sealed record Report(string ClientId, DateTimeOffset ReportedAt, string Nonce,
     string FastAcmeVersion, CertificateRow[] Certificates);
