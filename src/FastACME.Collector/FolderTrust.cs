@@ -21,6 +21,8 @@ internal static class FolderTrust
     // Windows derives the identifier of a service account from the SHA-1 hash of the upper-case service name.
     public const string ServiceAccount = "S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320";
 
+    public const string TrustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
     private const UnixFileMode GroupOrOtherWrite = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
     private static readonly Lazy<uint?> Effective = new(() => Query("/usr/bin/id", "-u"));
 
@@ -88,8 +90,7 @@ internal static class FolderTrust
         return (identity.User is { } user && sid.Equals(user)) ||
             sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
             sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) ||
-            sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" || // TrustedInstaller
-            sid.Value == ServiceAccount;
+            sid.Value is TrustedInstaller or ServiceAccount;
     }
 
     private static uint? DefaultOwner(string path) => OperatingSystem.IsMacOS()

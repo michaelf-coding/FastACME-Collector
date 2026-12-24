@@ -44,9 +44,10 @@ internal sealed class UpdateFailure(string message) : Exception(message);
 
 // Installs the latest release over an installation from a package, with administrator rights and outside
 // of the collector service. The package of the installed version is available before anything changes.
-// When the new version does not work, that package is installed again.
+// When the new version does not work, that package is installed again. With a problem, which is the reason why
+// the program folder cannot be trusted, requests are refused and an interrupted update waits.
 internal sealed class SelfUpdater(PackageInstallation installation, IUpdateHost host, IReleaseSource releases,
-    Action<string> log, TimeProvider time, string installed)
+    Action<string> log, TimeProvider time, string installed, string? problem = null)
 {
     public static readonly TimeSpan RequestAge = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan StartLimit = TimeSpan.FromSeconds(90), Observe = TimeSpan.FromSeconds(10),
@@ -71,12 +72,17 @@ internal sealed class SelfUpdater(PackageInstallation installation, IUpdateHost 
 
         if (UpdateFiles.Read<UpdateJournal>(installation.JournalFile) is { } interrupted)
         {
-            const string reason = "An interrupted change must be recovered first. Check the result and try again.";
+            string reason = problem ?? "An interrupted change must be recovered first. Check the result and try again.";
             if (admin != null && admin.Id != interrupted.RequestId)
                 Decline(admin, reason);
             if (service != null && service.Id != interrupted.RequestId)
                 Decline(service, reason);
             RetireRequest();
+            if (problem != null)
+            {
+                log($"The interrupted update was not recovered. {problem}");
+                return null;
+            }
             return await Restore(interrupted, "The update was interrupted.");
         }
 
@@ -110,6 +116,8 @@ internal sealed class SelfUpdater(PackageInstallation installation, IUpdateHost 
         {
             if (!Fresh(request) || request.Rollback != (admin != null))
                 throw new UpdateFailure("The request is invalid or expired. Check the version and try again.");
+            if (problem != null)
+                throw new UpdateFailure(problem);
             if (request.From != installed || await host.InstalledVersion(cancellationToken) != installed)
                 throw new UpdateFailure("The installed version does not match the request. Check the version and try again.");
             return request.Rollback ? await Rollback(request) : await Update(request, cancellationToken);
