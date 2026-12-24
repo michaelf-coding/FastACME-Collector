@@ -5,7 +5,8 @@
 #   packaging/debian/build.sh out/linux-x64 1.3.0 out/release
 #
 # Requires dpkg-deb. A version with a pre-release suffix, such as 1.3.0-rc.1, becomes 1.3.0~rc.1,
-# which sorts before 1.3.0.
+# which sorts before 1.3.0. The file name keeps the hyphen, because release files are published under
+# names of letters, digits, dots, hyphens and underscores only.
 set -eu
 
 if [ "$#" -ne 3 ]; then
@@ -67,7 +68,7 @@ size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
 sed -e "s/@VERSION@/$package_version/" -e "s/@SIZE@/$size/" "$here/control" > "$root/DEBIAN/control"
 
 mkdir -p "$output"
-package=$output/fastacme-collector_${package_version}_amd64.deb
+package=$output/fastacme-collector_${version}_amd64.deb
 # xz is readable by every supported dpkg. Files are owned by root regardless of the build account.
 dpkg-deb --root-owner-group -Zxz --build "$root" "$package" >/dev/null
 echo "$package"

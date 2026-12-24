@@ -1,26 +1,26 @@
 # Deploy FastACME Collector
 
-For a fresh installation, [verify the release](#verify-a-release) and use the [Windows installer](#windows-installer) or the [Debian package](#debian-package). Both set up a service that starts with the system. The [Windows](#windows) and [Debian and Ubuntu](#debian-and-ubuntu) sections describe a manual installation from an archive. For an existing installation, read the [upgrade steps](#upgrade-to-the-separated-folder-layout) before running 1.5.0. When upgrading from a version before 1.2.0, even `status` can move existing files.
+For a fresh installation, [verify the release](#verify-a-release) and use the [Windows installer](#windows-installer) or the [Debian package](#debian-package). Both set up a service that starts with the system. The [Windows](#windows) and [Debian and Ubuntu](#debian-and-ubuntu) sections describe a manual installation from an archive. For an existing installation, read the [upgrade steps](#upgrade-to-the-separated-folder-layout) before running 1.6.0-rc.1. When upgrading from a version before 1.2.0, even `status` can move existing files.
 
 ## Verify a release
 
-These examples target Collector 1.5.0. See [earlier releases](#earlier-releases) for other versions.
+These examples target the release candidate Collector 1.6.0-rc.1. For production, use 1.5.0. See [earlier releases](#earlier-releases) for other versions.
 
-Download `SHA256SUMS.txt` and one self-contained archive from the same release into an empty directory. Run the following checks there with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). Both attestation checks require the source tag `refs/tags/v1.5.0`. **Stop if either attestation or the checksum check fails.**
+Download `SHA256SUMS.txt` and one self-contained archive from the same release into an empty directory. Run the following checks there with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). Both attestation checks require the source tag `refs/tags/v1.6.0-rc.1`. **Stop if either attestation or the checksum check fails.**
 
 ### Linux x64
 
 ```sh
-gh attestation verify FastACME-Collector.v1.5.0.linux-x64.tar.gz -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.5.0 &&
-  gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.5.0 &&
+gh attestation verify FastACME-Collector.v1.6.0-rc.1.linux-x64.tar.gz -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.6.0-rc.1 &&
+  gh attestation verify SHA256SUMS.txt -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.6.0-rc.1 &&
   sha256sum --check --strict --ignore-missing SHA256SUMS.txt
 ```
 
 Confirm the Linux tarball reports `OK`. The checksum command skips files that are not in the directory. Extract into a new directory.
 
 ```sh
-mkdir collector-1.5.0 &&
-  tar -xzf FastACME-Collector.v1.5.0.linux-x64.tar.gz -C collector-1.5.0
+mkdir collector-1.6.0-rc.1 &&
+  tar -xzf FastACME-Collector.v1.6.0-rc.1.linux-x64.tar.gz -C collector-1.6.0-rc.1
 ```
 
 ### Windows x64
@@ -28,9 +28,9 @@ mkdir collector-1.5.0 &&
 Run this block in PowerShell to check both attestations and match the full digest and filename against the checksum file.
 
 ```powershell
-$archive = 'FastACME-Collector.v1.5.0.win-x64.zip'
+$archive = 'FastACME-Collector.v1.6.0-rc.1.win-x64.zip'
 foreach ($file in @($archive, 'SHA256SUMS.txt')) {
-    gh attestation verify $file -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.5.0
+    gh attestation verify $file -R michaelf-coding/FastACME-Collector --source-ref refs/tags/v1.6.0-rc.1
     if (-not $? -or $LASTEXITCODE -ne 0) { throw "Attestation failed for $file" }
 }
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
@@ -42,16 +42,16 @@ Write-Output "$archive OK"
 After the ZIP reports `OK`, extract it into a new directory.
 
 ```powershell
-Expand-Archive -LiteralPath $archive -DestinationPath .\collector-1.5.0
+Expand-Archive -LiteralPath $archive -DestinationPath .\collector-1.6.0-rc.1
 ```
 
 ### Installer and package
 
-`SHA256SUMS.txt` also lists the Windows installer and the Debian package, and both have an attestation. Verify them with the commands above. In the PowerShell block, set `$archive` to `FastACME-Collector.v1.5.0.win-x64-setup.exe`. In the Linux command, replace the tarball name with `fastacme-collector_1.5.0_amd64.deb`.
+`SHA256SUMS.txt` also lists the Windows installer and the Debian package, and both have an attestation. Verify them with the commands above. In the PowerShell block, set `$archive` to `FastACME-Collector.v1.6.0-rc.1.win-x64-setup.exe`. In the Linux command, replace the tarball name with `fastacme-collector_1.6.0-rc.1_amd64.deb`.
 
 ### Earlier releases
 
-[Collector 1.4.0](https://github.com/michaelf-coding/FastACME-Collector/blob/v1.4.0/docs/deployment.md#verify-a-release) uses its own tag and file names.
+[Collector 1.5.0](https://github.com/michaelf-coding/FastACME-Collector/blob/v1.5.0/docs/deployment.md#verify-a-release) and [Collector 1.4.0](https://github.com/michaelf-coding/FastACME-Collector/blob/v1.4.0/docs/deployment.md#verify-a-release) use their own tag and file names.
 
 [Collector 1.3.0](https://github.com/michaelf-coding/FastACME-Collector/blob/v1.3.0/docs/deployment.md#verify-a-release) has the two archives only.
 
@@ -72,12 +72,12 @@ For a new installation, run `./FastACME.Collector --version` in the extracted di
 Skip this step for release archives. With the .NET 10 SDK (10.0.405 or later), publish from the repository root into a fresh directory. The Linux x64 build includes both systemd units and the optional [receive buffer setting](#large-reports). For Windows x64, replace `linux-x64` with `win-x64`.
 
 ```sh
-dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o collector-1.5.0
+dotnet publish src/FastACME.Collector -c Release -r linux-x64 --self-contained true -o collector-1.6.0-rc.1
 ```
 
 ## Windows installer
 
-Each release includes `FastACME-Collector.v1.5.0.win-x64-setup.exe` for 64-bit Windows 10 or later and Windows Server 2016 or later. [Verify the file](#installer-and-package), run it and approve the administrator prompt. The installer is not code signed, so Windows SmartScreen can ask for confirmation. Select **More info** and **Run anyway** only after the verification has succeeded.
+Each release includes `FastACME-Collector.v1.6.0-rc.1.win-x64-setup.exe` for 64-bit Windows 10 or later and Windows Server 2016 or later. [Verify the file](#installer-and-package), run it and approve the administrator prompt. The installer is not code signed, so Windows SmartScreen can ask for confirmation. Select **More info** and **Run anyway** only after the verification has succeeded.
 
 Setup performs these steps.
 
@@ -166,7 +166,7 @@ Setup refuses a data directory that contains files of another account and does n
 
 These steps install the ZIP archive without the installer. Use a dedicated, unprivileged collector account for both `serve` and the optional `api` process. Windows tasks do not use the Linux units' directory restrictions.
 
-For a fresh installation, copy the **contents** of `collector-1.5.0` to `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the collector account and administrators. Run these PowerShell commands as the collector account.
+For a fresh installation, copy the **contents** of `collector-1.6.0-rc.1` to `C:\Program Files\FastACME-Collector`. Create `C:\ProgramData\FastACME-Collector` with write access restricted to the collector account and administrators. Run these PowerShell commands as the collector account.
 
 ```powershell
 $collector = 'C:\Program Files\FastACME-Collector\FastACME.Collector.exe'
@@ -182,10 +182,10 @@ Windows TLS requires the private key of the dashboard certificate in the account
 
 ## Debian package
 
-Each release includes `fastacme-collector_1.5.0_amd64.deb` for x64 systems with Debian 12 or later or Ubuntu 22.04 or later. [Verify the file](#installer-and-package) and install it with apt, which adds the required system libraries.
+Each release includes `fastacme-collector_1.6.0-rc.1_amd64.deb` for x64 systems with Debian 12 or later or Ubuntu 22.04 or later. [Verify the file](#installer-and-package) and install it with apt, which adds the required system libraries.
 
 ```sh
-sudo apt install ./fastacme-collector_1.5.0_amd64.deb
+sudo apt install ./fastacme-collector_1.6.0-rc.1_amd64.deb
 ```
 
 The package performs these steps.
@@ -246,16 +246,16 @@ For a previously enabled API, run `sudo systemctl reenable fastacme-collector-ap
 
 ## Debian and Ubuntu
 
-These steps install the tarball without the package. The Linux tarball contains `FastACME.Collector` and a `deploy/` directory with the [collector unit](../deploy/fastacme-collector.service) and the [optional API unit](../deploy/fastacme-collector-api.service). Run the commands from the directory **containing** the extracted `collector-1.5.0/` folder. For a fresh installation, create a dedicated account and install the collector first.
+These steps install the tarball without the package. The Linux tarball contains `FastACME.Collector` and a `deploy/` directory with the [collector unit](../deploy/fastacme-collector.service) and the [optional API unit](../deploy/fastacme-collector-api.service). Run the commands from the directory **containing** the extracted `collector-1.6.0-rc.1/` folder. For a fresh installation, create a dedicated account and install the collector first.
 
 ```sh
 sudo useradd --system --user-group --home-dir /var/lib/fastacme-collector --no-create-home --shell /usr/sbin/nologin fastacme-collector
 sudo install -d -m 0755 /opt/fastacme-collector
-sudo cp -R collector-1.5.0/. /opt/fastacme-collector/
+sudo cp -R collector-1.6.0-rc.1/. /opt/fastacme-collector/
 sudo chmod 0755 /opt/fastacme-collector/FastACME.Collector
 sudo install -d -m 0700 -o fastacme-collector -g fastacme-collector /var/lib/fastacme-collector
 sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector init --data /var/lib/fastacme-collector
-sudo install -m 0644 collector-1.5.0/deploy/fastacme-collector.service /etc/systemd/system/
+sudo install -m 0644 collector-1.6.0-rc.1/deploy/fastacme-collector.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now fastacme-collector.service
 sudo systemctl status fastacme-collector.service
@@ -272,7 +272,7 @@ sudo -u fastacme-collector /opt/fastacme-collector/FastACME.Collector status --d
 The listener requests a 4 MiB UDP receive buffer so that the fragments of a large report survive a short delay. Linux limits the buffer to `net.core.rmem_max`, which is 208 KiB on many systems, and the collector logs the limit at startup. Hosts with a few dozen certificates send one or two datagrams and are not affected. For hosts that report hundreds of certificates, check the current system limit before installing the optional [setting](../deploy/90-fastacme-collector.conf). It applies system-wide. Keep a higher existing limit.
 
 ```sh
-sudo install -m 0644 collector-1.5.0/deploy/90-fastacme-collector.conf /etc/sysctl.d/
+sudo install -m 0644 collector-1.6.0-rc.1/deploy/90-fastacme-collector.conf /etc/sysctl.d/
 sudo sysctl -p /etc/sysctl.d/90-fastacme-collector.conf
 ```
 
@@ -294,7 +294,7 @@ Use the same drop-in for the API unit when its `--listen` address is on the tunn
 
 `serve` logs accepted reports, refused requests with their reason, transfers dropped outside the time window, command delivery and results, TLS reloads, storage warnings and [changes made from the dashboard](dashboard-actions.md#logs) and [sign-ins](sign-in.md#logs). Systemd captures these messages from standard error. Each client is limited to 20 lines a minute and the process to 120. Sign-in entries are counted separately. Read the log with `journalctl -u fastacme-collector.service`. FastACME 2.8.0 logs an encrypted refusal reason when it receives one. Some requests are dropped without a reply. See [reason codes](protocol.md#reason-codes).
 
-If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.5.0/` directory.
+If you need the API, [authorize a reader](api.md#authorize-one-reader) before enabling its unit. Run that guide's `deploy/` commands from inside the extracted `collector-1.6.0-rc.1/` directory.
 
 ## Updates
 
@@ -362,6 +362,10 @@ The update service writes its log to the systemd journal, or to `C:\Program File
 journalctl -u fastacme-collector-update.service -u fastacme-collector-update-recovery.service
 ```
 
+#### Release candidates
+
+The update check and `update` only use stable releases. To test a candidate, [back up the data directory](#updates) and install its [Windows installer](#upgrade-or-remove-the-windows-installation) or [Debian package](#upgrade-or-remove-the-package) by hand. The dashboard announces the stable release of the same version when it is published, but a candidate cannot install it. Install that package by hand too. `update --rollback` is not available after an installation by hand.
+
 #### Use a proxy
 
 The update service runs outside the collector service and needs the same outbound HTTPS access. If the collector uses a proxy from a systemd drop-in, add the drop-in to both services with `sudo systemctl edit fastacme-collector-update.service`.
@@ -422,20 +426,20 @@ These commands use the [installation paths above](#debian-and-ubuntu). If the op
 sudo systemctl stop fastacme-collector.service
 ```
 
-Complete the backup above. Inspect `systemctl cat fastacme-collector.service` and, if installed, `systemctl cat fastacme-collector-api.service`. Save the existing unit files and drop-ins before replacing them. Compare them with the new files in `collector-1.5.0/deploy/`. Preserve local changes such as custom paths, listener addresses and VPN settings as drop-ins.
+Complete the backup above. Inspect `systemctl cat fastacme-collector.service` and, if installed, `systemctl cat fastacme-collector-api.service`. Save the existing unit files and drop-ins before replacing them. Compare them with the new files in `collector-1.6.0-rc.1/deploy/`. Preserve local changes such as custom paths, listener addresses and VPN settings as drop-ins.
 
 Install the verified release files and collector unit. If your installation uses custom paths, adjust the examples and corresponding unit settings.
 
 ```sh
-sudo cp -R collector-1.5.0/. /opt/fastacme-collector/
+sudo cp -R collector-1.6.0-rc.1/. /opt/fastacme-collector/
 sudo chmod 0755 /opt/fastacme-collector/FastACME.Collector
-sudo install -m 0644 collector-1.5.0/deploy/fastacme-collector.service /etc/systemd/system/
+sudo install -m 0644 collector-1.6.0-rc.1/deploy/fastacme-collector.service /etc/systemd/system/
 ```
 
 **Only if the API is installed**, update its unit too.
 
 ```sh
-sudo install -m 0644 collector-1.5.0/deploy/fastacme-collector-api.service /etc/systemd/system/
+sudo install -m 0644 collector-1.6.0-rc.1/deploy/fastacme-collector-api.service /etc/systemd/system/
 ```
 
 Reapply the saved local changes. For a [VPN API listener](api.md), check both `--listen` and `IPAddressAllow=`. Reload the units and run `status` as the collector account to migrate the data.
