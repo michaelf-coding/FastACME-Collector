@@ -137,6 +137,13 @@ internal static class TlsTests
 
         File.WriteAllText(Path.Combine(directory, "state", "settings.json"), "{");
         Check(new CollectorStore(directory).DashboardAuth() == "password", "unreadable mode fails closed");
+        foreach (Action change in new Action[]
+        {
+            () => store.SetDashboardAuth("password"), () => store.SetDashboardAuth("local"), () => store.SetDashboardActions(true),
+            () => store.SetDashboardOrigin("https://collector.example"), () => store.SetUpDashboard()
+        })
+            Reject(change, "change of unreadable settings");
+        Check(File.ReadAllText(Path.Combine(directory, "state", "settings.json")) == "{", "unreadable settings are not replaced");
         File.WriteAllText(Path.Combine(directory, "state", "settings.json"), "{\"DashboardAuth\":\"other\"}");
         Check(new CollectorStore(directory).DashboardAuth() == "password", "unknown mode fails closed");
 
@@ -560,6 +567,7 @@ internal static class TlsTests
         // Signing request: the key is created in the state directory and never leaves it.
         Reject(() => store.CreateSigningRequest([]), "signing request without names");
         Reject(() => store.CreateSigningRequest(["bad name"]), "signing request with an invalid name");
+        Reject(() => store.CreateSigningRequest([.. Enumerable.Range(1, 33).Select(i => $"host{i}.example")]), "signing request with 33 names");
         string csr = store.CreateSigningRequest(names);
         Check(store.Status().Contains("signing request is pending"), "pending request shown");
         var request = CertificateRequest.LoadSigningRequestPem(csr, HashAlgorithmName.SHA256,

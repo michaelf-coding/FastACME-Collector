@@ -373,12 +373,14 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
     private static byte[] SetupHash(string name, string password) =>
         SHA256.HashData(Encoding.UTF8.GetBytes($"{name}:{password}"));
 
-    // Someone must always be able to administer the dashboard.
+    // Someone must always be able to administer the dashboard. An administrator who has not finished the
+    // setup cannot replace one who has.
     private void KeepAdministrator(Account account)
     {
-        if (account is { Administrator: true, Disabled: false } &&
-            !List().Any(other => other.Name != account.Name && other is { Administrator: true, Disabled: false }))
-            throw new CollectorException($"{account.Name} is the only active administrator. Add or enable another one first.");
+        if (account is { Administrator: true, Disabled: false } && !List().Any(other => other.Name != account.Name &&
+            other is { Administrator: true, Disabled: false } && (other.Complete || !account.Complete)))
+            throw new CollectorException($"{account.Name} is the only administrator who can sign in. Add or enable another " +
+                "one first and let them finish the setup.");
     }
 
     private FileStream Locked()

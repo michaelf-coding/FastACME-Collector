@@ -62,7 +62,8 @@ internal static partial class DashboardPages
             html.Append("</tr>");
         }
         if (entries.Count == 0)
-            html.Append("<tr class=empty><td colspan=8>No certificates reported yet.</td></tr>");
+            html.Append("<tr class=empty><td colspan=").Append(view.Actions ? 8 : 7)
+                .Append(">No certificates reported yet.</td></tr>");
         html.Append("</tbody></table></div>");
         return Page("Certificates", "/", view, html, refresh: "/");
     }
@@ -244,7 +245,8 @@ internal static partial class DashboardPages
                 html.Append("</tr>");
             }
             if (certificates.Count == 0)
-                html.Append("<tr class=empty><td colspan=5>This host reports no certificates.</td></tr>");
+                html.Append("<tr class=empty><td colspan=").Append(view.Actions ? 5 : 4)
+                    .Append(">This host reports no certificates.</td></tr>");
             html.Append("</tbody></table></div><h2 class=section>Requests</h2>");
             if (commands == null)
                 html.Append("<p class=\"warn red\">The request queue of this host cannot be read. Restore it from ")

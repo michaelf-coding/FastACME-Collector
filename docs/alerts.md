@@ -96,7 +96,7 @@ Run alert commands as the collector account with the same `--data PATH` as `serv
 ```
 
 - **Security.** `starttls` requires STARTTLS, usually on port 587. `tls` uses implicit TLS, usually on port 465. `none` sends without encryption and is accepted only for a relay on the same machine (`localhost` or a loopback address).
-- **Relay certificate.** Collector validates the relay certificate against the system trust store. For an internal relay with a private certificate, add `--pin SHA256` with the SHA-256 fingerprint of the relay certificate instead.
+- **Relay certificate.** Collector validates the relay certificate against the system trust store and checks whether it was revoked, so it must be able to reach the revocation server of the certificate authority. For an internal relay with a private certificate, or with a certificate from an authority that publishes no revocation list, add `--pin SHA256` with the SHA-256 fingerprint of the relay certificate instead.
 - **Password.** `--user` prompts for the password. It is stored in `alerts/smtp.password`, separate from the settings, with the same file permissions as other collector secrets. It is never shown. Run the `smtp` command again to change it. In the dashboard, leave the password empty to keep the saved one.
 
 Check the relay with a test message, then turn alerts on:
@@ -145,7 +145,7 @@ A new recipient receives the defaults from the table above. Change them when add
 
 The stale threshold is the `--stale-after HOURS` option of `serve`, shared with the dashboard.
 
-Collector combines alerts for the same address and sends account changes separately. A recipient receives at most 30 emails per hour. Further alerts wait for the next available slot. If the relay refuses a message, Collector retries after 1, 2, 4 and up to 60 minutes. Each batch keeps its own retry count and 24-hour deadline even when several batches share an email. After that deadline a failed attempt drops the expired alerts and queues a `delivery-failed` alert for other subscribed addresses.
+Collector combines alerts for the same address and sends account changes separately. A recipient receives at most 30 emails per hour. Further alerts wait for the next available slot. If the relay refuses a message, Collector retries after 1, 2, 4 and up to 60 minutes. Each batch keeps its own retry count and a deadline of 24 hours after its first failed attempt, even when several batches share an email. After that deadline a failed attempt drops the expired alerts and queues a `delivery-failed` alert for other subscribed addresses.
 
 Collector saves newly evaluated alerts before delivery. During an orderly shutdown it saves completed deliveries and retains interrupted and unsent mail. An interrupted message can arrive twice if the relay accepted it before the connection was lost.
 

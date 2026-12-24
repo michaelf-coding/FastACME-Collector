@@ -231,6 +231,8 @@ internal sealed partial class CollectorStore(string data, TimeProvider? clock = 
                 else if (managed.Capabilities.Length > 0)
                     status += $", managed ({List(managed.Capabilities)})";
             }
+            if (ReadableQueue(client.Id) == null)
+                status += $", invalid command queue (run show {client.Id})";
             text.AppendLine($"{client.Id}  {status}");
         }
         return text.ToString();

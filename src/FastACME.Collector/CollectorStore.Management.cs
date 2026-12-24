@@ -233,7 +233,7 @@ internal sealed partial class CollectorStore
             (Protocol.ChangesProgram(action) ? renewalId.Length > 0 : !Protocol.IsValid(renewalId, 128)))
             throw new CollectorException("Invalid command.");
         if (lifetime is { } requested && (requested <= TimeSpan.Zero || requested > Protocol.MaxCommandLifetime))
-            throw new CollectorException("A command lifetime must be between one hour and 30 days.");
+            throw new CollectorException("A command must expire after its issue time and within 30 days.");
     }
 
     // The management public key, for verifying imported signatures.
@@ -472,8 +472,10 @@ internal sealed partial class CollectorStore
                 text.Append("  signing request pending");
             text.AppendLine();
         }
-        var queue = ReadQueue(id).CloseExpired(time.GetUtcNow());
-        if (queue.Commands.Length > 0)
+        var queue = ReadableQueue(id)?.CloseExpired(time.GetUtcNow());
+        if (queue == null)
+            text.AppendLine($"Commands: {InvalidQueue}");
+        else if (queue.Commands.Length > 0)
         {
             text.AppendLine("Commands:");
             foreach (var command in queue.Commands.OrderBy(c => c.Sequence))
@@ -488,9 +490,16 @@ internal sealed partial class CollectorStore
         ReadIdentity();
         var text = new StringBuilder();
         var now = time.GetUtcNow();
-        foreach (var name in clients.ClientFiles().Order(StringComparer.Ordinal))
-            foreach (var command in ReadQueue(ClientId(name)).CloseExpired(now).Commands.Where(c => c.Outcome == null))
-                text.AppendLine($"{ClientId(name)}  {Describe(command)}");
+        foreach (var id in clients.ClientFiles().Order(StringComparer.Ordinal).Select(ClientId))
+        {
+            if (ReadableQueue(id) is not { } queue)
+            {
+                text.AppendLine($"{id}  {InvalidQueue}");
+                continue;
+            }
+            foreach (var command in queue.CloseExpired(now).Commands.Where(c => c.Outcome == null))
+                text.AppendLine($"{id}  {Describe(command)}");
+        }
         return text.Length == 0 ? "No open commands." + Environment.NewLine : text.ToString();
     }
 
@@ -533,10 +542,16 @@ internal sealed partial class CollectorStore
         if (refusal is { } refused)
             return Refused(request, refused.Code, refused.Text);
 
-        var queue = ReadQueue(id);
-        var commands = Settle(id, queue.CloseExpired(now).Commands, report, now, out var deliver);
-        if (!commands.SequenceEqual(queue.Commands))
-            WriteQueue(id, queue with { Commands = commands });
+        // A damaged queue holds back only the commands of this client, never its reports.
+        List<QueuedCommand> deliver = [];
+        if (ReadableQueue(id) is { } queue)
+        {
+            var commands = Settle(id, queue.CloseExpired(now).Commands, report, now, out deliver);
+            if (!commands.SequenceEqual(queue.Commands))
+                WriteQueue(id, queue with { Commands = commands });
+        }
+        else
+            Log?.Invoke($"Commands for {id} were skipped. {InvalidQueue}", id);
         Save(Accepted(client!, request) with
         {
             Snapshot = report.Certificates == null
@@ -659,6 +674,7 @@ internal sealed partial class CollectorStore
     }
 
     private const int MaxChainCertificates = 5;
+    private const string InvalidQueue = "Invalid command queue. Restore it from backup or revoke the client.";
 
     private static string QueueName(string id) =>
         $"commands-{Convert.ToHexString(Base64Url.DecodeFromChars(id))}.json";
@@ -681,7 +697,20 @@ internal sealed partial class CollectorStore
         {
             return new(1, []); // Concurrent revoke.
         }
-        throw new CollectorException("Invalid command queue. Restore it from backup or revoke the client.");
+        throw new CollectorException(InvalidQueue);
+    }
+
+    // Null when the queue file is damaged.
+    private CommandQueue? ReadableQueue(string id)
+    {
+        try
+        {
+            return ReadQueue(id);
+        }
+        catch (CollectorException)
+        {
+            return null;
+        }
     }
 
     // Older queues only have command history. Recover the latest applied change before it can be trimmed.
