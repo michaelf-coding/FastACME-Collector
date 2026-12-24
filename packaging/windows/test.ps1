@@ -299,6 +299,9 @@ Check ($null -eq (Get-Service -Name $service, $updateService -ErrorAction Silent
 Check ((Invoke-Setup $Installer 'parent.log' $protected) -eq 10) 'installer refuses a parent folder that users can change'
 $access = (icacls $protected) -join "`n"
 Check ($access -match 'BUILTIN\\Users:\(OI\)\(CI\)\(RX\)' -and $access -notmatch '\(I\)|\(M\)|\(W\)') 'users can only read the program folder'
+$acl = Get-Acl -LiteralPath $protected
+Check ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and
+    ($acl.GetSecurityDescriptorSddlForm('Access') -replace '^D:[A-Z]*') -eq '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)') 'program folder has the owner and permissions that Setup sets'
 Check ($null -eq (Get-Service -Name $service, $updateService -ErrorAction SilentlyContinue)) 'no service below an unprotected folder'
 icacls $custom /grant:r "${users}:(OI)(CI)RX" /q | Out-Null
 Check ((Invoke-Setup $Installer 'custom.log' $protected) -eq 0) 'installer exit code for a protected folder'

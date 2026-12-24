@@ -6,6 +6,8 @@
 #define UpdateServiceName "FastACMECollectorUpdate"
 #define ServiceAccountSid "S-1-5-80-656665903-180194403-3653058898-1163553725-1066151320"
 #define FirewallRule "FastACME Collector reports"
+; Owner Administrators, full control for SYSTEM and Administrators, read access for Users, nothing inherited.
+#define ProgramFolderAccess "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
 #define ServiceFailedExitCode "10"
 #define SetupNeededExitCode "3"
 #define FolderRefusedExitCode "4"
@@ -101,6 +103,14 @@ const
   TrayKey = 'Software\FastACME\Collector';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppGuid}_is1';
 
+type
+  // SECURITY_ATTRIBUTES in a 32-bit process
+  TSecurityAttributes = record
+    nLength: LongWord;
+    lpSecurityDescriptor: LongWord;
+    bInheritHandle: Integer;
+  end;
+
 var
   InstallData: String;
   UninstallData: String;
@@ -110,6 +120,11 @@ var
   DetectedPage: TOutputMsgWizardPage;
 
 #include "installer-state.iss"
+
+function ConvertSecurityDescriptor(Text: String; Revision: LongWord; var Descriptor: LongWord; Size: LongWord): Integer;
+  external 'ConvertStringSecurityDescriptorToSecurityDescriptorW@advapi32.dll stdcall';
+function CreateDirectory(Path: String; var Attributes: TSecurityAttributes): Integer;
+  external 'CreateDirectoryW@kernel32.dll stdcall';
 
 function InitializeSetup: Boolean;
 begin
@@ -220,12 +235,32 @@ begin
   Result := Pos(Uppercase(AddBackslash(Parent)), Uppercase(AddBackslash(Folder))) = 1;
 end;
 
-// Windows protects Program Files. Anywhere else a new folder inherits the access of its drive, so Setup
-// limits it to administrators before it copies files. An existing installation keeps its access, which the
-// service-access command checks. Returns an error message or nothing.
+// Creates a folder that administrators own and can change and that users can read. Windows applies the owner
+// and the permissions when it creates the folder. An existing folder is an error.
+function CreateProgramFolder(const Folder: String): Boolean;
+var
+  Attributes: TSecurityAttributes;
+begin
+  Result := False;
+  Attributes.nLength := 12;
+  Attributes.bInheritHandle := 0;
+  if ConvertSecurityDescriptor('{#ProgramFolderAccess}', 1, Attributes.lpSecurityDescriptor, 0) = 0 then
+  begin
+    Log('Security descriptor: ' + SysErrorMessage(DLLGetLastError));
+    Exit;
+  end;
+  Result := CreateDirectory(Folder, Attributes) <> 0;
+  if not Result then
+    Log('Create ' + Folder + ': ' + SysErrorMessage(DLLGetLastError));
+  LocalFree(Attributes.lpSecurityDescriptor);
+end;
+
+// Windows protects Program Files. Anywhere else a new folder would inherit the access of its drive, so Setup
+// creates it with its own permissions. An existing installation keeps its access, which the service-access
+// command checks. Returns an error message or nothing.
 function ProtectFolder(const Folder: String): String;
 var
-  Installed, Icacls: String;
+  Installed: String;
 begin
   Result := '';
   if Contains(ExpandConstant('{commonpf64}'), Folder) or Contains(ExpandConstant('{commonpf32}'), Folder) then
@@ -239,11 +274,7 @@ begin
       ExpandConstant('{commonpf64}') + '.';
     Exit;
   end;
-  Icacls := System32('icacls.exe');
-  if not ForceDirectories(ExtractFileDir(Folder)) or not CreateDir(Folder) or
-     (RunTool(Icacls, '"' + Folder + '" /setowner *S-1-5-32-544') <> 0) or
-     (RunTool(Icacls, '"' + Folder + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F ' +
-       '*S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX') <> 0) then
+  if not ForceDirectories(ExtractFileDir(Folder)) or not CreateProgramFolder(Folder) then
     Result := 'Setup could not limit the folder ' + Folder + ' to administrators. Choose a folder inside ' +
       ExpandConstant('{commonpf64}') + '.';
 end;
