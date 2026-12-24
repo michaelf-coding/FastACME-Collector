@@ -162,6 +162,12 @@ internal sealed partial class DashboardSite
         }
         else if (options)
         {
+            if (throttle.PasskeyPause(Client(context)) is { } pause)
+            {
+                RetryAfter(context, pause);
+                await Refuse(StatusCodes.Status429TooManyRequests, DashboardPages.Paused(pause));
+                return;
+            }
             var (json, state) = await passkeys.RequestOptions(site, null, context);
             await Options(context, json, passkeys.Seal(state, context.Request.Cookies[FormCookie]!));
         }
@@ -225,22 +231,28 @@ internal sealed partial class DashboardSite
     private async Task PasskeySignIn(HttpContext context, PasskeySite site, Dictionary<string, string> form, string next, Again again)
     {
         string client = Client(context);
-        string credential = form.GetValueOrDefault("credential") ?? "";
-        string sealedState = form.GetValueOrDefault("state") ?? "";
-        if (passkeys.Open(sealedState, context.Request.Cookies[FormCookie] ?? "") is not { } state)
+        if (throttle.PasskeyPause(client) is { } pause)
+        {
+            Failed(context, "throttled", null);
+            await again(StatusCodes.Status429TooManyRequests, pause: pause);
+            return;
+        }
+        if (passkeys.Open(form.GetValueOrDefault("state") ?? "", context.Request.Cookies[FormCookie] ?? "") is not { } state)
         {
             await again(StatusCodes.Status400BadRequest, "The passkey request had expired. Try again.");
             return;
         }
-        if (await passkeys.Verify(site, state, credential, context) is not ({ Disabled: false } account, var passkey) ||
-            !passkeys.Spend(sealedState))
+        string credential = form.GetValueOrDefault("credential") ?? "";
+        var named = PasskeyService.CredentialId(credential);
+        var owner = named == null ? null : Accounts.FindByPasskey(named.Value.Id);
+        if (owner == null || await passkeys.Verify(site, owner, state, credential, context) is not ({ Disabled: false } account, var passkey))
         {
             throttle.PasskeyFailed(client);
             Failed(context, "passkey", null);
-            string? unknown = passkeys.UnknownCredential(credential);
+            string? unknown = owner == null ? named?.Text : null;
             await again(StatusCodes.Status403Forbidden, unknown == null ? "The passkey was not accepted."
                 : "This passkey does not belong to an account here. Use another one or sign in with your password.",
-                unknownPasskey: unknown);
+                throttle.PasskeyPause(client), unknown);
             return;
         }
         UsePasskey(account, passkey);
@@ -614,7 +626,7 @@ internal sealed partial class DashboardSite
         if (route == Route.ConfirmPasskey)
         {
             if (site == null || TakePasskeyState(session) is not { } state ||
-                await passkeys.Verify(site, state, form.GetValueOrDefault("credential") ?? "", context) is not var (owner, passkey) ||
+                await passkeys.Verify(site, account, state, form.GetValueOrDefault("credential") ?? "", context) is not var (owner, passkey) ||
                 owner.Id != account.Id)
             {
                 Failed(context, "passkey", account);

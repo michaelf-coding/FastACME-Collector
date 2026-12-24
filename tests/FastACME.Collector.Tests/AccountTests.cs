@@ -138,7 +138,7 @@ internal static class AccountTests
             throttle.PasswordFailed("192.0.2.1", "alice");
         Check(throttle.PasswordPause("192.0.2.1", "alice") == null, "four failures");
         throttle.PasswordFailed("192.0.2.1", "bob");
-        Check(throttle.PasswordPause("192.0.2.1", "carol") == Minutes(1) && throttle.AddressPause("192.0.2.1") == Minutes(1) &&
+        Check(throttle.PasswordPause("192.0.2.1", "carol") == Minutes(1) && throttle.PasskeyPause("192.0.2.1") == null &&
             throttle.CodePause("192.0.2.1", "carol") == Minutes(1) && throttle.PasswordPause("192.0.2.2", "alice") == null,
             "address paused for every name");
         clock.UtcNow += Minutes(1);
@@ -147,13 +147,15 @@ internal static class AccountTests
         {
             for (int i = 0; i < 5; ++i)
                 throttle.PasskeyFailed("192.0.2.1");
-            Check(throttle.AddressPause("192.0.2.1") == Minutes(Math.Min(pause, 15)), $"pause {pause}");
+            Check(throttle.PasswordPause("192.0.2.1", "carol") == Minutes(Math.Min(pause, 15)) &&
+                throttle.PasskeyPause("192.0.2.1") == Minutes(Math.Min(pause / 2, 15)), $"pause {pause}");
             clock.UtcNow += Minutes(15);
         }
         clock.UtcNow += Minutes(60);
         for (int i = 0; i < 5; ++i)
             throttle.PasskeyFailed("192.0.2.1");
-        Check(throttle.AddressPause("192.0.2.1") == Minutes(1), "pauses are short again after a quiet time");
+        Check(throttle.PasswordPause("192.0.2.1", "carol") == Minutes(1) && throttle.PasskeyPause("192.0.2.1") == Minutes(1),
+            "pauses are short again after a quiet time");
 
         // Failures for one account from many addresses.
         throttle = new SignInThrottle(clock);
@@ -178,7 +180,7 @@ internal static class AccountTests
             throttle.PasskeyFailed("192.0.2.1");
         for (int i = 0; i < 20_000; ++i)
             throttle.PasskeyFailed(new IPAddress([10, 0, (byte)(i >> 8), (byte)i]).ToString());
-        Check(throttle.AddressPause("192.0.2.1") != null, "pause survives a flood");
+        Check(throttle.PasswordPause("192.0.2.1", "alice") != null && throttle.PasskeyPause("192.0.2.1") != null, "pause survives a flood");
     }
 
     private static void Sessions()
@@ -379,7 +381,52 @@ internal static class AccountTests
         Check(activity.Length == 2 && activity[1].Count == 5 && activity[0].Client == "192.0.2.2", "repeated failures share an entry");
         for (int i = 0; i < 30; ++i)
             accounts.Note("alice", "email-changed", "192.0.2.1");
-        Check(accounts.Find("alice")!.Activity.Length == 20, "activity is limited");
+        Check(accounts.Find("alice")!.Activity is { Length: 22 } limited && limited.Count(entry => entry.Kind == "email-changed") == 20,
+            "security changes are limited");
+        clock.UtcNow += TimeSpan.FromSeconds(1);
+        accounts.Note("alice", "password-changed", "192.0.2.1");
+        for (int i = 0; i < 30; ++i)
+        {
+            clock.UtcNow += TimeSpan.FromSeconds(1);
+            accounts.Note("alice", "sign-in", "192.0.2.1");
+        }
+        activity = accounts.Find("alice")!.Activity;
+        Check(activity.Length == 40 && activity.Count(entry => entry.Kind == "sign-in") == 20 &&
+            activity[20].Kind == "password-changed" && activity.Select(entry => entry.At).SequenceEqual(activity.Select(entry => entry.At).OrderDescending()),
+            "other activity does not displace security changes");
+
+        // Finding a passkey reads no account file that is unchanged, except the one of its owner.
+        string folder = Path.Combine(directory, "accounts");
+        Passkey Key(byte id) => new([id, 1, 2, 3], [], 0, [], false, false, "Key", clock.UtcNow);
+        accounts.Change("alice", account => account with { Passkeys = [Key(1), Key(2)] });
+        accounts.Change("collector", account => account with { Passkeys = [Key(3)] });
+        foreach (string account in Directory.GetFiles(folder, "user-*.json"))
+            File.SetLastWriteTimeUtc(account, DateTime.UtcNow.AddMinutes(-1));
+        Check(accounts.FindByPasskey(Key(2).Id)?.Name == "alice" && accounts.FindByPasskey(Key(3).Id)?.Name == "collector" &&
+            accounts.FindByPasskey(Key(4).Id) == null, "account by passkey");
+        var open = Directory.GetFiles(folder, "user-*.json").Select(name => new FileStream(name, FileMode.Open, FileAccess.Read, FileShare.None)).ToList();
+        try
+        {
+            Check(accounts.FindByPasskey(Key(4).Id) == null, "unknown passkey without reading an account");
+        }
+        finally
+        {
+            open.ForEach(stream => stream.Dispose());
+        }
+        new AccountStore(new StateFiles(directory), new StateFiles(directory, StateFiles.Accounts), clock)
+            .Change("alice", account => account with { Passkeys = [Key(2), Key(4)] });
+        Check(accounts.FindByPasskey(Key(1).Id) == null && accounts.FindByPasskey(Key(4).Id)?.Name == "alice", "passkeys changed by another process");
+        accounts.Change("collector", account => account with { Passkeys = [] });
+
+        // A passkey challenge is valid for one attempt, also after many others were used.
+        var passkeys = new PasskeyService(accounts, clock);
+        string used = passkeys.Seal("first\nstate", "cookie"), unused = passkeys.Seal("second", "cookie");
+        Check(passkeys.Open(used, "other") == null && passkeys.Open(used, "cookie") == "first\nstate" && passkeys.Open(used, "cookie") == null,
+            "passkey challenge used once");
+        for (int i = 1; i < PasskeyService.MaxUsed; ++i)
+            passkeys.Open(passkeys.Seal($"other {i}", "cookie"), "cookie");
+        Check(passkeys.Open(used, "cookie") == null && passkeys.Open(unused, "cookie") == null &&
+            passkeys.Open(passkeys.Seal("third", "cookie"), "cookie") == "third", "many passkey challenges");
 
         string reset = accounts.Reset("alice");
         var alice = accounts.Find("alice")!;

@@ -2,5 +2,9 @@
   <PropertyGroup>
     <!-- Version of the collector and the tray application. The release tag must match it. -->
     <Version>1.5.0</Version>
+    <!-- packages.lock.json fixes every package version and hash for the released platforms. The workflows
+         restore in locked mode. After a package change, run dotnet restore and commit the lock files. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RuntimeIdentifiers>linux-x64;win-x64</RuntimeIdentifiers>
   </PropertyGroup>
 </Project>

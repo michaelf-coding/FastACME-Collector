@@ -18,6 +18,8 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  # Restores fail when the packages differ from the committed lock files.
+  RestoreLockedMode: true
 
 jobs:
   build:

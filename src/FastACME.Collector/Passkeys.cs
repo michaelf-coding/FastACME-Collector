@@ -15,9 +15,10 @@ internal sealed class PasskeyService(AccountStore accounts, TimeProvider time)
     public static readonly TimeSpan ChallengeLifetime = TimeSpan.FromMinutes(5);
     private const int Es256 = -7;
     private const int Rs256 = -257;
+    internal const int MaxUsed = 4096;
 
     // Seals the state of a sign-in that has no session yet. A new process makes earlier challenges invalid.
-    private readonly byte[] sealKey = RandomNumberGenerator.GetBytes(32);
+    private byte[] sealKey = RandomNumberGenerator.GetBytes(32);
     private readonly object gate = new();
     private readonly Dictionary<string, DateTimeOffset> used = new(StringComparer.Ordinal);
 
@@ -68,13 +69,13 @@ internal sealed class PasskeyService(AccountStore accounts, TimeProvider time)
         return (result.RequestOptionsJson, result.AssertionState!);
     }
 
-    // Verifies a passkey and returns its account and the updated passkey, or null when it is not valid.
-    public async Task<(Account Account, UserPasskeyInfo Passkey)?> Verify(PasskeySite site, string state, string credential,
-        HttpContext context)
+    // Verifies a passkey of the account and returns the account with the updated passkey, or null when it is not valid.
+    public async Task<(Account Account, UserPasskeyInfo Passkey)?> Verify(PasskeySite site, Account account, string state,
+        string credential, HttpContext context)
     {
         try
         {
-            var result = await Handler(site).PerformAssertionAsync(new()
+            var result = await Handler(site, account).PerformAssertionAsync(new()
             {
                 HttpContext = context, AssertionState = state, CredentialJson = credential
             });
@@ -86,16 +87,16 @@ internal sealed class PasskeyService(AccountStore accounts, TimeProvider time)
         }
     }
 
-    // The credential ID that a refused answer names, so the browser can stop offering an unknown passkey.
-    public string? UnknownCredential(string credential)
+    // The credential ID that the browser's answer names, as text and decoded, or null when the answer is malformed.
+    public static (string Text, byte[] Id)? CredentialId(string credential)
     {
         try
         {
             using var document = JsonDocument.Parse(credential);
             return document.RootElement.ValueKind == JsonValueKind.Object &&
                 document.RootElement.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String &&
-                id.GetString() is { Length: > 0 and <= 1400 } text && Base64Url.IsValid(text) &&
-                accounts.FindByPasskey(Base64Url.DecodeFromChars(text)) == null ? text : null;
+                id.GetString() is { Length: > 0 and <= 1400 } text
+                    ? (text, Base64Url.DecodeFromChars(text)) : null;
         }
         catch (Exception e) when (Malformed(e))
         {
@@ -103,36 +104,44 @@ internal sealed class PasskeyService(AccountStore accounts, TimeProvider time)
         }
     }
 
-    // Protects the state while the browser holds it. It is valid once, for a short time and only
-    // together with the cookie of the sign-in page.
+    // Protects the state while the browser holds it. It is valid for one attempt, for a short time and
+    // only together with the cookie of the sign-in page.
     public string Seal(string state, string cookie)
     {
         string content = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(
             $"{(time.GetUtcNow() + ChallengeLifetime).ToUnixTimeSeconds()}\n{state}"));
-        return $"{content}.{Mac(content, cookie)}";
+        lock (gate) return $"{content}.{Mac(content, cookie)}";
     }
 
+    // Returns the state and marks it as used, whether the attempt succeeds or not.
     public string? Open(string sealedState, string cookie)
     {
         int dot = sealedState.IndexOf('.');
-        if (dot < 0 || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(sealedState[(dot + 1)..]),
-                Encoding.ASCII.GetBytes(Mac(sealedState[..dot], cookie))))
+        if (dot < 0)
             return null;
-        string[] parts = Encoding.UTF8.GetString(Base64Url.DecodeFromChars(sealedState.AsSpan(0, dot))).Split('\n', 2);
-        var expires = DateTimeOffset.FromUnixTimeSeconds(long.Parse(parts[0]));
         var now = time.GetUtcNow();
         lock (gate)
         {
-            foreach (var (key, _) in used.Where(pair => pair.Value < now).ToList())
-                used.Remove(key);
-            return expires > now && !used.ContainsKey(sealedState) ? parts[1] : null;
+            string mac = Mac(sealedState[..dot], cookie);
+            if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(sealedState[(dot + 1)..]), Encoding.ASCII.GetBytes(mac)))
+                return null;
+            string[] parts = Encoding.UTF8.GetString(Base64Url.DecodeFromChars(sealedState.AsSpan(0, dot))).Split('\n', 2);
+            var expires = DateTimeOffset.FromUnixTimeSeconds(long.Parse(parts[0]));
+            if (expires <= now || !used.TryAdd(mac, expires))
+                return null;
+            if (used.Count >= MaxUsed)
+            {
+                foreach (var (key, _) in used.Where(pair => pair.Value <= now).ToList())
+                    used.Remove(key);
+            }
+            if (used.Count >= MaxUsed)
+            {
+                // A new key ends every open challenge, so the used ones need no entry any more.
+                sealKey = RandomNumberGenerator.GetBytes(32);
+                used.Clear();
+            }
+            return parts[1];
         }
-    }
-
-    // Marks a sealed state as used. Returns false when another request used it first.
-    public bool Spend(string sealedState)
-    {
-        lock (gate) return used.TryAdd(sealedState, time.GetUtcNow() + ChallengeLifetime);
     }
 
     private string Mac(string content, string cookie) => Base64Url.EncodeToString(
@@ -142,8 +151,8 @@ internal sealed class PasskeyService(AccountStore accounts, TimeProvider time)
     private static bool Malformed(Exception e) => e is JsonException or FormatException or ArgumentException
         or CryptographicException or InvalidOperationException or OverflowException or PasskeyException;
 
-    private PasskeyHandler<Account> Handler(PasskeySite site) => new(
-        new UserManager<Account>(new Users(accounts), null!, null!, null!, null!, null!, null!, null!, null!),
+    private PasskeyHandler<Account> Handler(PasskeySite site, Account? known = null) => new(
+        new UserManager<Account>(new Users(accounts, known), null!, null!, null!, null!, null!, null!, null!, null!),
         Microsoft.Extensions.Options.Options.Create(new IdentityPasskeyOptions
         {
             ServerDomain = site.Domain,
@@ -156,17 +165,18 @@ internal sealed class PasskeyService(AccountStore accounts, TimeProvider time)
                 string.Equals(origin.Origin, site.Origin, StringComparison.OrdinalIgnoreCase))
         }));
 
-    // The account lookups that the passkey handler needs. Changes go through AccountStore instead.
-    private sealed class Users(AccountStore accounts) : IUserPasskeyStore<Account>
+    // The account lookups that the passkey handler needs. When the caller has already found the account
+    // of the passkey, no other account is read. Changes go through AccountStore instead.
+    private sealed class Users(AccountStore accounts, Account? known) : IUserPasskeyStore<Account>
     {
         public Task<Account?> FindByIdAsync(string userId, CancellationToken cancellationToken) =>
-            Task.FromResult(accounts.FindById(userId));
+            Task.FromResult(known == null ? accounts.FindById(userId) : known.Id == userId ? known : null);
 
         public Task<Account?> FindByNameAsync(string normalizedUserName, CancellationToken cancellationToken) =>
-            Task.FromResult(accounts.Find(normalizedUserName));
+            Task.FromResult(known == null ? accounts.Find(normalizedUserName) : known.Name == normalizedUserName ? known : null);
 
         public Task<Account?> FindByPasskeyIdAsync(byte[] credentialId, CancellationToken cancellationToken) =>
-            Task.FromResult(accounts.FindByPasskey(credentialId));
+            Task.FromResult(known == null ? accounts.FindByPasskey(credentialId) : known.OwnsPasskey(credentialId) ? known : null);
 
         public Task<string> GetUserIdAsync(Account user, CancellationToken cancellationToken) => Task.FromResult(user.Id);
 

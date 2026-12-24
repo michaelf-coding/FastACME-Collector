@@ -15,6 +15,7 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/fastacme-collector
 ExecStart=/opt/fastacme-collector/FastACME.Collector serve --data /var/lib/fastacme-collector --web-listen 127.0.0.1 --web-port 9443
 # Only the command line uses the management key. The folder is hidden when it exists at start.
+# The drop-in in docs/dashboard-actions.md clears this list. It has to repeat every other path added here.
 InaccessiblePaths=-/var/lib/fastacme-collector/management
 NoNewPrivileges=yes
 CapabilityBoundingSet=

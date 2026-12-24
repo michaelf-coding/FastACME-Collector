@@ -58,6 +58,7 @@ internal sealed record Account(string Name, string Id, string Role, string Epoch
     [JsonIgnore] public bool Administrator => Role == AdministratorRole;
     [JsonIgnore] public string? ConfirmedEmail => EmailConfirmed ? Email : null;
     [JsonIgnore] public bool HasSecondStep => Authenticator != null || Passkeys.Length > 0;
+    public bool OwnsPasskey(byte[] id) => Passkeys.Any(passkey => passkey.Id.AsSpan().SequenceEqual(id));
     // A new account is complete after it has a password of its own, a second step and recovery codes.
     [JsonIgnore] public bool Complete => Password != null && HasSecondStep && Recovery != null;
 }
@@ -69,13 +70,26 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
     public const int MaxAccounts = 200;
     public const int MaxPasskeys = 10;
     public const int MaxEmail = 254;
+    // The limit for security changes and, apart from it, for all other activity.
     private const int MaxActivity = 20;
+    // Changes that are mailed to the user. Other activity does not displace them from the list.
+    private static readonly HashSet<string> SecurityChanges =
+    [
+        "password-changed", "email-changed", "app-added", "app-removed", "passkey-added", "passkey-removed",
+        "recovery-created", "recovery-used", "user-reset", "user-disabled", "user-enabled", "role-changed"
+    ];
     // The password file of versions without accounts. Its content is the setup hash of the first account.
     private const string LegacyPasswordFile = "dashboard.sha256";
     // Kept apart from the account, so that an earlier version can still read the account file.
     private const string SetupLinkFile = "setup-link.json";
     public static readonly TimeSpan SetupLifetime = TimeSpan.FromDays(7);
     public static readonly TimeSpan SetupLinkLifetime = TimeSpan.FromMinutes(15);
+
+    // The passkeys in each account file. A file is read again after a change, also by another process.
+    private readonly Dictionary<string, ((DateTime Modified, long Length) Stamp, HashSet<string> Passkeys)> passkeyIndex =
+        new(StringComparer.Ordinal);
+
+    public static bool IsSecurityChange(string kind) => SecurityChanges.Contains(kind);
 
     public static bool IsName(string? name) => name is { Length: >= 1 and <= 32 } &&
         name.AsSpan().IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789._-") < 0 && name[0] is not ('.' or '-');
@@ -110,25 +124,53 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
         var accounts = new List<Account>();
         foreach (var name in Names().Order(StringComparer.Ordinal))
         {
-            try
-            {
-                if (Read(name) is { } account)
-                    accounts.Add(account);
-            }
-            catch (CollectorException)
-            {
-                // Describe reports the damaged file.
-            }
+            if (Readable(name) is { } account)
+                accounts.Add(account);
         }
         return accounts;
+    }
+
+    // The account, or null when its file is missing or damaged. Describe reports a damaged file.
+    private Account? Readable(string name)
+    {
+        try
+        {
+            return Read(name);
+        }
+        catch (CollectorException)
+        {
+            return null;
+        }
     }
 
     public Account? Find(string? name) => IsName(name) ? Read(name!) : null;
 
     public Account? FindById(string id) => List().FirstOrDefault(account => account.Id == id);
 
-    public Account? FindByPasskey(byte[] id) =>
-        List().FirstOrDefault(account => account.Passkeys.Any(passkey => passkey.Id.AsSpan().SequenceEqual(id)));
+    // Reads only the account that owns the passkey, or none when no account does.
+    public Account? FindByPasskey(byte[] id)
+    {
+        string key = Base64Url.EncodeToString(id);
+        string? owner = null;
+        lock (passkeyIndex)
+        {
+            var names = Names().ToHashSet(StringComparer.Ordinal);
+            foreach (string removed in passkeyIndex.Keys.Except(names).ToList())
+                passkeyIndex.Remove(removed);
+            foreach (string name in names)
+            {
+                var stamp = files.Stamp(FileName(name));
+                if (!passkeyIndex.TryGetValue(name, out var entry) || entry.Stamp != stamp)
+                {
+                    var known = Readable(name)?.Passkeys.Select(passkey => passkey.Key).ToHashSet(StringComparer.Ordinal) ?? [];
+                    passkeyIndex[name] = entry = (files.StableStamp(FileName(name), stamp), known);
+                }
+                if (entry.Passkeys.Contains(key))
+                    owner = name;
+            }
+        }
+        return owner != null && Readable(owner) is { } account && account.OwnsPasskey(id) ? account : null;
+    }
 
     // Password mode needs at least one account that can administer the dashboard.
     public bool HasAdministrator() => List().Any(account => account is { Administrator: true, Disabled: false });
@@ -322,8 +364,12 @@ internal sealed class AccountStore(StateFiles state, StateFiles files, TimeProvi
         AccountEvent[] activity = kind == "failure" && latest is { Kind: "failure" } && latest.Client == client &&
             now - latest.At < TimeSpan.FromHours(1)
                 ? [latest with { At = now, Count = latest.Count + 1 }, .. account.Activity.Skip(1)]
-                : [new(now, kind, client, agent, detail), .. account.Activity.Take(MaxActivity - 1)];
-        return account with { Activity = activity };
+                : [new(now, kind, client, agent, detail), .. account.Activity];
+        int changes = 0, others = 0;
+        return account with
+        {
+            Activity = [.. activity.Where(entry => (IsSecurityChange(entry.Kind) ? ++changes : ++others) <= MaxActivity)]
+        };
     }
 
     // Adds an entry to the recent activity of a stored account.

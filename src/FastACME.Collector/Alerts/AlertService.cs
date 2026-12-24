@@ -44,13 +44,6 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
     private const int MaxPendingEvents = 1000;
     private static readonly TimeSpan GiveUpAfter = TimeSpan.FromHours(24);
 
-    // Account activity that is mailed to the user. Sign-ins and new names are only listed in the profile.
-    private static readonly HashSet<string> SecurityChanges =
-    [
-        "password-changed", "email-changed", "app-added", "app-removed", "passkey-added", "passkey-removed",
-        "recovery-created", "recovery-used", "user-reset", "user-disabled", "user-enabled", "role-changed"
-    ];
-
     private readonly Dictionary<string, Queue<DateTimeOffset>> refusals = [];
     private Guid? recording;
     private byte[]? lastWritten;
@@ -182,7 +175,7 @@ internal sealed class AlertService(CollectorStore store, AlertStore alerts, IMai
                 var since = before.Address != null ? before.Latest : account.Activity
                     .Where(entry => entry.Kind == "email-confirmed").Select(entry => entry.At).Append(before.Latest).Max();
                 AlertEvent[] changes = [.. account.Activity
-                    .Where(entry => entry.At > since && SecurityChanges.Contains(entry.Kind))
+                    .Where(entry => entry.At > since && AccountStore.IsSecurityChange(entry.Kind))
                     .OrderBy(entry => entry.At).Select(Change)];
                 if (changes.Length > 0 && (before.Address ?? account.ConfirmedEmail) is { } address)
                     outbox.Add(new(address, changes, false, 0, now, now, account.Name));

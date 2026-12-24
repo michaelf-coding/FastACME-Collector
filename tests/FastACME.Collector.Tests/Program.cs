@@ -274,6 +274,14 @@ static void CheckUnits()
         api.Contains("IPAddressDeny=any") && api.Contains("IPAddressAllow=localhost"), "API unit access");
     Check(!collector.Any(line => line.StartsWith("IPAddress", StringComparison.Ordinal)), "collector unit network");
 
+    // The documented drop-in for access to the management key clears the hidden paths of the unit. It must
+    // hide every other one again.
+    string[] dropIn = [.. Unit("dashboard-actions.md").SkipWhile(line => line != "[Service]").TakeWhile(line => line != "```")];
+    const string hidden = "InaccessiblePaths=", management = "/var/lib/fastacme-collector/management";
+    Check(dropIn.Contains(hidden) && dropIn.Contains("ReadOnlyPaths=-" + management) &&
+        collector.Where(line => line.StartsWith(hidden, StringComparison.Ordinal) && line != hidden + "-" + management).All(dropIn.Contains) &&
+        !dropIn.Contains(hidden + "-" + management), "drop-in for access to the management key");
+
     var install = Unit("debian-postinst");
     int migrate = Array.FindIndex(install, line => line.Contains(" migrate --data"));
     int probe = Array.FindIndex(install, line => line.Contains(" setup --check --data"));
