@@ -71,16 +71,9 @@ internal sealed partial class CollectorStore
             var stamp = files.Stamp(name);
             if (!queueCache.TryGetValue(name, out var entry) || entry.Stamp != stamp)
             {
-                CommandQueue? fresh;
-                try
-                {
-                    fresh = ReadQueue(id);
+                var fresh = ReadableQueue(id);
+                if (fresh != null)
                     fresh = fresh with { Commands = [.. fresh.Commands.OrderBy(c => c.Sequence)] };
-                }
-                catch (CollectorException)
-                {
-                    fresh = null;
-                }
                 if (queueCache.Count >= 4096)
                     queueCache.Clear();
                 queueCache[name] = entry = (files.StableStamp(name, stamp), fresh);

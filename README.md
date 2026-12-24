@@ -90,7 +90,7 @@ Verify client IDs and the dashboard certificate fingerprint. If you [update pair
 
 ## Read the dashboard
 
-Rows appear in expiry order. Red marks expired certificates, amber marks certificates expiring within a month and green marks the rest. The page refreshes every 60 seconds and switches to cards on narrow screens.
+Rows appear in expiry order. Red marks expired certificates, amber marks certificates that expire soon and green marks the rest. A certificate expires soon when a month is left, or a quarter of its lifetime if the host reports [renewal results](docs/protocol.md#last-renewal) and that is less. The page refreshes every 60 seconds and switches to cards on narrow screens.
 
 **Client** identifies the host by its paired ID and optional label, so you can distinguish hosts reporting the same website. The API returns these values as `clientId` and `clientLabel`.
 

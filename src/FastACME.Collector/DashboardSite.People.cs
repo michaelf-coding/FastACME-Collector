@@ -240,7 +240,8 @@ internal sealed partial class DashboardSite
             switch (action)
             {
                 case "role":
-                    Accounts.SetRole(name, user.Administrator ? Account.ViewerRole : Account.AdministratorRole);
+                    // The wanted role, so that a repeated or concurrent request does not switch it back.
+                    Accounts.SetRole(name, form.GetValueOrDefault("role") ?? "");
                     Administered(context, visitor, "role-changed", name);
                     break;
                 case "disable" or "enable":

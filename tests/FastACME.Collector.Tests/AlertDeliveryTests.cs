@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text.Json;
 using FastACME.Collector;
 using FastACME.Collector.Alerts;
@@ -73,6 +77,8 @@ internal static class AlertDeliveryTests
     {
         await AlertCompatibilityTests.Run(Path.Combine(data, "compatibility"));
         await Retry(Path.Combine(data, "retry"));
+        await Deadline(Path.Combine(data, "deadline"));
+        await RelayCertificate(Path.Combine(data, "relay"));
         await HourlyLimit(Path.Combine(data, "hourly"));
         await CoalescedRetry(Path.Combine(data, "coalesced"));
         await Capacity(Path.Combine(data, "capacity"));
@@ -115,6 +121,52 @@ internal static class AlertDeliveryTests
         Test.Check(fixture.Calls.Skip(1).Any(m => m.To == Ops && m.Text.Contains("fresh") &&
             !m.Text.Contains("recent")) && fixture.Calls.Any(m => m.To == Backup && m.Text.Contains(Ops)),
             "restart delivers the fresh expiry and the failure notice separately");
+    }
+
+    // The 24 hours count from the first failed attempt, not from the time the alert was queued.
+    private static async Task Deadline(string data)
+    {
+        var fixture = new Fixture(data, Ops, Backup);
+        var now = fixture.Time.Now;
+        fixture.SaveLegacy([new(Ops, [Expiry("held", now.AddHours(-30))], false, 0, now.AddHours(-30), now)]);
+        fixture.OnSend = to => { if (to == Ops) throw new IOException("mailbox unavailable"); };
+        await fixture.Tick();
+        Test.Check(fixture.Runtime.Outbox is [{ To: Ops, Attempts: 1 } first] && first.Created == now,
+            "mail that waited for a day survives its first failure");
+        fixture.Time.Now = now.AddHours(23);
+        await fixture.Tick();
+        Test.Check(fixture.Runtime.Outbox is [{ To: Ops, Attempts: 2 } second] && second.Created == now, "retry within the day");
+        fixture.Time.Now = now.AddHours(25);
+        await fixture.Tick();
+        Test.Check(fixture.Runtime.Outbox is [{ To: Backup, Events: [{ Type: "delivery-failed" }] }], "dropped a day after the first failure");
+    }
+
+    // The stored error names the reason why a relay certificate was refused.
+    private static async Task RelayCertificate(string data)
+    {
+        var store = new CollectorStore(data);
+        store.Initialize(0);
+        using var certificate = store.LoadCertificate();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var relay = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync();
+            await using var stream = new SslStream(socket.GetStream());
+            try { await stream.AuthenticateAsServerAsync(certificate); }
+            catch (Exception e) when (e is AuthenticationException or IOException) { }
+        });
+        var smtp = new SmtpSettings("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, SmtpSecurity.Tls, "alerts@example.net");
+        string error = "";
+        try
+        {
+            await new SmtpTransport().SendAsync(smtp, null, AlertMail.Test(AlertSettings.Default with { Smtp = smtp }, Ops), default);
+        }
+        catch (Exception e) { error = AlertService.Describe(e); }
+        await relay;
+        Test.Check(error.StartsWith("SslHandshakeException: The server's SSL certificate could not be validated") &&
+            error.Contains("Pin the relay certificate"), "relay certificate error: " + error);
+        Test.Check(AlertService.Describe(new IOException("first\r\nsecond")) == "IOException: first second", "other errors stay on one line");
     }
 
     private static async Task HourlyLimit(string data)

@@ -23,6 +23,8 @@ internal sealed partial class CollectorStore
     public const int DefaultDays = 730;
     public const int MaxDays = 825; // Apple platforms reject server certificates valid for longer.
     private const string PreferencesFile = "settings.json";
+    private const int MaxNames = 32;
+    private static readonly string[] LoopbackNames = ["localhost", "127.0.0.1", "::1"];
     private const string PendingModeFile = "dashboard-mode-pending";
     private const string NextCertificateFile = "dashboard-next.pfx";
     private const string PendingKeyFile = "dashboard-pending.key";
@@ -47,17 +49,35 @@ internal sealed partial class CollectorStore
     {
         try
         {
-            if (!files.Exists(PreferencesFile))
-                return new("local");
-            var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile),
-                JsonSerializerOptions.Strict);
-            return preferences?.DashboardAuth == "local" ? new("local", DashboardOrigin: preferences.DashboardOrigin)
-                : new("password", preferences is { DashboardAuth: "password", DashboardActions: true },
-                    preferences?.DashboardOrigin);
+            return StoredPreferences();
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
             return new("password"); // Fail closed when the stored modes cannot be read: password, no actions.
+        }
+    }
+
+    private Preferences StoredPreferences()
+    {
+        if (!files.Exists(PreferencesFile))
+            return new("local");
+        var preferences = JsonSerializer.Deserialize<Preferences>(files.Read(PreferencesFile), JsonSerializerOptions.Strict)
+            ?? throw new JsonException();
+        return preferences.DashboardAuth == "local" ? new("local", DashboardOrigin: preferences.DashboardOrigin)
+            : new("password", preferences is { DashboardAuth: "password", DashboardActions: true }, preferences.DashboardOrigin);
+    }
+
+    // The settings that a change starts from. Saving over a file that cannot be read would lose the others.
+    private Preferences PreferencesToChange()
+    {
+        try
+        {
+            return StoredPreferences();
+        }
+        catch (JsonException)
+        {
+            throw new CollectorException("Invalid dashboard settings. Restore state/settings.json from backup, or delete it " +
+                "and set the access mode, dashboard actions and dashboard address again.");
         }
     }
 
@@ -113,7 +133,7 @@ internal sealed partial class CollectorStore
         using var guard = files.Lock();
         if (mode == "password" && !Accounts.HasAdministrator())
             throw new CollectorException("Run setup to create the first administrator before selecting password mode.");
-        var current = ReadPreferences();
+        var current = PreferencesToChange();
         if (mode == "local" && current.DashboardActions)
             throw new CollectorException("Dashboard actions need password mode. Run dashboard-actions off first.");
         WritePreferences(current with { DashboardAuth = mode }, choseMode: true);
@@ -124,6 +144,7 @@ internal sealed partial class CollectorStore
     public (string Address, string? User) SetUpDashboard()
     {
         ReadIdentity();
+        PreferencesToChange(); // Fail before creating a setup link.
         string address = DashboardLaunch.Resolve(Origin, DashboardAddress() ?? DefaultDashboardAddress);
         if (!Accounts.NeedsSetup())
         {
@@ -141,7 +162,7 @@ internal sealed partial class CollectorStore
     {
         ReadIdentity();
         using var guard = files.Lock();
-        var current = ReadPreferences();
+        var current = PreferencesToChange();
         if (enabled && (current.DashboardAuth != "password" || !Accounts.HasAdministrator()))
             throw new CollectorException(
                 "Dashboard actions need password mode and an administrator. Run setup first.");
@@ -157,7 +178,7 @@ internal sealed partial class CollectorStore
                 "name and without a path. Passkeys do not work with IP addresses.");
         ReadIdentity();
         using var guard = files.Lock();
-        WritePreferences(ReadPreferences() with { DashboardOrigin = normal });
+        WritePreferences(PreferencesToChange() with { DashboardOrigin = normal });
         return normal;
     }
 
@@ -399,7 +420,7 @@ internal sealed partial class CollectorStore
         X509Extension alternatives;
         try
         {
-            alternatives = AlternativeNames(["localhost", "127.0.0.1", "::1", .. names]).Build();
+            alternatives = AlternativeNames([.. LoopbackNames, .. names], MaxNames + LoopbackNames.Length).Build();
         }
         catch (CollectorException e) when (inherited)
         {
@@ -421,12 +442,12 @@ internal sealed partial class CollectorStore
         return certificate.Export(X509ContentType.Pfx);
     }
 
-    private static SubjectAlternativeNameBuilder AlternativeNames(IEnumerable<string> names)
+    private static SubjectAlternativeNameBuilder AlternativeNames(IEnumerable<string> names, int limit = MaxNames)
     {
         var builder = new SubjectAlternativeNameBuilder();
         var distinct = names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (distinct.Length > 35)
-            throw new CollectorException("Provide at most 32 names.");
+        if (distinct.Length > limit)
+            throw new CollectorException($"Provide at most {MaxNames} names.");
         foreach (string name in distinct)
         {
             if (IPAddress.TryParse(name, out var address))
@@ -508,7 +529,7 @@ internal sealed partial class CollectorStore
             TrackWindowsKeys();
             var now = time.GetUtcNow();
             if (pfx != null)
-                Sort(candidate, now);
+                Sort(candidate);
             string? warning = Validate(candidate, now);
             byte[] identity = candidate.Export(X509ContentType.Pfx)!;
             CheckIdentity(identity);
@@ -582,49 +603,73 @@ internal sealed partial class CollectorStore
             throw new CollectorException("The leaf certificate has no subject alternative name.");
 
         // Each provided certificate must be the verified issuer of the one before it.
-        using var chain = Chain(candidate, now);
-        const X509ChainStatusFlags tolerated = X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain;
-        if (chain.ChainElements.Count < candidate.Count ||
-            candidate.Where((c, i) => !chain.ChainElements[i].Certificate.RawData.AsSpan().SequenceEqual(c.RawData)).Any() ||
-            chain.ChainElements.Take(candidate.Count).Any(e => e.ChainElementStatus.Any(s => (s.Status & ~tolerated) != 0)))
+        if (!candidate.Zip(candidate.Skip(1)).All(pair => IsNext(pair.First, pair.Second)) ||
+            !Enumerable.Range(1, candidate.Count - 1).All(i => MayIssue(candidate, i)) || !Acceptable(candidate, now))
             throw new CollectorException(
                 "The chain is not valid. Provide the leaf first, then each issuing certificate in order, all currently valid.");
 
         var warnings = new List<string>();
-        if (leaf.NotAfter.ToUniversalTime() < now.UtcDateTime.AddDays(30))
+        if (TimeSpan.FromDays(30).Within(leaf.NotAfter.ToUniversalTime(), now, leaf.Lifetime()))
             warnings.Add("Warning: the certificate expires within 30 days.");
         if (!names.Contains("localhost", StringComparer.OrdinalIgnoreCase))
             warnings.Add("Warning: the certificate does not cover localhost. Loopback access will show a name mismatch.");
         return warnings.Count == 0 ? null : string.Join(Environment.NewLine, warnings);
     }
 
-    // Builds the path from the leaf using only the provided certificates and local stores.
-    private static X509Chain Chain(X509Certificate2Collection candidate, DateTimeOffset now)
+    // Checks the constraints of a provided issuer. The platform check below cannot replace this,
+    // because the platform may build a path that leaves the certificate out.
+    private static bool MayIssue(X509Certificate2Collection candidate, int index)
     {
-        var chain = new X509Chain();
+        var issuer = candidate[index];
+        var constraints = issuer.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+        var usage = issuer.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+        // Self-issued certificates do not count toward the path length (RFC 5280, section 4.2.1.9).
+        int intermediates = candidate.Skip(1).Take(index - 1).Count(c => !SelfIssued(c));
+        // Older self-signed roots may have no basic constraints.
+        return (constraints?.CertificateAuthority ?? SelfIssued(issuer)) &&
+            (constraints is not { HasPathLengthConstraint: true } || intermediates <= constraints.PathLengthConstraint) &&
+            (usage == null || usage.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign));
+    }
+
+    // Lets the platform check the remaining constraints along the path. The platform may build another
+    // valid path than the one provided, for example when its stores hold a root that the file contains as
+    // a cross-signed certificate, so only the provided certificates count. Trust is not checked: the
+    // system roots are left out, which keeps the result the same on every host.
+    private static bool Acceptable(X509Certificate2Collection candidate, DateTimeOffset now)
+    {
+        const X509ChainStatusFlags tolerated = X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain;
+        using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         chain.ChainPolicy.DisableCertificateDownloads = true;
         chain.ChainPolicy.VerificationTime = now.UtcDateTime;
         chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.ExtraStore.AddRange(candidate);
         chain.Build(candidate[0]);
-        return chain;
+        return chain.ChainElements.Count > 0 && !chain.ChainElements
+            .Where(e => candidate.Any(c => c.RawData.AsSpan().SequenceEqual(e.Certificate.RawData)))
+            .Any(e => e.ChainElementStatus.Any(s => (s.Status & ~tolerated) != 0));
     }
+
+    // A self-signed certificate ends the path.
+    private static bool IsNext(X509Certificate2 certificate, X509Certificate2 issuer) =>
+        !SelfIssued(certificate) && CertificateSignature.IssuedBy(certificate, issuer);
+
+    private static bool SelfIssued(X509Certificate2 certificate) =>
+        certificate.SubjectName.RawData.AsSpan().SequenceEqual(certificate.IssuerName.RawData);
 
     // PKCS#12 files define no order, so issuers are sorted from the leaf upward.
     // Certificates outside the path stay at the end and fail validation.
-    private static void Sort(X509Certificate2Collection candidate, DateTimeOffset now)
+    private static void Sort(X509Certificate2Collection candidate)
     {
-        using var chain = Chain(candidate, now);
-        int next = 1;
-        foreach (var element in chain.ChainElements.Skip(1))
+        for (int next = 1; next < candidate.Count; ++next)
         {
-            var match = candidate.Skip(next)
-                .FirstOrDefault(c => c.RawData.AsSpan().SequenceEqual(element.Certificate.RawData));
-            if (match == null)
+            // A cross-signed root goes before the self-signed root of the same name.
+            var issuer = candidate.Skip(next).Where(c => IsNext(candidate[next - 1], c)).OrderBy(SelfIssued).FirstOrDefault();
+            if (issuer == null)
                 break;
-            candidate.Remove(match);
-            candidate.Insert(next++, match);
+            candidate.Remove(issuer);
+            candidate.Insert(next, issuer);
         }
     }
 
@@ -639,7 +684,7 @@ internal sealed partial class CollectorStore
             string? warning = null;
             if (revalidateAt is { } now)
             {
-                Sort(identity, now);
+                Sort(identity);
                 warning = Validate(identity, now);
             }
             Handshake(identity);

@@ -292,6 +292,9 @@ internal static partial class DashboardPages
             "enable" => ($"Enable {user.Name}?", "The user can sign in again with the same password and second step.", "Enable user"),
             _ => ($"Remove {user.Name}?", "The account and its sign-in settings are deleted. This cannot be undone.", "Remove user")
         };
-        return Ask(view, title, message, "/settings/users/change", button, "/settings/users", ("user", user.Name), ("do", action));
+        (string, string)[] role = action != "role" ? []
+            : [("role", user.Administrator ? Account.ViewerRole : Account.AdministratorRole)];
+        return Ask(view, title, message, "/settings/users/change", button, "/settings/users",
+            [("user", user.Name), ("do", action), .. role]);
     }
 }
