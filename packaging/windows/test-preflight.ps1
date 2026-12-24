@@ -15,6 +15,8 @@ function Assert-Check([bool] $condition, [string] $name) {
 
 $prepare = [regex]::Match($setup, '(?s)function PrepareToInstall.*?end;').Value
 Assert-Check ($prepare -match '(?s)ResolveDataDirectory.*ProtectFolder.*CloseTray.*StopService') 'resolve the data path and protect the program folder before stopping the service'
+$protect = [regex]::Match($setup, '(?s)function ProtectFolder.*?\nend;').Value
+Assert-Check ($protect -match 'not CreateProgramFolder\(Folder\)' -and $protect -notmatch '(?i)\bCreateDir\(|icacls') 'create the program folder with its final permissions'
 Assert-Check ($setup -match 'Tasks: tray; Check: InstallSucceeded' -and $setup -match 'postinstall .*Check: DashboardReady') 'gate both launch actions'
 Assert-Check ([regex]::Matches($setup, 'setup --check --data').Count -eq 1 -and $setup -notmatch 'not SetupNeeded') 'probe once and distinguish failure from readiness'
 Assert-Check ($state -match 'CommandLineToArgvW\(ImagePath, Count\)' -and $setup -match 'Result := ServiceDataDirectory\(ImagePath\)') 'use Windows argument boundaries'
