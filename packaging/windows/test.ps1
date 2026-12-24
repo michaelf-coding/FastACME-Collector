@@ -10,7 +10,9 @@ upgrade before the candidate reinstall, pass a verified previous release install
 param(
     [Parameter(Mandatory)] [string] $Installer,
     [string] $Logs = (Join-Path ([IO.Path]::GetTempPath()) 'fastacme-collector-installer-test'),
-    [string] $PreviousInstaller
+    [string] $PreviousInstaller,
+    # Check that the installed programs are signed by the publisher of the installer.
+    [switch] $Signed
 )
 
 $ErrorActionPreference = 'Stop'
@@ -124,6 +126,13 @@ if ($PreviousInstaller) {
 if ((Invoke-Setup $Installer 'install.log') -ne 0) { throw 'Candidate installation failed.' }
 Assert-CollectorTestData $data $marker
 Assert-InstalledVersion $Installer
+if ($Signed) {
+    $publisher = (Get-AuthenticodeSignature -LiteralPath $Installer).SignerCertificate.Subject
+    foreach ($file in $collector, $tray, (Join-Path $app 'FastACME.Collector.dll'), (Join-Path $app 'unins000.exe')) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $file
+        Check ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -eq $publisher) "$(Split-Path $file -Leaf) is signed"
+    }
+}
 Check (((icacls $app) -join "`n") -notmatch 'BUILTIN\\Users:\S*\((F|M|W|[^)]*\bG[WA]\b[^)]*)\)') 'users cannot change the default program folder'
 if ($PreviousInstaller) { Test-Upgrade $previousIdentity $previousService.PathName }
 $installed = Get-CimInstance Win32_Service -Filter "Name='$service'"

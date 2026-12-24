@@ -35,6 +35,7 @@ def patterns(product, version):
             (rf"FastACME\.v{v}\.{rid}\.trimmed\.zip", "trimmed"),
             (rf"(?P<plugin>plugin(\.[a-z0-9]+)+)\.v{v}\.zip", "plugin"),
             (rf"FastACME\.{v}\.nupkg", None),
+            (rf"FastACME\.v{v}\.(win-x64|win-arm64)-setup\.exe", None),
         ]
     return ignored + [
         (rf"FastACME-Collector\.v{v}\.(?P<rid>linux-x64)\.tar\.gz", "archive"),

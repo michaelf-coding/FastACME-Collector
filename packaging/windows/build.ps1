@@ -6,6 +6,9 @@ Builds the Windows installer from a published win-x64 directory.
 Use -TestWizard on the disposable CI host to check the setup UI and service path parser.
 The fixture shares the installer code without installing the Collector or registering services.
 
+To sign the uninstaller too, run the script with -UninstallerDir and -UninstallerOnly, sign the
+.e32 file that it writes there and run it again with -UninstallerDir only. See signing.ps1.
+
 Requires Inno Setup 6 (https://jrsoftware.org/isdl.php). The directory must contain the
 self-contained collector and the tray application, published into the same folder:
 
@@ -17,7 +20,9 @@ param(
     [Parameter(Mandatory)] [string] $Source,
     [Parameter(Mandatory)] [string] $Version,
     [Parameter(Mandatory)] [string] $Output,
-    [switch] $TestWizard
+    [switch] $TestWizard,
+    [string] $UninstallerDir,
+    [switch] $UninstallerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,8 +60,20 @@ if ($TestWizard) {
     )
     if ($check.ExitCode -ne 0) { throw "Wizard checks failed with exit code $($check.ExitCode)." }
 }
-& $compiler /Qp "/DAppVersion=$Version" "/DFileVersion=$fileVersion" "/DSourceDir=$Source" "/DOutputDir=$Output" `
-    (Join-Path $PSScriptRoot 'collector.iss')
+$options = "/DAppVersion=$Version", "/DFileVersion=$fileVersion", "/DSourceDir=$Source", "/DOutputDir=$Output"
+if ($UninstallerDir) {
+    $UninstallerDir = (New-Item -ItemType Directory -Force -Path $UninstallerDir).FullName
+    $options += "/DSignedUninstallerDir=$UninstallerDir"
+}
+& $compiler /Qp @options (Join-Path $PSScriptRoot 'collector.iss')
+if ($UninstallerOnly) {
+    # The compiler writes the uninstaller and stops, because it is not signed yet.
+    if ($LASTEXITCODE -eq 0 -or -not (Test-Path (Join-Path $UninstallerDir '*.e32'))) {
+        throw 'Inno Setup did not write an uninstaller to sign.'
+    }
+    $global:LASTEXITCODE = 0
+    return
+}
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup failed with exit code $LASTEXITCODE."
 }

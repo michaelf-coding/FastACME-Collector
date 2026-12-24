@@ -92,10 +92,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Publishing $project failed." }
           }
           Copy-Item LICENSE, README.md out/win-x64
-          packaging/windows/build.ps1 -Source out/win-x64 -Version $version.Trim() -Output out/release -TestWizard
+          packaging/windows/test-signing.ps1 -Source out/win-x64 -Version $version.Trim() -Output out/release
       - name: Install, upgrade and uninstall
         shell: pwsh
-        run: packaging/windows/test.ps1 -Installer (Get-Item out/release/*-setup.exe).FullName -Logs out/logs
+        run: packaging/windows/test.ps1 -Installer (Get-Item out/release/*-setup.exe).FullName -Logs out/logs -Signed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
