@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using FastACME.Collector;
+using FastACME.Updates;
 
 // Windows service support, the service log and the names shared with the installers.
 internal static class ServiceTests
@@ -15,7 +16,10 @@ internal static class ServiceTests
         Arguments(directory);
         Log(Directory.CreateDirectory(Path.Combine(directory, "logs")).FullName);
         if (OperatingSystem.IsWindows())
+        {
             Access(Directory.CreateDirectory(Path.Combine(directory, "access")).FullName);
+            Program(Directory.CreateDirectory(Path.Combine(directory, "program")));
+        }
     }
 
     private static void Check(bool passed, string name) => Test.Check(passed, name);
@@ -38,7 +42,8 @@ internal static class ServiceTests
         string installer = Resource("installer.iss");
         Check(installer.Contains($"#define ServiceName \"{FolderTrust.ServiceName}\"") &&
             installer.Contains("--windows-service") && installer.Contains("service-access --data") &&
-            installer.Contains($"ValueName: \"{Options.DataVariable}\""), "installer uses the collector's names");
+            installer.Contains($"ValueName: \"{Options.DataVariable}\"") &&
+            installer.Contains($"#define FolderRefusedExitCode \"{ProgramFolder.ExitCode}\""), "installer uses the collector's names");
         Check(installer.Contains("#define SetupNeededExitCode \"3\"") && installer.Contains("setup --check --data") &&
             Resource("debian-postinst").Contains("setup --check --data") && Resource("tray-actions.cs").Contains($"\"{DashboardSite.SetupLinkPath}\"") &&
             Options.Parse(["setup", "--check", "--data", directory]).Check, "installers and tray use the setup command");
@@ -48,6 +53,7 @@ internal static class ServiceTests
             "the tray uses the interactive update command without --yes");
         Check(Resource("debian-command").Contains(Options.DataVariable) &&
             Resource("debian-postinst").Contains("unit=fastacme-collector.service"), "Debian package names");
+        Check(OperatingSystem.IsWindows() || ProgramFolder.Problem(new("deb", directory, directory)) == null, "the folder check is for Windows");
     }
 
     private static void Arguments(string directory)
@@ -197,5 +203,89 @@ internal static class ServiceTests
         Reject(() => new CollectorStore(directory).Settings(), "folder readable by other users");
         store.GrantServiceAccess();
         Check(new CollectorStore(directory).Settings().Port == 51877, "service access restores private folders");
+    }
+
+    // Only administrators may change the program folder and everything in it.
+    [SupportedOSPlatform("windows")]
+    private static void Program(DirectoryInfo folder)
+    {
+        if (!Environment.IsPrivilegedProcess)
+        {
+            Console.WriteLine("SKIP program folder checks (requires an elevated prompt)");
+            return;
+        }
+        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        void Protect(params FileSystemAccessRule[] more)
+        {
+            var acl = new DirectorySecurity();
+            acl.SetAccessRuleProtection(true, false);
+            acl.SetOwner(administrators);
+            foreach (var rule in (FileSystemAccessRule[])
+                [
+                    new(administrators, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow),
+                    new(system, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow),
+                    new(users, FileSystemRights.ReadAndExecute, all, PropagationFlags.None, AccessControlType.Allow), .. more
+                ])
+                acl.AddAccessRule(rule);
+            folder.SetAccessControl(acl);
+        }
+        string? Refused() => ProgramFolder.UnprotectedEntry(folder.FullName);
+
+        Protect();
+        var inner = folder.CreateSubdirectory("updates");
+        var file = new FileInfo(Path.Combine(inner.FullName, "result.json"));
+        File.WriteAllText(file.FullName, "{}");
+        foreach (var entry in new FileSystemInfo[] { inner, file })
+            SetOwner(entry, administrators);
+        Check(Refused() == null, "program folder of administrators");
+        Protect(new FileSystemAccessRule(users, FileSystemRights.WriteData, AccessControlType.Deny),
+            new FileSystemAccessRule(new SecurityIdentifier("S-1-3-0"), FileSystemRights.FullControl, all, PropagationFlags.InheritOnly, AccessControlType.Allow));
+        Check(Refused() == null, "deny rules and rules for the owner");
+        foreach (var right in new[] { FileSystemRights.WriteData, FileSystemRights.AppendData, FileSystemRights.Delete,
+            FileSystemRights.DeleteSubdirectoriesAndFiles, FileSystemRights.ChangePermissions, FileSystemRights.TakeOwnership })
+        {
+            Protect(new FileSystemAccessRule(users, right, AccessControlType.Allow));
+            Check(Refused() == folder.FullName, $"other accounts have the right {right}");
+        }
+        Protect(new FileSystemAccessRule(users, FileSystemRights.Modify, all, PropagationFlags.InheritOnly, AccessControlType.Allow));
+        Check(Refused() == folder.FullName, "other accounts can change new files");
+        Protect(new FileSystemAccessRule(new SecurityIdentifier(FolderTrust.ServiceAccount), FileSystemRights.Modify, AccessControlType.Allow));
+        Check(Refused() == folder.FullName, "the collector service cannot change its program");
+
+        Protect();
+        var open = file.GetAccessControl();
+        open.AddAccessRule(new(users, FileSystemRights.WriteData, AccessControlType.Allow));
+        file.SetAccessControl(open);
+        Check(Refused() == file.FullName, "one file that other accounts can change");
+        file.Delete();
+        Check(Refused() == null, "without that file");
+        SetOwner(inner, WindowsIdentity.GetCurrent().User!);
+        Check(Refused() == inner.FullName, "folder of another owner");
+        SetOwner(inner, administrators);
+        Check(ProgramFolder.Problem(new("installer", folder.FullName, inner.FullName)) is { } reason && reason.Contains("docs/deployment.md"),
+            "folders above the program count");
+        string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        Check(ProgramFolder.InProgramFiles(Path.Combine(programs, "FastACME-Collector")) && !ProgramFolder.InProgramFiles(programs + "-other\\x") &&
+            !ProgramFolder.InProgramFiles(Path.Combine(programs, "..", "x")), "Program Files");
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void SetOwner(FileSystemInfo entry, SecurityIdentifier owner)
+    {
+        if (entry is FileInfo file)
+        {
+            var acl = new FileSecurity();
+            acl.SetOwner(owner);
+            file.SetAccessControl(acl);
+        }
+        else
+        {
+            var acl = new DirectorySecurity();
+            acl.SetOwner(owner);
+            ((DirectoryInfo)entry).SetAccessControl(acl);
+        }
     }
 }

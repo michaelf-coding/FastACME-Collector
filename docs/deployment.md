@@ -81,7 +81,7 @@ Each release includes `FastACME-Collector.v1.5.0.win-x64-setup.exe` for 64-bit W
 
 Setup performs these steps.
 
-1. Installs the collector and the tray application in `C:\Program Files\FastACME-Collector`.
+1. Installs the collector and the tray application in `C:\Program Files\FastACME-Collector` or the [folder you choose](#installation-folder).
 2. Creates the collector keys in `C:\ProgramData\FastACME-Collector` with a random UDP reporting port, unless the directory already holds a collector.
 3. Registers the **FastACME Collector** service, named `FastACMECollector`. It runs `serve` when Windows starts, under its own unprivileged account `NT SERVICE\FastACMECollector`, and restarts after a failure.
 4. Restricts the data directory to that account, SYSTEM and Administrators. The service account has no access to the `management` folder unless you [let the dashboard sign requests](dashboard-actions.md#windows-service).
@@ -90,6 +90,20 @@ Setup performs these steps.
 7. Registers the **FastACME Collector Update** service, named `FastACMECollectorUpdate`. It runs as SYSTEM, starts only on request and [installs updates](#install-an-update). Administrators and the collector service may start it.
 
 When offered, **Create the administrator account in the browser** is selected by default. Clear it before choosing **Finish** to keep your current access mode and dashboard actions setting. The selected option opens a link that works once, where you choose a password and a [second step](sign-in.md#set-up-the-first-administrator). An unattended installation skips this. Choose **Set up sign-in** in the menu of the tray icon afterwards.
+
+### Installation folder
+
+Only administrators may be able to change the program files, because the update service runs from the same folder. Windows protects `C:\Program Files`. If you choose another folder, it must be new or empty. Setup then gives full control to SYSTEM and Administrators and read access to Users.
+
+Setup does not start the service, and the update service refuses to install an update, if another account owns or can change the program folder, a file in it or a folder above it. A folder that is a link is refused too. The setup log or the result of the update names the first folder or file that fails. Folders directly below the root of a local NTFS drive, such as `D:\FastACME-Collector`, pass the check with the default permissions of the drive.
+
+To repair an existing installation, either remove the collector, keep its data and install it again in `C:\Program Files`, or limit the folder that fails. For the program folder, run these commands in an elevated command prompt and then run Setup again.
+
+```bat
+icacls "D:\Apps\FastACME-Collector" /setowner *S-1-5-32-544 /t
+icacls "D:\Apps\FastACME-Collector" /reset /t
+icacls "D:\Apps\FastACME-Collector" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX
+```
 
 ### Tray icon
 
@@ -128,7 +142,7 @@ The firewall rule accepts reports from any address on domain and private network
 Set-NetFirewallRule -DisplayName 'FastACME Collector reports' -RemoteAddress 10.0.0.0/24
 ```
 
-For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log. Exit code 10 means the program files are installed but service configuration, startup or the administrator check failed. Review the setup log. The failure page offers no dashboard or account launch.
+For an unattended installation, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` to the installer command. `/MERGETASKS="!firewall"` skips the firewall rule, `/MERGETASKS="!tray"` skips the tray icon at sign-in and `/LOG=setup.log` writes a log. `/DIR="D:\FastACME-Collector"` selects another [installation folder](#installation-folder). Exit code 10 means the program files are installed but service configuration, startup, the administrator check or the check of the installation folder failed. Review the setup log. The failure page offers no dashboard or account launch.
 
 ### Upgrade or remove the Windows installation
 
