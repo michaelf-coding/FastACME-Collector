@@ -8,6 +8,7 @@
 #define FirewallRule "FastACME Collector reports"
 #define ServiceFailedExitCode "10"
 #define SetupNeededExitCode "3"
+#define FolderRefusedExitCode "4"
 #define AppGuid "{B1C9A3D4-5E7F-4A26-9D30-6F2C8E41A7B5}"
 #define Repository "https://github.com/michaelf-coding/FastACME-Collector"
 
@@ -210,6 +211,39 @@ begin
     Result := {#ServiceFailedExitCode};
 end;
 
+function Contains(const Parent, Folder: String): Boolean;
+begin
+  Result := Pos(Uppercase(AddBackslash(Parent)), Uppercase(AddBackslash(Folder))) = 1;
+end;
+
+// Windows protects Program Files. Anywhere else a new folder inherits the access of its drive, so Setup
+// limits it to administrators before it copies files. An existing installation keeps its access, which the
+// service-access command checks. Returns an error message or nothing.
+function ProtectFolder(const Folder: String): String;
+var
+  Installed, Icacls: String;
+begin
+  Result := '';
+  if Contains(ExpandConstant('{commonpf64}'), Folder) or Contains(ExpandConstant('{commonpf32}'), Folder) then
+    Exit;
+  if RegQueryStringValue(HKLM, UninstallKey, 'Inno Setup: App Path', Installed) and
+     (CompareText(AddBackslash(Installed), AddBackslash(Folder)) = 0) then
+    Exit;
+  if DirExists(Folder) and not RemoveDir(Folder) then
+  begin
+    Result := 'The folder ' + Folder + ' is not empty. Choose a new folder or one inside ' +
+      ExpandConstant('{commonpf64}') + '.';
+    Exit;
+  end;
+  Icacls := System32('icacls.exe');
+  if not ForceDirectories(ExtractFileDir(Folder)) or not CreateDir(Folder) or
+     (RunTool(Icacls, '"' + Folder + '" /setowner *S-1-5-32-544') <> 0) or
+     (RunTool(Icacls, '"' + Folder + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F ' +
+       '*S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX') <> 0) then
+    Result := 'Setup could not limit the folder ' + Folder + ' to administrators. Choose a folder inside ' +
+      ExpandConstant('{commonpf64}') + '.';
+end;
+
 procedure CloseTray(const Directory: String);
 var
   Tray: String;
@@ -234,7 +268,9 @@ begin
     'Set --data to one absolute local directory in its command line and quote paths containing spaces.';
   if InstallData = '' then
     Exit;
-  Result := '';
+  Result := ProtectFolder(RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue)));
+  if Result <> '' then
+    Exit;
   CloseTray(WizardDirValue);
   StopService;
 end;
@@ -271,7 +307,7 @@ end;
 procedure ConfigureService;
 var
   Collector, Data, Sc: String;
-  CheckCode: Integer;
+  AccessCode, CheckCode: Integer;
 begin
   InstallResult := irFailed;
   Collector := ExpandConstant('{app}\FastACME.Collector.exe');
@@ -279,8 +315,18 @@ begin
   Sc := System32('sc.exe');
 
   // Access comes first, so that existing keys are found and kept. The command refuses data that
-  // another account owns, because any user can create the directory before the installation.
-  if RunTool(Collector, 'service-access --data "' + Data + '"') <> 0 then
+  // another account owns, because any user can create the directory before the installation. It also
+  // refuses a program folder that other accounts can change, because the update service runs from it.
+  AccessCode := RunTool(Collector, 'service-access --data "' + Data + '"');
+  if AccessCode = {#FolderRefusedExitCode} then
+  begin
+    ServiceFailed := True;
+    SuppressibleMsgBox('Accounts other than administrators can change ' + ExpandConstant('{app}') +
+      ' or a folder above it. The service was not started. The deployment guide describes how to protect ' +
+      'the installation folder.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  if AccessCode <> 0 then
   begin
     ServiceFailed := True;
     SuppressibleMsgBox('Setup could not prepare the data directory ' + Data + '. ' +

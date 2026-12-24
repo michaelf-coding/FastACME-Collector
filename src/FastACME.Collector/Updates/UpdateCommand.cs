@@ -175,12 +175,20 @@ internal static class UpdateCommand
         if (!Environment.IsPrivilegedProcess)
             throw new CollectorException("Only the update service uses this option.");
         string current = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
-        if (!current.Equals(installation.Updater, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            return OperatingSystem.IsWindows() && service ? WindowsService.Run(() => StartCopy(installation, wait: false))
-                : await StartCopy(installation, wait: !OperatingSystem.IsWindows());
+        bool copy = current.Equals(installation.Updater, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        string? problem = ProgramFolder.Problem(installation);
+        // With a problem nothing is copied or installed. The request is refused with the reason.
+        Task<int> Work() => copy || problem != null ? RunUpdater(installation, parent, problem)
+            : StartCopy(installation, wait: !OperatingSystem.IsWindows());
+        return OperatingSystem.IsWindows() && service && !copy ? WindowsService.Run(Work) : await Work();
+    }
 
+    private static async Task<int> RunUpdater(PackageInstallation installation, int parent, string? problem)
+    {
+        WindowsService.Started();
         if (OperatingSystem.IsWindows())
         {
+            Directory.CreateDirectory(installation.Home);
             var log = new ServiceLog(installation.Home, name: "update");
             Console.SetOut(log);
             Console.SetError(log);
@@ -191,13 +199,13 @@ internal static class UpdateCommand
             ?? (OperatingSystem.IsWindows() ? Options.DefaultData() : "/var/lib/fastacme-collector");
         IUpdateHost host = OperatingSystem.IsWindows() ? new WindowsHost(installation, data) : new DebianHost(installation, data);
         var updater = new SelfUpdater(installation, host, new GitHubReleases(), Console.WriteLine, TimeProvider.System,
-            UpdateState.InstalledCollector);
+            UpdateState.InstalledCollector, problem);
         // Undoing an interrupted update is a success for the service that does it.
         bool recovery = File.Exists(installation.JournalFile);
         using var limit = new CancellationTokenSource(DownloadLimit);
         var result = await updater.RunAsync(new CollectorStore(data).UpdateRequested, limit.Token);
-        return result == null || result.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ||
-            (recovery && result.Outcome == UpdateOutcome.Restored) ? 0 : 1;
+        return (result == null && problem == null) || result?.Outcome is UpdateOutcome.Updated or UpdateOutcome.RolledBack ||
+            (recovery && result?.Outcome == UpdateOutcome.Restored) ? 0 : 1;
     }
 
     private static async Task<int> StartCopy(PackageInstallation installation, bool wait)
